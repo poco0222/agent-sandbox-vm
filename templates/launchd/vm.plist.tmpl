@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.__ENV_NAME__.vm</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__LIMA_BIN__</string>
+    <string>start</string>
+    <string>--foreground</string>
+    <string>--tty=false</string>
+    <string>__LIMA_INSTANCE__</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LIMA_HOME</key>
+    <string>__LIMA_HOME__</string>
+    <key>PATH</key>
+    <string>__LIMA_BIN_DIR__:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>

@@ -1,0 +1,98 @@
+# Parameterized Lima VZ template for isolated agent sandboxes.
+# Copy to envs/<env-name>/<env-name>.yaml, adjust mounts/ports/timezone, and validate with `limactl validate`.
+base:
+  - template:_images/ubuntu-24.04
+arch: aarch64
+vmType: vz
+timezone: __EGRESS_TZ__
+cpus: 2
+memory: 4GiB
+disk: 20GiB
+mountType: virtiofs
+mounts:
+  # Add read-only repo mounts here:
+  # - location: /Users/<username>/Projects/example-repo
+  #   mountPoint: /Users/<username>/Projects/example-repo
+  #   writable: false
+ssh:
+  localPort: __SSH_LOCAL_PORT__
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+hostResolver:
+  enabled: false
+propagateProxyEnv: false
+networkOpts:
+  hostLoopback: false
+upgradePackages: false
+containerd:
+  system: false
+  user: false
+portForwards:
+  - guestIP: "127.0.0.1"
+    guestPort: __ORCA_PORT__
+    hostIP: "127.0.0.1"
+    hostPort: __ORCA_PORT__
+    proto: tcp
+  - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    proto: any
+    ignore: true
+provision:
+  - mode: boot
+    script: |
+      set -eu
+      command -v nft >/dev/null
+      if ! id -u mihomo >/dev/null 2>&1; then
+        useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mihomo
+      fi
+      if ! grep -q 'claude_egress' /etc/nftables.conf; then
+        phy=$(ip -4 route show default | awk 'NR == 1 {print $5}')
+        [ -n "$phy" ]
+        {
+          printf '%s\n' 'table inet claude_egress' 'delete table inet claude_egress'
+          printf '%s\n' 'table inet claude_egress {' '  chain output {' '    type filter hook output priority filter; policy drop;'
+          printf '%s\n' '    meta nfproto ipv6 counter drop'
+          printf '    oifname "lo" ip daddr 127.0.0.1 tcp dport __VM_TUNNEL_PORT__ meta skuid != %s counter reject with tcp reset\n' "$(id -u mihomo)"
+          printf '%s\n' '    oifname "lo" accept'
+          for proto in udp tcp; do
+            printf '    %s dport 53 meta skuid != %s counter drop\n' "$proto" "$(id -u mihomo)"
+          done
+          printf '%s\n' '    oifname "tun0" meta l4proto udp counter drop' '    oifname "tun0" counter accept'
+          printf '    oifname "%s" ct direction reply ct state established,related counter accept\n' "$phy"
+          printf '    oifname "%s" ip daddr { 192.168.5.2, 255.255.255.255 } udp sport 68 udp dport 67 meta skuid "systemd-network" counter accept\n' "$phy"
+          printf '%s\n' '    counter drop' '  }' '}'
+        } >/etc/nftables.conf
+      fi
+      nft -c -f /etc/nftables.conf
+      nft -f /etc/nftables.conf
+      install -d /etc/systemd/system/nftables.service.d
+      printf '%s\n' '[Service]' 'ExecStop=' >/etc/systemd/system/nftables.service.d/persist.conf
+      install -d /etc/systemd/system/systemd-networkd.service.d
+      printf '%s\n' '[Unit]' 'Requires=nftables.service' 'After=nftables.service' >/etc/systemd/system/systemd-networkd.service.d/require-nftables.conf
+      systemctl enable nftables.service
+      printf '%s\n' 'net.ipv6.conf.all.disable_ipv6=1' 'net.ipv6.conf.default.disable_ipv6=1' 'net.ipv6.conf.lo.disable_ipv6=1' >/etc/sysctl.d/95-claude-review-ipv6.conf
+      sysctl -p /etc/sysctl.d/95-claude-review-ipv6.conf
+      printf '%s\n' 'net.ipv4.ip_unprivileged_port_start=1024' >/etc/sysctl.d/99-zz-claude-review-ports.conf
+      sysctl -p /etc/sysctl.d/99-zz-claude-review-ports.conf
+  - mode: dependency
+    skipDefaultDependencyResolution: true
+    script: |
+      #!/bin/sh
+      exec nft list chain inet claude_egress output >/dev/null
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      systemctl enable --now nftables.service
+      nft list chain inet claude_egress output >/dev/null
+      if ! id -u __GUEST_USER__ >/dev/null 2>&1; then
+        useradd --create-home --user-group --shell /bin/bash __GUEST_USER__
+      fi
+      timedatectl set-timezone __EGRESS_TZ__
+      sed -i -E 's/^# *en_US\.UTF-8 UTF-8$/en_US.UTF-8 UTF-8/' /etc/locale.gen
+      locale-gen en_US.UTF-8
+      sed -i -E '/^(LANG|LC_ALL|TZ)=/d' /etc/environment
+      printf '%s\n' 'LANG=en_US.UTF-8' 'LC_ALL=en_US.UTF-8' 'TZ=__EGRESS_TZ__' | tee -a /etc/environment >/etc/default/locale
+      systemctl mask --now systemd-resolved.service
+      rm -f /etc/resolv.conf
+      printf '%s\n' 'nameserver 127.0.0.1' 'options timeout:2 attempts:1' >/etc/resolv.conf

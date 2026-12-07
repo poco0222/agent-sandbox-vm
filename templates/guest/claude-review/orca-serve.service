@@ -1,0 +1,17 @@
+[Unit]
+Description=Orca server (orca serve --supervise)
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/home/reviewer/.local/opt/orca-server-current/bin/orca-ide serve --supervise --no-pairing --port 16768 --bind 127.0.0.1 --pairing-address 127.0.0.1 --refuse-public
+Environment=PATH=/home/reviewer/.local/bin:/home/reviewer/.local/opt/orca-server-current/bin:/home/reviewer/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games:/snap/bin
+Environment=ORCA_USER_DATA_PATH=/home/reviewer/.config/orca
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+KillMode=process
+
+[Install]
+WantedBy=default.target

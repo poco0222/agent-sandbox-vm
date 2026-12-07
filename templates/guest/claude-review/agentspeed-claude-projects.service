@@ -1,0 +1,13 @@
+[Unit]
+Description=Read-only ID-mapped mount of reviewer Claude Code projects for agentspeed
+After=local-fs.target
+Before=ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/mount-agentspeed-claude-projects.sh
+ExecStop=/usr/bin/umount /home/agentspeed/.claude/projects
+
+[Install]
+WantedBy=multi-user.target

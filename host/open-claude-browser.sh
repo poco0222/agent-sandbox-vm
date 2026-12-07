@@ -1,0 +1,212 @@
+#!/bin/sh
+set -eu
+state_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+env_file="$state_dir/env.sh"
+if [ ! -f "$env_file" ]; then
+  printf 'Missing required environment config: %s\n' "$env_file" >&2
+  exit 1
+fi
+. "$env_file"
+
+: "${LIMA_BIN:?LIMA_BIN required in $env_file}"
+: "${LIMA_HOME:?LIMA_HOME required in $env_file}"
+: "${LIMA_INSTANCE:?LIMA_INSTANCE required in $env_file}"
+: "${SSH_HOST:?SSH_HOST required in $env_file}"
+: "${GUEST_USER:?GUEST_USER required in $env_file}"
+: "${BROWSER_VNC_PORT:?BROWSER_VNC_PORT required in $env_file}"
+: "${EGRESS_IP:?EGRESS_IP required in $env_file}"
+: "${EGRESS_TZ:?EGRESS_TZ required in $env_file}"
+
+export SANDBOX_STATE_DIR="$state_dir"
+export SANDBOX_LIMA_BIN="$LIMA_BIN"
+export SANDBOX_LIMA_HOME="$LIMA_HOME"
+export SANDBOX_LIMA_INSTANCE="$LIMA_INSTANCE"
+export SANDBOX_SSH_HOST="$SSH_HOST"
+export SANDBOX_GUEST_USER="$GUEST_USER"
+export SANDBOX_BROWSER_VNC_PORT="$BROWSER_VNC_PORT"
+export SANDBOX_EGRESS_IP="$EGRESS_IP"
+export SANDBOX_EGRESS_TZ="$EGRESS_TZ"
+
+exec /usr/bin/python3 -I - "$@" <<'PYTHON'
+import argparse
+from contextlib import suppress
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+state = Path(os.environ['SANDBOX_STATE_DIR'])
+lima_home = Path(os.environ['SANDBOX_LIMA_HOME'])
+lima = os.environ['SANDBOX_LIMA_BIN']
+lima_instance = os.environ['SANDBOX_LIMA_INSTANCE']
+ssh_host = os.environ['SANDBOX_SSH_HOST']
+guest_user = os.environ['SANDBOX_GUEST_USER']
+port = int(os.environ['SANDBOX_BROWSER_VNC_PORT'])
+egress_ip = os.environ['SANDBOX_EGRESS_IP']
+egress_tz = os.environ['SANDBOX_EGRESS_TZ']
+
+ssh = ['/usr/bin/ssh', '-F', str(lima_home / lima_instance / 'ssh.config'), '-T',
+       '-S', 'none', '-o', 'ControlMaster=no', '-o', 'BatchMode=yes',
+       '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=5',
+       '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2']
+remote = [ssh_host, f'sudo -n -u {guest_user} -H -- /home/{guest_user}/.local/bin/claude-browser-session.sh']
+address = f'http://127.0.0.1:{port}/vnc.html?autoconnect=true&resize=remote'
+
+
+def guest(action, **kwargs):
+    return subprocess.run([*ssh, *remote, action], text=True, **kwargs)
+
+
+def vm_running():
+    return subprocess.check_output(
+        [lima, 'list', '--format', '{{.Status}}', lima_instance],
+        env={**os.environ, 'LIMA_HOME': str(lima_home)}, text=True, timeout=10,
+    ).strip() == 'Running'
+
+
+def egress_gate():
+    response = guest('egress', capture_output=True, timeout=18)
+    try:
+        data = json.loads(response.stdout) if response.returncode == 0 else {}
+        if (data['ip'], data['timezone']) == (egress_ip, egress_tz):
+            print(f'US residential VPS egress verified: {egress_ip} / {egress_tz}', flush=True)
+            return
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise RuntimeError('US residential VPS egress verification failed. No graphical session or tunnel was started.')
+
+
+def host_listening():
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=0.5):
+            return True
+    except ConnectionRefusedError:
+        return False
+
+
+def take_lock(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def view(url):
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, interrupted)
+    forward = f'127.0.0.1:{port}:127.0.0.1:{port}'
+    with subprocess.Popen(
+        [*ssh, '-L', forward, *remote, 'attach'],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True,
+    ) as tunnel:
+        try:
+            tunnel.stdin.write(url + '\n')
+            tunnel.stdin.flush()
+            if not select.select([tunnel.stdout], [], [], 42)[0]:
+                raise RuntimeError('The SSH graphical session timed out.')
+            password = tunnel.stdout.readline().rstrip('\n')
+            if not re.fullmatch(r'[A-Za-z0-9_-]{8}', password):
+                raise RuntimeError('Could not start the SSH graphical session.')
+            print(address, flush=True)
+            if sys.stdout.isatty():
+                with open('/dev/tty', 'w') as terminal:
+                    terminal.write(f'One-time VNC password: {password}\nPress Ctrl+C here or quit Firefox to stop.\n')
+                subprocess.run(['/usr/bin/open', address], check=True, timeout=10)
+            return tunnel.wait()
+        finally:
+            # EOF releases the guest session even if this launcher is killed unexpectedly.
+            for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                signal.signal(sig, signal.SIG_IGN)
+            with suppress(BrokenPipeError):
+                tunnel.stdin.close()
+            try:
+                tunnel.wait(timeout=9)
+            except subprocess.TimeoutExpired:
+                tunnel.kill()
+                tunnel.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='ctl.sh browser')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--check-only', action='store_true')
+    modes.add_argument('--status', action='store_true', help=argparse.SUPPRESS)
+    modes.add_argument('--egress', action='store_true', help=argparse.SUPPRESS)
+    modes.add_argument('--stop', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('url', nargs='?', default='https://claude.ai')
+    args = parser.parse_args()
+    parsed = urlsplit(args.url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname or re.search(r'[\x00-\x20\x7f]', args.url):
+        parser.error('expected an HTTP or HTTPS URL')
+
+    if args.status:
+        status = 'unavailable'
+        try:
+            if vm_running():
+                result = guest('status', capture_output=True, timeout=10)
+                if result.returncode == 0 and result.stdout.strip() in ('active', 'inactive'):
+                    status = result.stdout.strip()
+            else:
+                status = 'inactive'
+        except (OSError, subprocess.SubprocessError):
+            pass
+        print(f'VM browser session: {status}')
+        return int(status == 'unavailable')
+    running = vm_running()
+    if args.egress:
+        if not running:
+            raise RuntimeError(f'Start the {lima_instance} VM before checking egress.')
+        egress_gate()
+        return 0
+    if not running and not args.stop:
+        raise RuntimeError(f'Start the {lima_instance} VM before opening Firefox.')
+    if not args.stop:
+        egress_gate()
+    if args.check_only:
+        guest('check', check=True, timeout=10)
+        if host_listening():
+            raise RuntimeError(f'Host port {port} is already listening.')
+        print('Native ARM64 Firefox verified. Host and VM graphical ports are idle.')
+        return 0
+
+    with os.fdopen(os.open(state / '.browser.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'r+b') as lock:
+        if args.stop:
+            if running:
+                guest('stop', check=True, timeout=35)
+            deadline = time.monotonic() + 12
+            while not take_lock(lock):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('Timed out waiting for the temporary SSH tunnel to stop.')
+                time.sleep(0.5)
+                if running:
+                    guest('stop', check=True, timeout=35)
+            if host_listening():
+                raise RuntimeError(f'Host port {port} is still occupied.')
+            return 0
+        if not take_lock(lock):
+            guest('open', input=args.url + '\n', check=True, timeout=42)
+            print('Opened a new tab in the running VM Firefox session.')
+            print(address)
+            return 0
+        return view(args.url)
+
+
+try:
+    sys.exit(main())
+except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+    print(f'Firefox session: {error}', file=sys.stderr)
+    sys.exit(1)
+PYTHON

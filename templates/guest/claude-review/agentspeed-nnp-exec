@@ -1,0 +1,3 @@
+#!/bin/sh
+[ -n "${SSH_ORIGINAL_COMMAND:-}" ] || exit 126
+exec /usr/bin/setpriv --no-new-privs -- /bin/sh -c "$SSH_ORIGINAL_COMMAND"
