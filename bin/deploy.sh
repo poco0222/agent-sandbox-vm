@@ -49,7 +49,7 @@ fi
   . "$1"
   for var in ENV_NAME STATE_DIR LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST ORCA_ENV \
              GUEST_USER GUEST_UID HOST_PROXY_PORT VM_TUNNEL_PORT BROWSER_VNC_PORT \
-             EGRESS_IP EGRESS_TZ BLACKOUT_START_HOUR BLACKOUT_END_HOUR; do
+             EGRESS_IP EGRESS_TZ; do
     eval "val=\${$var:-}"
     if [ -z "$val" ]; then
       printf "%s required in %s\n" "$var" "$1" >&2
@@ -62,27 +62,22 @@ fi
 # come strictly from env.sh rather than caller environment.
 unset ENV_NAME STATE_DIR LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST SSH_LOCAL_PORT \
       ORCA_PORT ORCA_ENV GUEST_USER GUEST_UID HOST_PROXY_PORT VM_TUNNEL_PORT \
-      BROWSER_VNC_PORT EGRESS_IP EGRESS_TZ BLACKOUT_START_HOUR BLACKOUT_END_HOUR \
+      BROWSER_VNC_PORT EGRESS_IP EGRESS_TZ \
       AGENTSPEED_KEY_FILE ORCA_CLI_COMMAND
 . "$env_file"
 
-# Validate EGRESS_TZ and blackout hours upfront
-/usr/bin/python3 -I - "$EGRESS_TZ" "$BLACKOUT_START_HOUR" "$BLACKOUT_END_HOUR" <<'PY'
+# Validate EGRESS_TZ upfront
+/usr/bin/python3 -I - "$EGRESS_TZ" <<'PY'
 import sys
 from zoneinfo import ZoneInfo
 
-tz_name, s_raw, e_raw = sys.argv[1:4]
-ZoneInfo(tz_name)
-s, e = int(s_raw), int(e_raw)
-if not (0 <= s <= 23 and 0 <= e <= 23) or s == e:
-    raise SystemExit(f"Invalid blackout hours ({s}, {e}): require 0..23 and start != end.")
+ZoneInfo(sys.argv[1])
 PY
 
 lima_bin_dir="$(dirname -- "$LIMA_BIN")"
 agents_dir="$HOME/Library/LaunchAgents"
 lima_yaml_src="$env_dir/$LIMA_INSTANCE.yaml"
 live_lima_yaml="$LIMA_HOME/$LIMA_INSTANCE/lima.yaml"
-sched_stamp="$STATE_DIR/.schedule-plist.sha256"
 
 # Guard against deploying/bootstrapping LaunchAgents for a non-existent or empty Lima instance.
 if [ "$dry_run" -eq 0 ] && [ "$diff_only" -eq 0 ] && [ "$allow_init" -eq 0 ] && [ ! -f "$live_lima_yaml" ]; then
@@ -140,25 +135,15 @@ PY
 
 render_template "$repo_root/templates/launchd/vm.plist.tmpl" "$tmpdir/local.$ENV_NAME.vm.plist"
 render_template "$repo_root/templates/launchd/proxy-tunnel.plist.tmpl" "$tmpdir/local.$ENV_NAME.proxy-tunnel.plist"
-render_template "$repo_root/templates/launchd/schedule.plist.tmpl" "$tmpdir/local.$ENV_NAME.schedule.plist"
 if [ -n "${AGENTSPEED_KEY_FILE:-}" ]; then
   render_template "$repo_root/templates/launchd/agentspeed-key.plist.tmpl" "$tmpdir/local.$ENV_NAME.agentspeed-key.plist"
 fi
 
 drift=0
-schedule_plist_changed=0
-other_plists_changed=""
+plists_changed=""
 
 normalize_mode() {
   printf '%s' "$1" | sed 's/^0*//'
-}
-
-sha256_file() {
-  /usr/bin/python3 -I - "$1" <<'PY'
-import hashlib, sys
-from pathlib import Path
-print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())
-PY
 }
 
 safe_diff() {
@@ -320,10 +305,8 @@ sync_file() {
   chmod "$mode" "$tmp_target"
   mv -f "$tmp_target" "$dst"
   printf '  [updated] %s (mode %s)\n' "$dst" "$mode"
-  if [ "$tag" = "schedule_plist" ]; then
-    schedule_plist_changed=1
-  elif [ "$tag" = "plist" ]; then
-    other_plists_changed="$other_plists_changed $dst"
+  if [ "$tag" = "plist" ]; then
+    plists_changed="$plists_changed $dst"
   fi
 }
 
@@ -383,7 +366,73 @@ check_live_lima_yaml() {
   fi
 }
 
+# Returns: 0 = loaded, 1 = verified not loaded (exit 113), 2 = query failed (fail-closed).
+launchd_service_state() {
+  target="$1"
+  lc_rc=0
+  launchctl print "$target" >/dev/null 2>&1 || lc_rc=$?
+  case "$lc_rc" in
+    0) return 0 ;;
+    113) return 1 ;;
+    *)
+      printf 'Failed to query LaunchAgent %s (launchctl print exit %d).\n' "$target" "$lc_rc" >&2
+      return 2
+      ;;
+  esac
+}
+
+handle_legacy_state_file() {
+  legacy_path="$1"
+  drift=1
+  if [ "$diff_only" -eq 1 ]; then
+    printf '  [drift]   legacy schedule state file present: %s\n' "$legacy_path"
+  elif [ "$dry_run" -eq 1 ]; then
+    printf '  [dry-run] would remove legacy schedule state file: %s\n' "$legacy_path"
+  else
+    rm -f "$legacy_path"
+    printf '  [removed] legacy schedule state file: %s\n' "$legacy_path"
+  fi
+}
+
 printf 'Deploying environment: %s -> %s\n' "$ENV_NAME" "$STATE_DIR"
+
+domain="gui/$(id -u)"
+
+# Inspect and retire any legacy schedule LaunchAgent BEFORE updating host scripts so an active
+# 60s schedule job cannot race against the new ctl.sh, and fail closed if launchctl cannot be queried.
+legacy_sched_label="local.$ENV_NAME.schedule"
+legacy_sched_plist="$agents_dir/$legacy_sched_label.plist"
+legacy_sched_rc=0
+launchd_service_state "$domain/$legacy_sched_label" || legacy_sched_rc=$?
+[ "$legacy_sched_rc" -ne 2 ] || exit 1
+legacy_sched_loaded=0
+[ "$legacy_sched_rc" -eq 0 ] && legacy_sched_loaded=1
+
+if [ -f "$legacy_sched_plist" ] || [ "$legacy_sched_loaded" -eq 1 ]; then
+  drift=1
+  if [ "$diff_only" -eq 1 ]; then
+    printf '  [drift]   legacy schedule LaunchAgent still present: %s (loaded=%d)\n' "$legacy_sched_plist" "$legacy_sched_loaded"
+  elif [ "$dry_run" -eq 1 ]; then
+    if [ "$legacy_sched_loaded" -eq 1 ] && [ "$no_reload" -eq 1 ]; then
+      printf '  [dry-run] --no-reload set; would leave loaded legacy %s until reloaded\n' "$legacy_sched_label"
+    else
+      printf '  [dry-run] would remove legacy schedule LaunchAgent: %s (loaded=%d)\n' "$legacy_sched_plist" "$legacy_sched_loaded"
+    fi
+  else
+    if [ "$legacy_sched_loaded" -eq 1 ] && [ "$no_reload" -eq 1 ]; then
+      printf '  [notice]  --no-reload set; legacy %s left loaded until reloaded\n' "$legacy_sched_label"
+    else
+      if [ "$legacy_sched_loaded" -eq 1 ]; then
+        launchctl bootout "$domain/$legacy_sched_label"
+        printf '  [unload]  booted out legacy %s\n' "$legacy_sched_label"
+      fi
+      if [ -f "$legacy_sched_plist" ]; then
+        rm -f "$legacy_sched_plist"
+        printf '  [removed] legacy schedule plist: %s\n' "$legacy_sched_plist"
+      fi
+    fi
+  fi
+fi
 
 if [ "$dry_run" -eq 0 ] && [ "$diff_only" -eq 0 ]; then
   (umask 077 && mkdir -p "$STATE_DIR" && chmod 0700 "$STATE_DIR" && mkdir -p "$agents_dir")
@@ -391,41 +440,63 @@ else
   check_state_dir_mode
 fi
 
-sync_file "$env_file" "$STATE_DIR/env.sh" 0600 host
-sync_file "$repo_root/host/ctl.sh" "$STATE_DIR/ctl.sh" 0700 host
+# Sync proxy-tunnel.sh and ctl.sh before env.sh so an upgrading tunnel restart never hits removed ctl.sh subcommands or missing BLACKOUT_* vars.
 sync_file "$repo_root/host/proxy-tunnel.sh" "$STATE_DIR/proxy-tunnel.sh" 0700 host
+sync_file "$repo_root/host/ctl.sh" "$STATE_DIR/ctl.sh" 0700 host
+sync_file "$env_file" "$STATE_DIR/env.sh" 0600 host
 sync_file "$repo_root/host/open-claude-browser.sh" "$STATE_DIR/open-claude-browser.sh" 0700 host
 
-domain="gui/$(id -u)"
 sync_file "$tmpdir/local.$ENV_NAME.vm.plist" "$agents_dir/local.$ENV_NAME.vm.plist" 0600 plist
 sync_file "$tmpdir/local.$ENV_NAME.proxy-tunnel.plist" "$agents_dir/local.$ENV_NAME.proxy-tunnel.plist" 0600 plist
-sync_file "$tmpdir/local.$ENV_NAME.schedule.plist" "$agents_dir/local.$ENV_NAME.schedule.plist" 0600 schedule_plist
+
+for legacy_state in .schedule-plist.sha256 .schedule-override .schedule.lock .drain-notified-date; do
+  legacy_path="$STATE_DIR/$legacy_state"
+  if [ -e "$legacy_path" ] || [ -L "$legacy_path" ]; then
+    handle_legacy_state_file "$legacy_path"
+  fi
+done
+for legacy_path in "$STATE_DIR"/.schedule-override.tmp.*; do
+  [ -e "$legacy_path" ] || [ -L "$legacy_path" ] || continue
+  tmp_name="${legacy_path##*/}"
+  tmp_suffix="${tmp_name#.schedule-override.tmp.}"
+  [ "$tmp_suffix" != "$tmp_name" ] || continue
+  case "$tmp_suffix" in
+    ''|*[!0-9]*) continue ;;
+  esac
+  handle_legacy_state_file "$legacy_path"
+done
+
 if [ -n "${AGENTSPEED_KEY_FILE:-}" ]; then
   sync_file "$tmpdir/local.$ENV_NAME.agentspeed-key.plist" "$agents_dir/local.$ENV_NAME.agentspeed-key.plist" 0600 plist
 else
   orphan_label="local.$ENV_NAME.agentspeed-key"
   orphan_plist="$agents_dir/$orphan_label.plist"
+  orphan_rc=0
+  launchd_service_state "$domain/$orphan_label" || orphan_rc=$?
+  [ "$orphan_rc" -ne 2 ] || exit 1
   orphan_loaded=0
-  if launchctl print "$domain/$orphan_label" >/dev/null 2>&1; then
-    orphan_loaded=1
-  fi
+  [ "$orphan_rc" -eq 0 ] && orphan_loaded=1
   if [ -f "$orphan_plist" ] || [ "$orphan_loaded" -eq 1 ]; then
     drift=1
     if [ "$diff_only" -eq 1 ]; then
-      printf '  [drift]   orphan agentspeed-key LaunchAgent present while AGENTSPEED_KEY_FILE is empty: %s\n' "$orphan_plist"
+      printf '  [drift]   orphan agentspeed-key LaunchAgent present while AGENTSPEED_KEY_FILE is empty: %s (loaded=%d)\n' "$orphan_plist" "$orphan_loaded"
     elif [ "$dry_run" -eq 1 ]; then
-      printf '  [dry-run] would remove orphan agentspeed-key LaunchAgent: %s\n' "$orphan_plist"
-    else
-      if [ "$orphan_loaded" -eq 1 ]; then
-        if [ "$no_reload" -eq 0 ]; then
-          launchctl bootout "$domain/$orphan_label"
-        else
-          printf '  [notice]  --no-reload set; orphan %s left loaded until reloaded\n' "$orphan_label"
-        fi
+      if [ "$orphan_loaded" -eq 1 ] && [ "$no_reload" -eq 1 ]; then
+        printf '  [dry-run] --no-reload set; would leave loaded orphan %s until reloaded\n' "$orphan_label"
+      else
+        printf '  [dry-run] would remove orphan agentspeed-key LaunchAgent: %s (loaded=%d)\n' "$orphan_plist" "$orphan_loaded"
       fi
-      if [ -f "$orphan_plist" ]; then
-        rm -f "$orphan_plist"
-        printf '  [removed] orphan agentspeed-key plist: %s\n' "$orphan_plist"
+    else
+      if [ "$orphan_loaded" -eq 1 ] && [ "$no_reload" -eq 1 ]; then
+        printf '  [notice]  --no-reload set; orphan %s left loaded until reloaded\n' "$orphan_label"
+      else
+        if [ "$orphan_loaded" -eq 1 ]; then
+          launchctl bootout "$domain/$orphan_label"
+        fi
+        if [ -f "$orphan_plist" ]; then
+          rm -f "$orphan_plist"
+          printf '  [removed] orphan agentspeed-key plist: %s\n' "$orphan_plist"
+        fi
       fi
     fi
   fi
@@ -433,33 +504,7 @@ fi
 
 check_live_lima_yaml
 
-sched_label="local.$ENV_NAME.schedule"
-sched_plist="$agents_dir/$sched_label.plist"
-rendered_sched_sha=$(sha256_file "$tmpdir/local.$ENV_NAME.schedule.plist")
-loaded_sched_sha=""
-if [ -f "$sched_stamp" ]; then
-  loaded_sched_sha=$(cat "$sched_stamp" 2>/dev/null || printf '')
-fi
-sched_loaded=0
-if launchctl print "$domain/$sched_label" >/dev/null 2>&1; then
-  sched_loaded=1
-fi
-sched_reload_pending=0
-if [ "$schedule_plist_changed" -eq 1 ] || [ "$loaded_sched_sha" != "$rendered_sched_sha" ]; then
-  sched_reload_pending=1
-fi
-
 if [ "$diff_only" -eq 1 ]; then
-  if [ -f "$sched_plist" ]; then
-    if [ "$sched_loaded" -eq 0 ]; then
-      printf '  [drift]   LaunchAgent %s is on disk but not loaded in %s\n' "$sched_label" "$domain"
-      drift=1
-    elif [ "$loaded_sched_sha" != "$rendered_sched_sha" ]; then
-      printf '  [drift]   LaunchAgent %s loaded stamp (%s) != disk plist (%s); run deploy without --no-reload\n' \
-        "$sched_label" "${loaded_sched_sha:-none}" "$rendered_sched_sha"
-      drift=1
-    fi
-  fi
   if [ "$drift" -eq 0 ]; then
     printf 'Zero drift for %s.\n' "$ENV_NAME"
     exit 0
@@ -468,32 +513,12 @@ if [ "$diff_only" -eq 1 ]; then
 fi
 
 if [ "$dry_run" -eq 1 ]; then
-  printf 'Dry-run complete (drift=%d, schedule_loaded=%d, schedule_reload_pending=%d).\n' \
-    "$drift" "$sched_loaded" "$sched_reload_pending"
+  printf 'Dry-run complete (drift=%d).\n' "$drift"
   exit 0
 fi
 
-if [ "$no_reload" -eq 0 ]; then
-  if [ ! -f "$live_lima_yaml" ]; then
-    printf '  [init]    live Lima instance not created yet; skipped loading %s\n' "$sched_label"
-  elif [ "$sched_reload_pending" -eq 1 ] || [ "$sched_loaded" -eq 0 ]; then
-    if [ "$sched_loaded" -eq 1 ]; then
-      launchctl bootout "$domain/$sched_label" || true
-    fi
-    launchctl bootstrap "$domain" "$sched_plist"
-    (umask 077 && rm -f "$sched_stamp" && printf '%s\n' "$rendered_sched_sha" >"$sched_stamp" && chmod 0600 "$sched_stamp")
-    if [ "$sched_loaded" -eq 1 ]; then
-      printf '  [reload]  reloaded %s\n' "$sched_label"
-    else
-      printf '  [load]    bootstrapped %s\n' "$sched_label"
-    fi
-  fi
-elif [ "$sched_reload_pending" -eq 1 ]; then
-  printf '  [notice]  --no-reload set; %s reload deferred (next deploy will converge)\n' "$sched_label"
-fi
-
-if [ -n "$other_plists_changed" ]; then
-  printf '  [notice]  non-schedule plist(s) updated:%s (takes effect on next stop/start or manual reload)\n' "$other_plists_changed"
+if [ -n "$plists_changed" ]; then
+  printf '  [notice]  plist(s) updated:%s (takes effect on next stop/start or manual reload)\n' "$plists_changed"
 fi
 
 printf 'Deploy complete for %s.\n' "$ENV_NAME"

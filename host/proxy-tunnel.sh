@@ -3,7 +3,7 @@ set -eu
 state_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
 tunnel_flag="$state_dir/.tunnel-enabled"
 
-# Fail-closed: any exit prior to `exec ssh` (missing/incomplete env.sh, blackout gate denial, etc.)
+# Fail-closed: any exit prior to `exec ssh` (missing/incomplete env.sh, etc.)
 # clears .tunnel-enabled so launchd KeepAlive.PathState does not crash-loop.
 trap 'rm -f "$tunnel_flag"' EXIT
 
@@ -26,10 +26,6 @@ require_var() {
 for req in LIMA_HOME LIMA_INSTANCE SSH_HOST HOST_PROXY_PORT VM_TUNNEL_PORT; do
   require_var "$req"
 done
-
-if ! "$state_dir/ctl.sh" schedule-gate --quiet; then
-  exit 0
-fi
 
 trap - EXIT
 exec /usr/bin/ssh -F "$LIMA_HOME/$LIMA_INSTANCE/ssh.config" -N -S none \

@@ -18,11 +18,9 @@ HOST_PROXY_PORT="7897"
 VM_TUNNEL_PORT="17898"
 BROWSER_VNC_PORT="16081"
 
-# Target egress identity & daily sleep blackout window (00:00-08:00 in EGRESS_TZ)
+# Target egress identity (IP & timezone verified by browser/egress checks)
 EGRESS_IP="203.0.113.10"
 EGRESS_TZ="America/Los_Angeles"
-BLACKOUT_START_HOUR="0"
-BLACKOUT_END_HOUR="8"
 
 # Optional AgentSpeed SSH private key filename inside STATE_DIR (empty = do not install LaunchAgent)
 AGENTSPEED_KEY_FILE=""

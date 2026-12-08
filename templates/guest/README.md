@@ -9,7 +9,7 @@ This directory tracks non-secret guest VM scripts and systemd/sshd units (never 
 - `agentspeed-nnp-exec` (`/usr/local/bin/agentspeed-nnp-exec`)
 - `90-agentspeed.conf` (`/etc/ssh/sshd_config.d/90-agentspeed.conf`)
 
-When the target VM is running (outside its blackout window), pull or audit these read-only with:
+When the target VM is running, pull or audit these read-only with:
 
 ```sh
 ./bin/sync-guest.sh claude-review

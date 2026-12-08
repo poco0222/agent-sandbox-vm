@@ -24,9 +24,6 @@ case "${1:-}" in
     : "${HOST_PROXY_PORT:?HOST_PROXY_PORT required in $env_file}"
     : "${VM_TUNNEL_PORT:?VM_TUNNEL_PORT required in $env_file}"
     : "${EGRESS_IP:?EGRESS_IP required in $env_file}"
-    : "${EGRESS_TZ:?EGRESS_TZ required in $env_file}"
-    : "${BLACKOUT_START_HOUR:?BLACKOUT_START_HOUR required in $env_file}"
-    : "${BLACKOUT_END_HOUR:?BLACKOUT_END_HOUR required in $env_file}"
     ;;
 esac
 
@@ -41,23 +38,14 @@ guest_uid="${GUEST_UID:-}"
 host_proxy_port="${HOST_PROXY_PORT:-}"
 vm_tunnel_port="${VM_TUNNEL_PORT:-}"
 vds_ip="${EGRESS_IP:-}"
-egress_tz="${EGRESS_TZ:-}"
-blackout_start_hour="${BLACKOUT_START_HOUR:-}"
-blackout_end_hour="${BLACKOUT_END_HOUR:-}"
 
 label="local.$env_name.proxy-tunnel"
 vm_label="local.$env_name.vm"
-schedule_label="local.$env_name.schedule"
 domain="gui/$(id -u)"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 vm_plist="$HOME/Library/LaunchAgents/$vm_label.plist"
-schedule_plist="$HOME/Library/LaunchAgents/$schedule_label.plist"
 browser_script="$state_dir/open-claude-browser.sh"
 tunnel_flag="$state_dir/.tunnel-enabled"
-override_file="$state_dir/.schedule-override"
-schedule_lock="$state_dir/.schedule.lock"
-schedule_log="$state_dir/schedule.log"
-drain_stamp="$state_dir/.drain-notified-date"
 orca_cli="${ORCA_CLI_COMMAND:-/Applications/Orca.app/Contents/Resources/bin/orca}"
 ssh_config="$lima_home/$lima_instance/ssh.config"
 
@@ -100,10 +88,6 @@ tunnel_stop() {
 }
 
 tunnel_start() {
-  if ! schedule_gate_eval --quiet; then
-    schedule_gate_eval >&2 || true
-    return 1
-  fi
   (umask 077 && : >"$tunnel_flag")
   if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
     launchctl bootstrap "$domain" "$plist"
@@ -111,371 +95,6 @@ tunnel_start() {
   if ! agent_status "$label" >/dev/null 2>&1; then
     launchctl kickstart "$domain/$label" >/dev/null 2>&1 || true
   fi
-}
-
-schedule_log_msg() {
-  ts=$(TZ="$egress_tz" date '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null || printf 'unknown-time')
-  msg="$ts $*"
-  (
-    umask 077
-    if [ -f "$schedule_log" ] && [ "$(wc -c <"$schedule_log" 2>/dev/null || echo 0)" -gt 102400 ]; then
-      (tail -n 200 "$schedule_log" >"$schedule_log.tmp" && mv -f "$schedule_log.tmp" "$schedule_log") 2>/dev/null \
-        || rm -f "$schedule_log.tmp" 2>/dev/null || true
-    fi
-    printf '%s\n' "$msg" >>"$schedule_log"
-  ) 2>/dev/null || printf '%s (schedule.log unwritable)\n' "$msg" >&2 || true
-}
-
-# Evaluates EGRESS_TZ blackout window and optional TTL override.
-# Modes: gate [--quiet] [--now EPOCH] (also prunes expired/corrupt override) | status [--now EPOCH] | set-override <dur|until-open> [--now EPOCH]
-schedule_py() {
-  /usr/bin/python3 -I - "$override_file" "$egress_tz" "$blackout_start_hour" "$blackout_end_hour" "$state_dir/ctl.sh" "$@" <<'PY'
-from datetime import datetime, timedelta
-import json
-import os
-from pathlib import Path
-import re
-import sys
-import time
-from zoneinfo import ZoneInfo
-
-override_path = Path(sys.argv[1])
-tz_name = sys.argv[2]
-try:
-    BLACKOUT_START_HOUR = int(sys.argv[3])
-    BLACKOUT_END_HOUR = int(sys.argv[4])
-except ValueError:
-    print("BLACKOUT_START_HOUR and BLACKOUT_END_HOUR must be integers in 0..23.", file=sys.stderr)
-    sys.exit(2)
-if not (0 <= BLACKOUT_START_HOUR <= 23 and 0 <= BLACKOUT_END_HOUR <= 23) or BLACKOUT_START_HOUR == BLACKOUT_END_HOUR:
-    print(f"Invalid blackout hours ({BLACKOUT_START_HOUR}, {BLACKOUT_END_HOUR}): require 0..23 and start != end.", file=sys.stderr)
-    sys.exit(2)
-ctl_path = sys.argv[5]
-TZ = ZoneInfo(tz_name)
-MAX_OVERRIDE_SECS = 8 * 3600
-
-args = sys.argv[6:]
-if not args:
-    sys.exit(64)
-cmd = args[0]
-rest = args[1:]
-
-quiet = False
-now_epoch = None
-positional = []
-i = 0
-while i < len(rest):
-    if rest[i] == "--quiet":
-        quiet = True
-        i += 1
-    elif rest[i] == "--now" and i + 1 < len(rest):
-        now_epoch = int(rest[i + 1])
-        i += 2
-    else:
-        positional.append(rest[i])
-        i += 1
-
-if now_epoch is None:
-    now_epoch = int(time.time())
-
-now_local = datetime.fromtimestamp(now_epoch, tz=TZ)
-if BLACKOUT_START_HOUR < BLACKOUT_END_HOUR:
-    in_blackout = BLACKOUT_START_HOUR <= now_local.hour < BLACKOUT_END_HOUR
-else:
-    in_blackout = now_local.hour >= BLACKOUT_START_HOUR or now_local.hour < BLACKOUT_END_HOUR
-
-def read_override(prune=False):
-    if not override_path.exists():
-        return None
-    try:
-        raw = override_path.read_text(encoding="utf-8").strip()
-        data = json.loads(raw)
-        exp = int(data["expires_at"])
-    except Exception:
-        if prune:
-            try:
-                override_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return None
-    if exp <= now_epoch:
-        if prune:
-            try:
-                override_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return None
-    return exp
-
-def next_open_epoch(dt_local):
-    target_date = dt_local.date() if dt_local.hour < BLACKOUT_END_HOUR else (dt_local.date() + timedelta(days=1))
-    target_dt = datetime(target_date.year, target_date.month, target_date.day, BLACKOUT_END_HOUR, 0, 0, tzinfo=TZ)
-    return int(target_dt.timestamp())
-
-if cmd == "set-override":
-    if len(positional) != 1:
-        print("Usage: override <duration (e.g. 30m, 2h) | until-open>", file=sys.stderr)
-        sys.exit(64)
-    spec = positional[0].strip().lower()
-    if spec == "until-open":
-        if not in_blackout:
-            print(f"Currently outside blackout window ({now_local.strftime('%Y-%m-%d %H:%M:%S %Z')}); override not needed.", file=sys.stderr)
-            sys.exit(2)
-        exp = next_open_epoch(now_local)
-    else:
-        m = re.fullmatch(r"(\d+)([mh])", spec)
-        if not m:
-            print(f"Invalid duration {spec!r}. Use e.g. 30m, 2h, or until-open.", file=sys.stderr)
-            sys.exit(64)
-        amount = int(m.group(1))
-        unit = m.group(2)
-        secs = amount * (3600 if unit == "h" else 60)
-        if secs <= 0 or secs > MAX_OVERRIDE_SECS:
-            print("Override duration must be between 1m and 8h.", file=sys.stderr)
-            sys.exit(64)
-        exp = now_epoch + secs
-    exp_local = datetime.fromtimestamp(exp, tz=TZ)
-    payload = json.dumps({
-        "created_at": now_epoch,
-        "expires_at": exp,
-        "expires_tz": exp_local.isoformat(),
-    }, ensure_ascii=False)
-    tmp_path = override_path.with_name(override_path.name + f".tmp.{os.getpid()}")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, (payload + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, override_path)
-    print(f"Override active until {exp_local.strftime('%Y-%m-%d %H:%M:%S %Z')} (epoch {exp})")
-    sys.exit(0)
-
-exp = read_override(prune=(cmd == "gate"))
-allowed = (not in_blackout) or (exp is not None)
-window_span = f"{BLACKOUT_START_HOUR:02d}:00-{BLACKOUT_END_HOUR:02d}:00"
-open_span = f"{BLACKOUT_END_HOUR:02d}:00-24:00" if BLACKOUT_START_HOUR == 0 else f"{BLACKOUT_END_HOUR:02d}:00-{BLACKOUT_START_HOUR:02d}:00"
-window_label = f"blackout ({window_span})" if in_blackout else f"open ({open_span})"
-if exp is not None:
-    exp_local = datetime.fromtimestamp(exp, tz=TZ)
-    rem_mins = max(1, (exp - now_epoch + 59) // 60)
-    override_label = f"active until {exp_local.strftime('%H:%M %Z')} ({rem_mins}m left)"
-else:
-    override_label = "none"
-
-if cmd == "gate":
-    if allowed:
-        if not quiet:
-            reason = "override" if in_blackout else "open"
-            print(f"ALLOWED ({reason}) | {tz_name}={now_local.strftime('%Y-%m-%d %H:%M:%S %Z')} | override={override_label}")
-        sys.exit(0)
-    else:
-        if not quiet:
-            print(
-                f"Blocked by {tz_name} blackout window ({window_span}; current: "
-                f"{now_local.strftime('%Y-%m-%d %H:%M:%S %Z')}). "
-                f"Run '{ctl_path} override <2h|until-open>' "
-                f"to grant a temporary exception."
-            )
-        sys.exit(1)
-
-if cmd == "status":
-    desired = "allow" if allowed else "blackout"
-    print(f"{now_local.strftime('%Y-%m-%d %H:%M:%S %Z')} | window={window_label} | desired={desired} | override={override_label}")
-    sys.exit(0)
-
-if cmd == "tz-date":
-    print(now_local.strftime("%Y-%m-%d"))
-    sys.exit(0)
-
-sys.exit(64)
-PY
-}
-
-schedule_gate_eval() {
-  schedule_py gate "$@"
-}
-
-# Detect active claude or VM Firefox sessions owned by reviewer.
-# Prints comma-separated active session kinds (or empty line if idle); exits 0 on verified check, 2 if SSH unavailable.
-vm_active_sessions() {
-  vm_ssh "guest_user='$guest_user' guest_uid='$guest_uid'; "'
-    /usr/bin/python3 -I - "$guest_user" "$guest_uid" <<'\''PY'\''
-import os
-import pwd
-import subprocess
-import sys
-from pathlib import Path
-
-guest_user = sys.argv[1]
-guest_uid = sys.argv[2]
-reviewer_uid = pwd.getpwnam(guest_user).pw_uid
-active = set()
-
-for entry in Path("/proc").iterdir():
-    if not entry.name.isdigit():
-        continue
-    try:
-        st = entry.stat()
-    except OSError:
-        continue
-    if st.st_uid != reviewer_uid:
-        continue
-    try:
-        comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
-        raw_cmd = (entry / "cmdline").read_bytes()
-        argv = [p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p]
-    except OSError:
-        continue
-    if not argv:
-        continue
-    argv0_base = os.path.basename(argv[0])
-    joined = " ".join(argv)
-    if comm == "claude" or argv0_base == "claude" or "/.local/share/claude/versions/" in joined or "/.local/bin/claude" in argv[0]:
-        active.add("claude")
-    if comm in ("firefox", "firefox-bin", "MainThread") and ("/firefox" in joined or argv0_base in ("firefox", "firefox-bin")):
-        active.add("firefox")
-
-proc = subprocess.run(
-    ["sudo", "-n", "-u", guest_user, "-H", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{guest_uid}",
-     "systemctl", "--user", "is-active", "--quiet", "claude-browser.service"],
-    capture_output=True, timeout=5,
-)
-if proc.returncode == 0:
-    active.add("firefox")
-
-if active:
-    print(",".join(sorted(active)))
-PY
-  ' || return 2
-}
-
-notify_drain_once() {
-  active_kinds="$1"
-  today_tz=$(schedule_py tz-date) || today_tz=""
-  if [ -n "$today_tz" ] && [ -f "$drain_stamp" ] && [ "$(cat "$drain_stamp" 2>/dev/null || true)" = "$today_tz" ]; then
-    return 0
-  fi
-  (umask 077 && printf '%s\n' "$today_tz" >"$drain_stamp") 2>/dev/null || true
-  schedule_log_msg "[blackout] deferring vm-stop: active session(s) detected ($active_kinds)"
-  /usr/bin/osascript - "$env_name" "$active_kinds" <<'APPLESCRIPT' >/dev/null 2>&1 || true
-on run argv
-  set envName to item 1 of argv
-  set kinds to item 2 of argv
-  display notification "检测到活跃会话 (" & kinds & ")，将在结束后自动关机；如需强制关闭请运行 ctl.sh vm-stop" with title envName & " VM 延迟关机"
-end run
-APPLESCRIPT
-}
-
-schedule_reconcile_unlocked() {
-  if schedule_py gate --quiet; then
-    rm -f "$drain_stamp" 2>/dev/null || true
-    state=$(vm_state 2>/dev/null || printf 'unavailable')
-    if [ "$state" = Running ] && [ -f "$tunnel_flag" ] && agent_status "$label" >/dev/null 2>&1; then
-      return 0
-    fi
-    schedule_log_msg "[allow] reconciling VM and tunnel up (vm=$state)"
-    if err_out=$("$0" vm-start 2>&1 >/dev/null); then
-      schedule_log_msg "[allow] VM and tunnel ready"
-      return 0
-    else
-      err_tail=$(printf '%s\n' "$err_out" | tail -n 3 | tr '\n' ' ')
-      schedule_log_msg "[allow] vm-start failed; will retry on next tick: ${err_tail:-no stderr}"
-      return 1
-    fi
-  else
-    vm_err_file=""
-    vm_err_tail=""
-    vm_state_ok=1
-    if vm_err_file=$(mktemp "${TMPDIR:-/tmp}/agent-sandbox-vmstate.XXXXXX" 2>/dev/null); then
-      trap 'rm -f "$vm_err_file"' EXIT
-      if ! state=$(vm_state 2>"$vm_err_file"); then
-        vm_state_ok=0
-        vm_err_tail=$(tail -n 3 "$vm_err_file" 2>/dev/null | tr '\n' ' ')
-      fi
-      rm -f "$vm_err_file" 2>/dev/null || true
-      trap - EXIT
-    else
-      if ! state=$(vm_state 2>/dev/null); then
-        vm_state_ok=0
-        vm_err_tail="mktemp unavailable"
-      fi
-    fi
-    if [ "$vm_state_ok" -eq 0 ]; then
-      [ -n "$vm_err_tail" ] || vm_err_tail=$(printf '%s\n' "$state" | tail -n 3 | tr '\n' ' ')
-      schedule_log_msg "[blackout] vm_state query failed (${vm_err_tail:-no stderr}); cutting tunnel fail-closed"
-      if ! err_out=$(tunnel_stop 2>&1); then
-        err_tail=$(printf '%s\n' "$err_out" | tail -n 3 | tr '\n' ' ')
-        schedule_log_msg "[blackout] tunnel_stop also failed after vm_state error: ${err_tail:-no stderr}"
-      fi
-      return 1
-    fi
-    if [ "$state" != Running ]; then
-      rm -f "$drain_stamp" 2>/dev/null || true
-      brc=0
-      if [ -f "$tunnel_flag" ] || launchctl print "$domain/$label" >/dev/null 2>&1; then
-        if ! err_out=$(tunnel_stop 2>&1); then
-          err_tail=$(printf '%s\n' "$err_out" | tail -n 3 | tr '\n' ' ')
-          schedule_log_msg "[blackout] tunnel_stop failed while VM state=$state: ${err_tail:-no stderr}"
-          brc=1
-        fi
-      fi
-      if launchctl print "$domain/$vm_label" >/dev/null 2>&1; then
-        if ! err_out=$(launchctl bootout "$domain/$vm_label" 2>&1); then
-          err_tail=$(printf '%s\n' "$err_out" | tail -n 3 | tr '\n' ' ')
-          schedule_log_msg "[blackout] bootout $vm_label failed while VM state=$state: ${err_tail:-no stderr}"
-          brc=1
-        fi
-      fi
-      return "$brc"
-    fi
-
-    active_sessions=""
-    if active_sessions=$(vm_active_sessions 2>/dev/null); then
-      if [ -n "$active_sessions" ]; then
-        notify_drain_once "$active_sessions"
-        return 0
-      fi
-      rm -f "$drain_stamp" 2>/dev/null || true
-      schedule_log_msg "[blackout] VM idle; executing vm-stop"
-      if err_out=$("$0" vm-stop 2>&1 >/dev/null); then
-        schedule_log_msg "[blackout] VM and tunnel stopped"
-        return 0
-      else
-        err_tail=$(printf '%s\n' "$err_out" | tail -n 3 | tr '\n' ' ')
-        schedule_log_msg "[blackout] vm-stop returned non-zero; will retry on next tick: ${err_tail:-no stderr}"
-        return 1
-      fi
-    else
-      # VM is Running but SSH check failed: cut egress tunnel immediately (fail-closed) and retry VM check next tick
-      schedule_log_msg "[blackout] VM running but SSH session probe unavailable; cutting tunnel fail-closed and retrying next tick"
-      if ! err_out=$(tunnel_stop 2>&1); then
-        err_tail=$(printf '%s\n' "$err_out" | tail -n 3 | tr '\n' ' ')
-        schedule_log_msg "[blackout] tunnel_stop failed while SSH session probe unavailable: ${err_tail:-no stderr}"
-      fi
-      return 1
-    fi
-  fi
-}
-
-schedule_reconcile() {
-  notify_busy="${1:-}"
-  /usr/bin/python3 -I - "$schedule_lock" "$0" "$notify_busy" <<'PY'
-import fcntl, os, subprocess, sys
-
-lock_path, ctl_path, notify_busy = sys.argv[1], sys.argv[2], sys.argv[3]
-fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-try:
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        if notify_busy == "--notify-busy":
-            print("Reconcile already in progress; override state saved and will apply on next 60s tick.", file=sys.stderr)
-        sys.exit(0)
-    res = subprocess.run([ctl_path, "_schedule-reconcile-locked"])
-    sys.exit(res.returncode)
-finally:
-    os.close(fd)
-PY
 }
 
 vm_services_status() {
@@ -882,25 +501,14 @@ sys.exit(0 if healthy else 1)
 }
 
 usage() {
-  printf '%s\n' "Usage: $0 {status [--egress]|tunnel-stop|tunnel-start|vm-start|vm-stop|browser|browser-stop|schedule-status|schedule-gate [--quiet]|schedule-reconcile|override <duration|until-open> [--no-reconcile]|override-clear [--no-reconcile]}" >&2
+  printf '%s\n' "Usage: $0 {status [--egress]|tunnel-stop|tunnel-start|vm-start|vm-stop|browser|browser-stop}" >&2
   exit 64
-}
-
-schedule_agent_summary() {
-  if launchctl print "$domain/$schedule_label" >/dev/null 2>&1; then
-    printf '%s' 'loaded'
-  else
-    printf '%s' 'unloaded'
-  fi
 }
 
 case "${1:-}" in
   status)
     [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --egress ]; } || usage
     rc=0
-    sched_info=$(schedule_py status 2>/dev/null || printf 'unavailable')
-    sched_agent=$(schedule_agent_summary)
-    printf 'Schedule (%s): %s | agent=%s\n' "$egress_tz" "$sched_info" "$sched_agent"
     state=$(vm_state) || state=unavailable
     printf 'VM: %s\n' "${state:-unavailable}"
     printf '%s\n' 'VM LaunchAgent:'
@@ -954,10 +562,6 @@ case "${1:-}" in
     exec "$browser_script" --stop
     ;;
   vm-start)
-    if ! schedule_gate_eval --quiet; then
-      schedule_gate_eval >&2 || true
-      exit 1
-    fi
     state=$(vm_state)
     if [ "$state" != Running ]; then
       if ! launchctl print "$domain/$vm_label" >/dev/null 2>&1; then
@@ -1001,55 +605,6 @@ case "${1:-}" in
       launchctl bootout "$domain/$vm_label" || rc=1
     fi
     exit "$rc"
-    ;;
-  schedule-status)
-    sched_info=$(schedule_py status)
-    sched_agent=$(schedule_agent_summary)
-    printf 'Schedule (%s): %s | agent=%s\n' "$egress_tz" "$sched_info" "$sched_agent"
-    ;;
-  schedule-gate)
-    shift
-    schedule_gate_eval "$@"
-    ;;
-  schedule-reconcile)
-    schedule_reconcile
-    ;;
-  _schedule-reconcile-locked)
-    schedule_reconcile_unlocked
-    ;;
-  override)
-    shift
-    no_reconcile=0
-    dur=""
-    for arg in "$@"; do
-      case "$arg" in
-        --no-reconcile) no_reconcile=1 ;;
-        *)
-          [ -z "$dur" ] || usage
-          dur="$arg"
-          ;;
-      esac
-    done
-    [ -n "$dur" ] || usage
-    schedule_py set-override "$dur"
-    if [ "$no_reconcile" -eq 0 ]; then
-      schedule_reconcile --notify-busy
-    fi
-    ;;
-  override-clear)
-    shift
-    no_reconcile=0
-    for arg in "$@"; do
-      case "$arg" in
-        --no-reconcile) no_reconcile=1 ;;
-        *) usage ;;
-      esac
-    done
-    rm -f "$override_file"
-    printf '%s\n' 'Override cleared.'
-    if [ "$no_reconcile" -eq 0 ]; then
-      schedule_reconcile --notify-busy
-    fi
     ;;
   *) usage ;;
 esac

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Self-check test suite for agent-sandbox-vm (fully isolated from host launchd/HOME/Clash)."""
 
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -14,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -48,10 +46,6 @@ FORBIDDEN_PATH_PATTERNS = (
 
 def run(cmd, **kwargs):
     return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
-
-
-def ep(iso_utc):
-    return str(int(datetime.fromisoformat(iso_utc.replace("Z", "+00:00")).timestamp()))
 
 
 def parse_env_sh(path, home=None):
@@ -109,6 +103,10 @@ if not args:
 cmd = args[0]
 if cmd == "print" and len(args) >= 2:
     target = args[1]
+    forced_rc = st.get("print_exit_code")
+    if forced_rc is not None:
+        print(f"simulated launchctl print error {forced_rc} for {target}", file=sys.stderr)
+        sys.exit(int(forced_rc))
     if target in loaded:
         info = loaded[target]
         state = info.get("state", "not running")
@@ -184,14 +182,8 @@ if cmd == "list":
     if mode == "list_fail":
         print("simulated lima list failure", file=sys.stderr)
         sys.exit(1)
-    if mode == "list_empty":
-        sys.exit(0)
     if mode == "stopped":
         print("Stopped")
-        sys.exit(0)
-    if mode == "running_with_stderr_warn":
-        print("WARN[0000] benign lima status warning", file=sys.stderr)
-        print("Running")
         sys.exit(0)
     print("Running")
     sys.exit(0)
@@ -366,13 +358,12 @@ def test_deploy_isolated_lifecycle_and_plist_invariants():
         r = run([deploy_fake, "example"], env=env)
         assert r.returncode != 0 and "Live Lima config not found" in r.stderr, f"empty lima dir must be refused: {r.stderr}"
 
-        # 4. --init on example skips bootstrapping schedule when lima.yaml is absent
+        # 4. --init on example deploys host scripts & plists without requiring live lima.yaml or creating a schedule agent
         r = run([deploy_fake, "--init", "example"], env=env)
-        assert r.returncode == 0 and "skipped loading local.example-sandbox.schedule" in r.stdout, (
-            f"--init should skip schedule load when live lima.yaml absent: {r.stdout}\n{r.stderr}"
-        )
+        assert r.returncode == 0, f"--init failed when live lima.yaml absent: {r.stdout}\n{r.stderr}"
+        assert not (fake_home / "Library/LaunchAgents/local.example-sandbox.schedule.plist").exists()
         st = json.loads(lc_state.read_text(encoding="utf-8")) if lc_state.exists() else {"loaded": {}}
-        assert not any("local.example-sandbox.schedule" in k for k in st["loaded"]), "schedule must not be loaded during --init"
+        assert not any("schedule" in k for k in st["loaded"]), "no schedule agent should be loaded"
 
         # 5. Prepare a full synthetic env in fake_repo backed by fake_lima (independent of local non-example envs)
         synth_dir = fake_repo / "envs/synth"
@@ -407,11 +398,11 @@ def test_deploy_isolated_lifecycle_and_plist_invariants():
             f"ambient LIMA_HOME must NOT mask missing var in env.sh: rc={r.returncode} err={r.stderr}"
         )
 
-        # 5b. Invalid blackout hours (start==end) rejected BEFORE writing any files
-        bad_hr_env = re.sub(r'BLACKOUT_START_HOUR="[^"]*"', 'BLACKOUT_START_HOUR="8"', synth_env_patched)
-        synth_env_path.write_text(bad_hr_env, encoding="utf-8")
+        # 5b. Invalid EGRESS_TZ rejected BEFORE writing any files
+        bad_tz_env = re.sub(r'EGRESS_TZ="[^"]*"', 'EGRESS_TZ="Mars/Olympus_Mons"', synth_env_patched)
+        synth_env_path.write_text(bad_tz_env, encoding="utf-8")
         r = run([deploy_fake, "synth"], env=env)
-        assert r.returncode != 0 and not state_dir.exists(), "invalid blackout hours must fail before deploy"
+        assert r.returncode != 0 and not state_dir.exists(), "invalid EGRESS_TZ must fail before deploy"
 
         # 5c. Non-executable LIMA_BIN must fail --diff (never report Zero drift)
         bad_bin_env = re.sub(r'LIMA_BIN="[^"]*"', f'LIMA_BIN="{tmp}/no-such-limactl"', synth_env_orig)
@@ -422,11 +413,10 @@ def test_deploy_isolated_lifecycle_and_plist_invariants():
         # Restore valid patched env.sh and do normal deploy
         synth_env_path.write_text(synth_env_patched, encoding="utf-8")
         r = run([deploy_fake, "synth"], env=env)
-        assert r.returncode == 0 and "[load]    bootstrapped local.synth-vm.schedule" in r.stdout, (
+        assert r.returncode == 0 and "Deploy complete for synth-vm." in r.stdout, (
             f"normal deploy failed: {r.stdout}\n{r.stderr}"
         )
-        stamp = state_dir / ".schedule-plist.sha256"
-        assert stamp.is_file() and oct(stamp.stat().st_mode & 0o777) == "0o600"
+        assert not (fake_home / "Library/LaunchAgents/local.synth-vm.schedule.plist").exists()
         r = run([deploy_fake, "--diff", "synth"], env=env)
         assert r.returncode == 0 and "Zero drift" in r.stdout, f"expected zero drift after deploy: {r.stdout}\n{r.stderr}"
 
@@ -436,22 +426,79 @@ def test_deploy_isolated_lifecycle_and_plist_invariants():
         assert r.returncode != 0 and "dir mode 755 != expected 700" in r.stdout, f"dir mode drift missed: {r.stdout}"
         state_dir.chmod(0o700)
 
-        # 7. --no-reload stamp drift detection & convergence on next normal deploy
-        sched_tmpl = fake_repo / "templates/launchd/schedule.plist.tmpl"
-        sched_tmpl.write_text(
-            sched_tmpl.read_text(encoding="utf-8").replace("<integer>60</integer>", "<integer>61</integer>"),
-            encoding="utf-8",
+        # 7. Legacy schedule LaunchAgent & state files (incl. .schedule-override.tmp.<pid>) detected,
+        # preserved on --dry-run / --no-reload, fail-closed on launchctl query errors (112/127), and cleaned on deploy
+        uid = os.getuid()
+        domain = f"gui/{uid}"
+        legacy_sched_plist = fake_home / "Library/LaunchAgents/local.synth-vm.schedule.plist"
+        legacy_sched_plist.write_text("<plist/>", encoding="utf-8")
+        st = json.loads(lc_state.read_text(encoding="utf-8")) if lc_state.exists() else {"loaded": {}}
+        st.setdefault("loaded", {})[f"{domain}/local.synth-vm.schedule"] = {"state": "not running"}
+        lc_state.write_text(json.dumps(st), encoding="utf-8")
+        legacy_files = [
+            state_dir / ".schedule-plist.sha256",
+            state_dir / ".schedule-override",
+            state_dir / ".schedule-override.tmp.4242",
+            state_dir / ".schedule.lock",
+            state_dir / ".drain-notified-date",
+        ]
+        for lf in legacy_files:
+            lf.write_text("legacy\n", encoding="utf-8")
+        # Non-PID lookalike containing repeated prefix must NEVER be matched or deleted
+        non_legacy_lookalike = state_dir / ".schedule-override.tmp.backup.schedule-override.tmp.4242"
+        non_legacy_lookalike.write_text("keep-me\n", encoding="utf-8")
+
+        # 7a. --dry-run and --dry-run --no-reload must NOT delete legacy plist/state and must report accurately
+        r = run([deploy_fake, "--dry-run", "synth"], env=env)
+        assert r.returncode == 0 and "would remove legacy schedule LaunchAgent" in r.stdout, f"--dry-run legacy notice missing: {r.stdout}"
+        assert legacy_sched_plist.exists() and all(lf.exists() for lf in legacy_files), "--dry-run must not remove legacy files"
+        r = run([deploy_fake, "--dry-run", "--no-reload", "synth"], env=env)
+        assert r.returncode == 0 and "would leave loaded legacy local.synth-vm.schedule until reloaded" in r.stdout, (
+            f"--dry-run --no-reload must not claim it would remove loaded legacy agent: {r.stdout}"
         )
+
+        # 7b. --diff detects legacy LaunchAgent and all 5 legacy state files (incl. .schedule-override.tmp.<pid>), ignoring lookalike
+        r = run([deploy_fake, "--diff", "synth"], env=env)
+        assert r.returncode != 0 and "legacy schedule LaunchAgent" in r.stdout and ".schedule-override.tmp.4242" in r.stdout, (
+            f"legacy schedule drift missed: {r.stdout}"
+        )
+        assert non_legacy_lookalike.name not in r.stdout, f"lookalike file must not be flagged as legacy drift: {r.stdout}"
+
+        # 7c. --no-reload leaves loaded legacy agent AND keeps its plist on disk so cleanup evidence is not lost
         r = run([deploy_fake, "--no-reload", "synth"], env=env)
-        assert r.returncode == 0 and "reload deferred" in r.stdout, f"--no-reload failed: {r.stdout}\n{r.stderr}"
+        assert r.returncode == 0 and "left loaded until reloaded" in r.stdout, f"--no-reload legacy notice missing: {r.stdout}"
+        assert legacy_sched_plist.exists(), "--no-reload must keep legacy plist while service stays loaded"
         r = run([deploy_fake, "--diff", "synth"], env=env)
-        assert r.returncode != 0 and "loaded stamp" in r.stdout, f"--diff must flag --no-reload stale stamp: {r.stdout}"
+        assert r.returncode != 0 and "loaded=1" in r.stdout, f"--diff must still flag loaded legacy schedule: {r.stdout}"
+
+        # 7d. launchctl print errors other than 113 (e.g. 112 domain unavailable, 127 missing binary) must fail closed
+        for err_rc in (112, 127):
+            st_err = json.loads(lc_state.read_text(encoding="utf-8"))
+            st_err["print_exit_code"] = err_rc
+            lc_state.write_text(json.dumps(st_err), encoding="utf-8")
+            r_diff_err = run([deploy_fake, "--diff", "synth"], env=env)
+            assert r_diff_err.returncode != 0 and "Zero drift" not in r_diff_err.stdout and f"exit {err_rc}" in r_diff_err.stderr, (
+                f"--diff must fail closed on launchctl exit {err_rc}: rc={r_diff_err.returncode} out={r_diff_err.stdout} err={r_diff_err.stderr}"
+            )
+            r_dep_err = run([deploy_fake, "synth"], env=env)
+            assert r_dep_err.returncode != 0 and legacy_sched_plist.exists(), (
+                f"deploy must fail closed and keep plist on launchctl exit {err_rc}: rc={r_dep_err.returncode}"
+            )
+        st_ok = json.loads(lc_state.read_text(encoding="utf-8"))
+        st_ok.pop("print_exit_code", None)
+        lc_state.write_text(json.dumps(st_ok), encoding="utf-8")
+
+        # 7e. Normal deploy boots out legacy schedule, removes plist and all legacy state files (re-seed tmp file to verify deploy cleanup)
+        (state_dir / ".schedule-override.tmp.4242").write_text("legacy\n", encoding="utf-8")
         r = run([deploy_fake, "synth"], env=env)
-        assert r.returncode == 0 and "[reload]  reloaded local.synth-vm.schedule" in r.stdout, (
-            f"subsequent deploy must converge deferred schedule reload: {r.stdout}\n{r.stderr}"
+        assert r.returncode == 0 and "[unload]  booted out legacy local.synth-vm.schedule" in r.stdout, (
+            f"legacy schedule unload failed: {r.stdout}\n{r.stderr}"
         )
+        assert not legacy_sched_plist.exists() and all(not lf.exists() for lf in legacy_files)
+        assert non_legacy_lookalike.exists(), "non-PID lookalike file must NOT be deleted by legacy cleanup"
+        non_legacy_lookalike.unlink()
         r = run([deploy_fake, "--diff", "synth"], env=env)
-        assert r.returncode == 0 and "Zero drift" in r.stdout, f"expected zero drift after convergence: {r.stdout}"
+        assert r.returncode == 0 and "Zero drift" in r.stdout, f"expected zero drift after legacy cleanup: {r.stdout}"
 
         # 8. Orphan agentspeed-key LaunchAgent detected by --diff and cleaned up by normal deploy
         no_key_env = re.sub(r'AGENTSPEED_KEY_FILE="[^"]*"', 'AGENTSPEED_KEY_FILE=""', synth_env_patched)
@@ -517,25 +564,9 @@ def test_deploy_isolated_lifecycle_and_plist_invariants():
         assert tun_pl["KeepAlive"] == {"PathState": {f"{cfg['STATE_DIR']}/.tunnel-enabled": True}}, (
             f"proxy-tunnel.plist KeepAlive.PathState invariant broken: {tun_pl['KeepAlive']!r}"
         )
+        assert not (REPO / "templates/launchd/schedule.plist.tmpl").exists(), "schedule.plist.tmpl must remain removed"
 
-        # Verify repo schedule.plist.tmpl itself keeps StartInterval=60 and RunAtLoad=true
-        sched_text = (REPO / "templates/launchd/schedule.plist.tmpl").read_text(encoding="utf-8")
-        for k, v in (
-            ("__ENV_NAME__", cfg["ENV_NAME"]),
-            ("__STATE_DIR__", cfg["STATE_DIR"]),
-            ("__LIMA_BIN__", cfg["LIMA_BIN"]),
-            ("__LIMA_BIN_DIR__", str(Path(cfg["LIMA_BIN"]).parent)),
-            ("__LIMA_HOME__", cfg["LIMA_HOME"]),
-            ("__LIMA_INSTANCE__", cfg["LIMA_INSTANCE"]),
-            ("__AGENTSPEED_KEY_FILE__", cfg.get("AGENTSPEED_KEY_FILE", "")),
-        ):
-            sched_text = sched_text.replace(k, v)
-        sched_pl = plistlib.loads(sched_text.encode("utf-8"))
-        assert sched_pl["RunAtLoad"] is True
-        assert sched_pl["StartInterval"] == 60
-        assert sched_pl["ProgramArguments"][-1] == "schedule-reconcile"
-
-    print("[PASS] isolated deploy lifecycle, guards, --no-reload convergence, redaction, and plist invariants")
+    print("[PASS] isolated deploy lifecycle, guards, legacy schedule cleanup, redaction, and plist invariants")
 
 
 def test_missing_and_incomplete_env_fail_closed():
@@ -559,7 +590,7 @@ def test_missing_and_incomplete_env_fail_closed():
         flag.touch(mode=0o600)
 
         # Missing env.sh
-        assert run([str(tmp / "ctl.sh"), "schedule-gate"], env=iso_env).returncode != 0
+        assert run([str(tmp / "ctl.sh"), "status"], env=iso_env).returncode != 0
         r_tun = run([str(tmp / "proxy-tunnel.sh")], env=iso_env)
         assert r_tun.returncode != 0 and not flag.exists(), "proxy-tunnel.sh must fail closed and clear flag without env.sh"
         assert run([str(tmp / "open-claude-browser.sh"), "--status"], env=iso_env).returncode != 0
@@ -586,108 +617,10 @@ def test_missing_and_incomplete_env_fail_closed():
     print("[PASS] missing/incomplete env.sh fail-closed & emergency vm-stop safety")
 
 
-def test_schedule_dst_overrides_and_deterministic_tunnel_gate():
-    with tempfile.TemporaryDirectory(prefix="agent-sandbox-test-") as td:
-        tmp = Path(td)
-        fake_home = tmp / "home"
-        fake_home.mkdir(mode=0o700)
-        fake_bin = tmp / "bin"
-        fake_bin.mkdir(mode=0o700)
-        write_mock_launchctl(fake_bin, tmp / "lc.json", tmp / "calls.log")
-        iso_env = make_isolated_env(fake_home, fake_bin)
-
-        for name in ("ctl.sh", "proxy-tunnel.sh"):
-            dst = tmp / name
-            shutil.copy2(REPO / "host" / name, dst)
-            dst.chmod(0o700)
-        ny_env = re.sub(
-            r'EGRESS_TZ="[^"]*"',
-            'EGRESS_TZ="America/New_York"',
-            (REPO / "envs/example/env.sh").read_text(encoding="utf-8"),
-        )
-        (tmp / "env.sh").write_text(ny_env, encoding="utf-8")
-
-        ctl = str(tmp / "ctl.sh")
-        proxy_sh = str(tmp / "proxy-tunnel.sh")
-        override_file = tmp / ".schedule-override"
-        tunnel_flag = tmp / ".tunnel-enabled"
-
-        ny_cases = [
-            ("2026-12-07T04:59:59Z", 0, "Winter 23:59:59 EST -> allow"),
-            ("2026-12-07T05:00:00Z", 1, "Winter 00:00:00 EST -> blackout"),
-            ("2026-12-07T12:59:59Z", 1, "Winter 07:59:59 EST -> blackout"),
-            ("2026-12-07T13:00:00Z", 0, "Winter 08:00:00 EST -> allow"),
-            ("2026-03-08T04:59:59Z", 0, "DST SpringFwd 23:59:59 EST -> allow"),
-            ("2026-03-08T05:00:00Z", 1, "DST SpringFwd 00:00:00 EST -> blackout"),
-            ("2026-03-08T07:30:00Z", 1, "DST SpringFwd 03:30:00 EDT -> blackout"),
-            ("2026-03-08T11:59:59Z", 1, "DST SpringFwd 07:59:59 EDT -> blackout"),
-            ("2026-03-08T12:00:00Z", 0, "DST SpringFwd 08:00:00 EDT -> allow"),
-            ("2026-07-15T03:59:59Z", 0, "Summer 23:59:59 EDT -> allow"),
-            ("2026-07-15T04:00:00Z", 1, "Summer 00:00:00 EDT -> blackout"),
-            ("2026-07-15T11:59:59Z", 1, "Summer 07:59:59 EDT -> blackout"),
-            ("2026-07-15T12:00:00Z", 0, "Summer 08:00:00 EDT -> allow"),
-            ("2026-11-01T05:30:00Z", 1, "DST FallBack 01:30:00 EDT -> blackout"),
-            ("2026-11-01T06:30:00Z", 1, "DST FallBack 01:30:00 EST -> blackout"),
-            ("2026-11-01T12:59:59Z", 1, "DST FallBack 07:59:59 EST -> blackout"),
-            ("2026-11-01T13:00:00Z", 0, "DST FallBack 08:00:00 EST -> allow"),
-        ]
-        for iso, exp_rc, label in ny_cases:
-            r = run([ctl, "schedule-gate", "--now", ep(iso)], env=iso_env)
-            assert r.returncode == exp_rc, f"FAIL {label}: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
-
-        # Corrupt override must fail-closed & prune
-        override_file.write_text("{bad-json", encoding="utf-8")
-        r = run([ctl, "schedule-gate", "--now", ep("2026-12-07T06:00:00Z")], env=iso_env)
-        assert r.returncode == 1 and not override_file.exists()
-
-        # Invalid durations rejected
-        for bad in ("0m", "9h", "-1h", "abc", "2d"):
-            r = run([ctl, "override", bad, "--no-reconcile"], env=iso_env)
-            assert r.returncode != 0 and not override_file.exists(), f"bad duration accepted: {bad}"
-
-        # Valid override & clear
-        r = run([ctl, "override", "30m", "--no-reconcile"], env=iso_env)
-        assert r.returncode == 0 and override_file.exists()
-        assert oct(override_file.stat().st_mode & 0o777) == "0o600"
-        r = run([ctl, "override-clear", "--no-reconcile"], env=iso_env)
-        assert r.returncode == 0 and not override_file.exists()
-
-        # Invalid blackout hour configurations rejected (start==end, out-of-range, non-int)
-        base_env = ny_env
-        for s_hr, e_hr in (("0", "0"), ("8", "8"), ("-1", "8"), ("0", "24"), ("abc", "8")):
-            mod = re.sub(r'BLACKOUT_START_HOUR="[^"]*"', f'BLACKOUT_START_HOUR="{s_hr}"', base_env)
-            mod = re.sub(r'BLACKOUT_END_HOUR="[^"]*"', f'BLACKOUT_END_HOUR="{e_hr}"', mod)
-            (tmp / "env.sh").write_text(mod, encoding="utf-8")
-            r = run([ctl, "schedule-gate", "--now", ep("2026-12-07T06:00:00Z")], env=iso_env)
-            assert r.returncode == 2, f"Invalid hours ({s_hr},{e_hr}) expected rc=2, got {r.returncode}"
-
-        # Multi-TZ check (America/Los_Angeles from envs/example/env.sh)
-        shutil.copy2(REPO / "envs/example/env.sh", tmp / "env.sh")
-        assert run([ctl, "schedule-gate", "--now", ep("2026-12-07T15:59:59Z")], env=iso_env).returncode == 1
-        assert run([ctl, "schedule-gate", "--now", ep("2026-12-07T16:00:00Z")], env=iso_env).returncode == 0
-
-        # Deterministic proxy-tunnel.sh stale-flag test (always inside blackout regardless of current clock)
-        now_h = datetime.now(ZoneInfo("America/New_York")).hour
-        end_h = (now_h + 2) % 24
-        det_env = re.sub(r'BLACKOUT_START_HOUR="[^"]*"', f'BLACKOUT_START_HOUR="{now_h}"', base_env)
-        det_env = re.sub(r'BLACKOUT_END_HOUR="[^"]*"', f'BLACKOUT_END_HOUR="{end_h}"', det_env)
-        (tmp / "env.sh").write_text(det_env, encoding="utf-8")
-        assert run([ctl, "schedule-gate", "--quiet"], env=iso_env).returncode == 1
-        tunnel_flag.touch(mode=0o600)
-        r = run([proxy_sh], env=iso_env)
-        assert r.returncode == 0 and not tunnel_flag.exists(), (
-            f"Deterministic proxy-tunnel stale-flag cleanup failed: rc={r.returncode} exists={tunnel_flag.exists()}"
-        )
-
-    print("[PASS] schedule DST/boundary/invalid-hours/override/deterministic proxy-tunnel gate")
-
-
-def test_stop_and_blackout_failure_semantics():
-    """Regression suite for C1 & shutdown/reconcile error propagation (100% isolated)."""
+def test_stop_failure_semantics():
+    """Regression suite for shutdown ordering & error propagation (100% isolated)."""
     uid = os.getuid()
     domain = f"gui/{uid}"
-    now_h = datetime.now(ZoneInfo("America/New_York")).hour
-    end_h = (now_h + 2) % 24
 
     def setup_sandbox(tmp, lima_mode, loaded_agents=(), fail_bootout=()):
         fake_home = tmp / "home"
@@ -717,9 +650,6 @@ def test_stop_and_blackout_failure_semantics():
         env_text = re.sub(r'ENV_NAME="[^"]*"', 'ENV_NAME="test-iso"', env_text)
         env_text = re.sub(r'LIMA_BIN="[^"]*"', f'LIMA_BIN="{fake_lima}"', env_text)
         env_text = re.sub(r'LIMA_INSTANCE="[^"]*"', 'LIMA_INSTANCE="test-iso"', env_text)
-        env_text = re.sub(r'EGRESS_TZ="[^"]*"', 'EGRESS_TZ="America/New_York"', env_text)
-        env_text = re.sub(r'BLACKOUT_START_HOUR="[^"]*"', f'BLACKOUT_START_HOUR="{now_h}"', env_text)
-        env_text = re.sub(r'BLACKOUT_END_HOUR="[^"]*"', f'BLACKOUT_END_HOUR="{end_h}"', env_text)
         (state_dir / "env.sh").write_text(env_text, encoding="utf-8")
         return state_dir, call_log, lc_state, make_isolated_env(fake_home, fake_bin)
 
@@ -770,125 +700,25 @@ def test_stop_and_blackout_failure_semantics():
         assert r_ts.returncode != 0, "tunnel-stop must fail when .tunnel-enabled cannot be removed"
         assert r_vs.returncode != 0, "vm-stop must fail when tunnel_stop cannot remove .tunnel-enabled"
 
-    # Case D: schedule-reconcile in blackout when vm_state fails MUST cut tunnel, log error, and return 1
+    # Case D: vm-stop continues remaining cleanup and returns rc=1 when bootout fails; removed subcommands exit 64
     with tempfile.TemporaryDirectory(prefix="agent-sandbox-stopD-") as td:
         state_dir, _, lc_state, iso_env = setup_sandbox(
             Path(td),
-            lima_mode="list_fail",
-            loaded_agents=("local.test-iso.proxy-tunnel",),
-        )
-        flag = state_dir / ".tunnel-enabled"
-        flag.touch(mode=0o600)
-        r = run([str(state_dir / "ctl.sh"), "schedule-reconcile"], env=iso_env)
-        assert r.returncode == 1, f"blackout reconcile must return 1 on vm_state failure, got {r.returncode}"
-        assert not flag.exists(), "blackout reconcile must still cut tunnel fail-closed on vm_state failure"
-        assert json.loads(lc_state.read_text(encoding="utf-8"))["loaded"] == {}
-        log_text = (state_dir / "schedule.log").read_text(encoding="utf-8")
-        assert "vm_state query failed" in log_text and "simulated lima list failure" in log_text
-
-    # Case E: schedule-reconcile in blackout when VM is Stopped but bootout fails MUST return 1 and log error
-    with tempfile.TemporaryDirectory(prefix="agent-sandbox-stopE-") as td:
-        state_dir, _, _, iso_env = setup_sandbox(
-            Path(td),
             lima_mode="stopped",
             loaded_agents=("local.test-iso.proxy-tunnel", "local.test-iso.vm"),
-            fail_bootout=("local.test-iso.proxy-tunnel", "local.test-iso.vm"),
-        )
-        r = run([str(state_dir / "ctl.sh"), "schedule-reconcile"], env=iso_env)
-        assert r.returncode == 1, f"blackout reconcile must not mask bootout failure, got {r.returncode}"
-        log_text = (state_dir / "schedule.log").read_text(encoding="utf-8")
-        assert "tunnel_stop failed" in log_text and "bootout local.test-iso.vm failed" in log_text
-
-    # Case F: schedule-reconcile in blackout when limactl list emits stderr WARN + stdout Running (rc=0)
-    # MUST treat state as Running (NOT misclassify as non-Running and bypass session drain / bootout VM!)
-    with tempfile.TemporaryDirectory(prefix="agent-sandbox-stopF-") as td:
-        state_dir, _, lc_state, iso_env = setup_sandbox(
-            Path(td),
-            lima_mode="running_with_stderr_warn",
-            loaded_agents=("local.test-iso.proxy-tunnel", "local.test-iso.vm"),
+            fail_bootout=("local.test-iso.proxy-tunnel",),
         )
         flag = state_dir / ".tunnel-enabled"
         flag.touch(mode=0o600)
-        r = run([str(state_dir / "ctl.sh"), "schedule-reconcile"], env=iso_env)
-        assert r.returncode == 1, f"expected rc=1 (Running + SSH unavailable), got {r.returncode}"
-        loaded_after = json.loads(lc_state.read_text(encoding="utf-8"))["loaded"]
-        assert f"{domain}/local.test-iso.vm" in loaded_after, (
-            f"stderr warning caused Running VM to be misclassified and booted out! loaded={loaded_after}"
-        )
-        assert f"{domain}/local.test-iso.proxy-tunnel" not in loaded_after and not flag.exists(), (
-            "proxy-tunnel must still be cut fail-closed when Running VM SSH probe is unavailable"
-        )
-        log_text = (state_dir / "schedule.log").read_text(encoding="utf-8")
-        assert "VM running but SSH session probe unavailable" in log_text, f"expected Running path in log: {log_text}"
+        r = run([str(state_dir / "ctl.sh"), "vm-stop"], env=iso_env)
+        assert r.returncode == 1 and not flag.exists(), "vm-stop must propagate tunnel bootout error and still clear flag"
+        remaining = json.loads(lc_state.read_text(encoding="utf-8"))["loaded"]
+        assert f"{domain}/local.test-iso.vm" not in remaining, "vm-stop must still bootout VM after tunnel bootout error"
+        for removed_cmd in ("schedule-gate", "schedule-status", "schedule-reconcile", "override"):
+            r_old = run([str(state_dir / "ctl.sh"), removed_cmd], env=iso_env)
+            assert r_old.returncode == 64 and "Usage:" in r_old.stderr, f"removed subcommand {removed_cmd} expected rc=64"
 
-    # Case G: schedule-reconcile in blackout when TMPDIR is unusable (mktemp fails) and vm_state fails
-    # MUST still cut egress tunnel fail-closed and return 1 (mktemp failure must never skip tunnel_stop!)
-    with tempfile.TemporaryDirectory(prefix="agent-sandbox-stopG-") as td:
-        state_dir, _, lc_state, iso_env = setup_sandbox(
-            Path(td),
-            lima_mode="list_fail",
-            loaded_agents=("local.test-iso.proxy-tunnel",),
-        )
-        flag = state_dir / ".tunnel-enabled"
-        flag.touch(mode=0o600)
-        bad_tmp_env = {**iso_env, "TMPDIR": str(Path(td) / "nonexistent-tmp-dir")}
-        r = run([str(state_dir / "ctl.sh"), "schedule-reconcile"], env=bad_tmp_env)
-        assert r.returncode == 1, f"expected rc=1 when mktemp & vm_state fail, got {r.returncode}"
-        assert not flag.exists(), "mktemp failure must NOT prevent removing .tunnel-enabled"
-        assert json.loads(lc_state.read_text(encoding="utf-8"))["loaded"] == {}, (
-            "mktemp failure must NOT prevent booting out proxy-tunnel"
-        )
-        log_text = (state_dir / "schedule.log").read_text(encoding="utf-8")
-        assert "vm_state query failed" in log_text
-
-    # Case H: unwritable schedule.log (0400) MUST NEVER block blackout tunnel_stop or VM cleanup (even combined with mktemp failure)
-    with tempfile.TemporaryDirectory(prefix="agent-sandbox-stopH-") as td:
-        state_dir, _, lc_state, iso_env = setup_sandbox(
-            Path(td),
-            lima_mode="list_fail",
-            loaded_agents=("local.test-iso.proxy-tunnel",),
-        )
-        flag = state_dir / ".tunnel-enabled"
-        flag.touch(mode=0o600)
-        ro_log = state_dir / "schedule.log"
-        ro_log.write_text("existing\n", encoding="utf-8")
-        ro_log.chmod(0o400)
-        try:
-            bad_tmp_env = {**iso_env, "TMPDIR": str(Path(td) / "nonexistent-tmp-dir")}
-            r = run([str(state_dir / "ctl.sh"), "schedule-reconcile"], env=bad_tmp_env)
-            assert r.returncode == 1
-            assert not flag.exists(), "unwritable schedule.log must NOT prevent removing .tunnel-enabled"
-            assert json.loads(lc_state.read_text(encoding="utf-8"))["loaded"] == {}, (
-                "unwritable schedule.log must NOT prevent booting out proxy-tunnel"
-            )
-            assert "schedule.log unwritable" in r.stderr
-        finally:
-            ro_log.chmod(0o600)
-
-    # Case H2: unwritable schedule.log (0400) when VM is Running (SSH unavailable) still cuts tunnel fail-closed
-    with tempfile.TemporaryDirectory(prefix="agent-sandbox-stopH2-") as td:
-        state_dir, _, lc_state, iso_env = setup_sandbox(
-            Path(td),
-            lima_mode="running_with_stderr_warn",
-            loaded_agents=("local.test-iso.proxy-tunnel", "local.test-iso.vm"),
-        )
-        flag = state_dir / ".tunnel-enabled"
-        flag.touch(mode=0o600)
-        ro_log = state_dir / "schedule.log"
-        ro_log.write_text("existing\n", encoding="utf-8")
-        ro_log.chmod(0o400)
-        try:
-            r = run([str(state_dir / "ctl.sh"), "schedule-reconcile"], env=iso_env)
-            assert r.returncode == 1
-            assert not flag.exists()
-            loaded_after = json.loads(lc_state.read_text(encoding="utf-8"))["loaded"]
-            assert f"{domain}/local.test-iso.proxy-tunnel" not in loaded_after
-            assert f"{domain}/local.test-iso.vm" in loaded_after
-            assert "schedule.log unwritable" in r.stderr
-        finally:
-            ro_log.chmod(0o600)
-
-    print("[PASS] stop & blackout failure semantics (ordering, vm_state stderr/mktemp/log resilience, rm/bootout propagation)")
+    print("[PASS] stop failure semantics (tunnel-first ordering, vm_state/bootout/rm propagation, removed subcommands)")
 
 
 def test_env_yaml_guest_consistency():
@@ -1089,8 +919,7 @@ if __name__ == "__main__":
     test_lima_yaml_validation()
     test_deploy_isolated_lifecycle_and_plist_invariants()
     test_missing_and_incomplete_env_fail_closed()
-    test_schedule_dst_overrides_and_deterministic_tunnel_gate()
-    test_stop_and_blackout_failure_semantics()
+    test_stop_failure_semantics()
     test_env_yaml_guest_consistency()
     test_clash_first_hop_offline()
     print("ALL TESTS PASSED")

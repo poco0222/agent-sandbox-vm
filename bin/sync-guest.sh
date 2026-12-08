@@ -3,7 +3,7 @@ set -eu
 
 # Pull non-secret guest scripts/units from a RUNNING sandbox VM into templates/guest/<env>/
 # (read-only on the guest; refuses symlinks; stages & secret-scans in a temp dir before updating the working tree).
-# Refuses to wake a stopped VM (safe during blackout windows) and never reads credentials or /etc/mihomo/config.yaml.
+# Refuses to wake a stopped VM and never reads credentials or /etc/mihomo/config.yaml.
 
 repo_root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 
@@ -37,7 +37,7 @@ if ! state=$(LIMA_HOME="$LIMA_HOME" "$LIMA_BIN" list --format '{{.Status}}' "$LI
   exit 1
 fi
 if [ "$state" != Running ]; then
-  printf 'VM %s is %s (refusing to wake VM). Run again during its open window.\n' "$LIMA_INSTANCE" "${state:-unavailable}" >&2
+  printf 'VM %s is %s (refusing to wake VM). Start it with ctl.sh vm-start before syncing.\n' "$LIMA_INSTANCE" "${state:-unavailable}" >&2
   exit 1
 fi
 
