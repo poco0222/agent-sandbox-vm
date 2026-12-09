@@ -120,6 +120,12 @@ def egress_sample():
             'city': _clean_meta_str(data.get('city'), 80),
             'org': _clean_meta_str(data.get('org'), 120),
         }
+        # Optional city-level coordinates from this same response. Older samples omit them.
+        loc = data.get('loc')
+        if isinstance(loc, str) and re.fullmatch(r'-?\d{1,3}(?:\.\d{1,12})?,-?\d{1,3}(?:\.\d{1,12})?', loc):
+            lat, lon = map(float, loc.split(','))
+            if abs(lat) <= 90 and abs(lon) <= 180:
+                result['meta']['loc'] = loc
         result.update(actual=actual, status='pass' if matched else 'fail',
                       reason='matched' if matched else 'mismatch')
     except subprocess.TimeoutExpired:

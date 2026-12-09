@@ -1,148 +1,300 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-09T06:00:00Z",
-  "title": "Design System: Sandbox VM Status Panel",
+  "generatedAt": "2026-12-09T08:52:46Z",
+  "title": "Design System: Sandbox VM 状态面板",
   "extensions": {
     "colorMeta": {
-      "graphite-ground": {
+      "page": {
+        "displayName": "画布",
         "role": "neutral",
-        "displayName": "Graphite Ground",
-        "canonical": "#111214",
-        "tonalRamp": ["#0a0b0d", "#111214", "#15171a", "#191b1f", "#262930", "#49505e", "#929aa8", "#e8eaee"]
+        "canonical": "#f5f5f7",
+        "tonalRamp": [
+          "oklch(15% 0.0027 286.4)",
+          "oklch(27% 0.0027 286.4)",
+          "oklch(38% 0.0027 286.4)",
+          "oklch(49% 0.0027 286.4)",
+          "oklch(60% 0.0027 286.4)",
+          "oklch(71% 0.0027 286.4)",
+          "oklch(83% 0.0027 286.4)",
+          "oklch(95% 0.0027 286.4)"
+        ]
       },
-      "console-cobalt": {
+      "surface": {
+        "displayName": "亮色表面",
+        "role": "neutral",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.0000 89.9)",
+          "oklch(27% 0.0000 89.9)",
+          "oklch(38% 0.0000 89.9)",
+          "oklch(49% 0.0000 89.9)",
+          "oklch(60% 0.0000 89.9)",
+          "oklch(71% 0.0000 89.9)",
+          "oklch(83% 0.0000 89.9)",
+          "oklch(95% 0.0000 89.9)"
+        ]
+      },
+      "ink": {
+        "displayName": "主文字",
+        "role": "neutral",
+        "canonical": "#1c1d21",
+        "tonalRamp": [
+          "oklch(15% 0.0078 274.6)",
+          "oklch(27% 0.0078 274.6)",
+          "oklch(38% 0.0078 274.6)",
+          "oklch(49% 0.0078 274.6)",
+          "oklch(60% 0.0078 274.6)",
+          "oklch(71% 0.0078 274.6)",
+          "oklch(83% 0.0078 274.6)",
+          "oklch(95% 0.0078 274.6)"
+        ]
+      },
+      "muted": {
+        "displayName": "次级文字",
+        "role": "neutral",
+        "canonical": "#60636d",
+        "tonalRamp": [
+          "oklch(15% 0.0163 272.5)",
+          "oklch(27% 0.0163 272.5)",
+          "oklch(38% 0.0163 272.5)",
+          "oklch(49% 0.0163 272.5)",
+          "oklch(60% 0.0163 272.5)",
+          "oklch(71% 0.0163 272.5)",
+          "oklch(83% 0.0163 272.5)",
+          "oklch(95% 0.0163 272.5)"
+        ]
+      },
+      "exit": {
+        "displayName": "深蓝出口",
+        "role": "neutral",
+        "canonical": "#121a2a",
+        "tonalRamp": [
+          "oklch(15% 0.0338 263.5)",
+          "oklch(27% 0.0338 263.5)",
+          "oklch(38% 0.0338 263.5)",
+          "oklch(49% 0.0338 263.5)",
+          "oklch(60% 0.0338 263.5)",
+          "oklch(71% 0.0338 263.5)",
+          "oklch(83% 0.0338 263.5)",
+          "oklch(95% 0.0300 263.5)"
+        ]
+      },
+      "expected": {
+        "displayName": "预期读数",
+        "role": "neutral",
+        "canonical": "#abb9cc",
+        "tonalRamp": [
+          "oklch(15% 0.0312 256.0)",
+          "oklch(27% 0.0312 256.0)",
+          "oklch(38% 0.0312 256.0)",
+          "oklch(49% 0.0312 256.0)",
+          "oklch(60% 0.0312 256.0)",
+          "oklch(71% 0.0312 256.0)",
+          "oklch(83% 0.0312 256.0)",
+          "oklch(95% 0.0300 256.0)"
+        ]
+      },
+      "action": {
+        "displayName": "检测按钮",
         "role": "primary",
-        "displayName": "Console Cobalt",
-        "canonical": "#23599c",
-        "tonalRamp": ["#1a2433", "#1c4980", "#23599c", "#2b68b3", "#3672bd", "#4c86cf", "#6cb6ff", "#f1f6fc"]
+        "canonical": "#0067d5",
+        "tonalRamp": [
+          "oklch(15% 0.0750 256.9)",
+          "oklch(27% 0.1350 256.9)",
+          "oklch(38% 0.1874 256.9)",
+          "oklch(49% 0.1874 256.9)",
+          "oklch(60% 0.1874 256.9)",
+          "oklch(71% 0.1740 256.9)",
+          "oklch(83% 0.1020 256.9)",
+          "oklch(95% 0.0300 256.9)"
+        ]
       },
-      "syntax-pass": {
-        "role": "semantic",
-        "displayName": "Syntax Emerald",
-        "canonical": "#53c685",
-        "tonalRamp": ["#14221b", "#1c382a", "#285741", "#357a59", "#44a170", "#53c685", "#8ccca8", "#cbead8"]
+      "coverage": {
+        "displayName": "已采信号",
+        "role": "secondary",
+        "canonical": "#6999d5",
+        "tonalRamp": [
+          "oklch(15% 0.0750 254.5)",
+          "oklch(27% 0.1036 254.5)",
+          "oklch(38% 0.1036 254.5)",
+          "oklch(49% 0.1036 254.5)",
+          "oklch(60% 0.1036 254.5)",
+          "oklch(71% 0.1036 254.5)",
+          "oklch(83% 0.1020 254.5)",
+          "oklch(95% 0.0300 254.5)"
+        ]
       },
-      "syntax-fail": {
-        "role": "semantic",
-        "displayName": "Syntax Vermilion",
-        "canonical": "#f47670",
-        "tonalRamp": ["#261617", "#3b2727", "#5e2c2c", "#9e2d28", "#b93832", "#f47670", "#dca19e", "#ff9c97"]
+      "unmeasured": {
+        "displayName": "待采信号",
+        "role": "neutral",
+        "canonical": "#dde0e7",
+        "tonalRamp": [
+          "oklch(15% 0.0101 267.4)",
+          "oklch(27% 0.0101 267.4)",
+          "oklch(38% 0.0101 267.4)",
+          "oklch(49% 0.0101 267.4)",
+          "oklch(60% 0.0101 267.4)",
+          "oklch(71% 0.0101 267.4)",
+          "oklch(83% 0.0101 267.4)",
+          "oklch(95% 0.0101 267.4)"
+        ]
       },
-      "syntax-warn": {
-        "role": "semantic",
-        "displayName": "Syntax Amber",
-        "canonical": "#e5b756",
-        "tonalRamp": ["#231d13", "#2e2517", "#574521", "#876928", "#b58b35", "#e5b756", "#d2b67c", "#f2e1be"]
-      },
-      "syntax-unknown": {
-        "role": "semantic",
-        "displayName": "Syntax Steel Blue",
-        "canonical": "#79b8ff",
-        "tonalRamp": ["#151e29", "#1c2838", "#2d4663", "#38608c", "#5085bd", "#79b8ff", "#9fbce0", "#d4e6fa"]
+      "historical": {
+        "displayName": "历史覆盖",
+        "role": "neutral",
+        "canonical": "#929ba9",
+        "tonalRamp": [
+          "oklch(15% 0.0230 259.2)",
+          "oklch(27% 0.0230 259.2)",
+          "oklch(38% 0.0230 259.2)",
+          "oklch(49% 0.0230 259.2)",
+          "oklch(60% 0.0230 259.2)",
+          "oklch(71% 0.0230 259.2)",
+          "oklch(83% 0.0230 259.2)",
+          "oklch(95% 0.0230 259.2)"
+        ]
       }
     },
     "typographyMeta": {
-      "score": { "displayName": "Assay Score (1080p)", "purpose": "0-100 FuckClaude reference score at 1920x1080 (24px)." },
-      "score-qhd": { "displayName": "Assay Score (1440p)", "purpose": "0-100 FuckClaude reference score at 2560x1440 (36px)." },
-      "verdict": { "displayName": "Verdict (1080p)", "purpose": "Top 4-column operational verdict at 1920x1080 (20px)." },
-      "verdict-qhd": { "displayName": "Verdict (1440p)", "purpose": "Top 4-column operational verdict at 2560x1440 (28px)." },
-      "title": { "displayName": "Console Title", "purpose": "Top command bar title (16px @ 1080p -> 20px @ 1440p)." },
-      "heading": { "displayName": "Section Heading & Primary Readout (1080p)", "purpose": "Pane headings, egress IP/TZ actuals, and inspector primary comparison values (15px)." },
-      "heading-qhd": { "displayName": "Section Heading & Primary Readout (1440p)", "purpose": "Pane headings, egress IP/TZ actuals, and inspector primary comparison values at 2560x1440 (18px)." },
-      "body": { "displayName": "Body & Primary Row", "purpose": "Check names, signal names, inspector specification values, and alert banners (14px -> 16px)." },
-      "data": { "displayName": "Data & Controls", "purpose": "Check summaries, status readouts, mono telemetry, buttons, filter tabs, and automation/device rows (13px -> 15px)." },
-      "meta": { "displayName": "Metadata & Footnotes", "purpose": "Timestamps, expected hints, table column headers, inspector labels, footer, and SVG gauge ticks (12px -> 14px)." }
+      "body": {
+        "displayName": "正文",
+        "purpose": "面板正文及技术字段。"
+      },
+      "page-heading": {
+        "displayName": "页面标题",
+        "purpose": "检测概览。"
+      },
+      "address": {
+        "displayName": "IP 读数",
+        "purpose": "按地址段对齐，预期读数采用较轻字重。"
+      },
+      "result": {
+        "displayName": "Firefox 结论",
+        "purpose": "风险等级或当前采样状态。"
+      },
+      "score": {
+        "displayName": "参考分与项数",
+        "purpose": "配合分母和读数名称。"
+      },
+      "sample-meta": {
+        "displayName": "采样记录",
+        "purpose": "时间与补充说明。"
+      }
     },
-    "shadows": [],
+    "shadows": [
+      {
+        "name": "exit-card",
+        "value": "0 11px 23px -19px rgba(13,29,54,.47)",
+        "purpose": "深色出口卡的外缘。"
+      },
+      {
+        "name": "report-card",
+        "value": "0 5px 22px -14px rgba(34,47,70,.28), 0 0 0 1px rgba(36,45,62,.045)",
+        "purpose": "白色报告卡与画布之间。"
+      },
+      {
+        "name": "check-list",
+        "value": "0 1px 3px rgba(35,38,53,.055)",
+        "purpose": "整组检查项共享的外缘。"
+      }
+    ],
     "motion": [
-      { "name": "ease-console", "value": "cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "120-140ms state transitions for button hovers, row selection, and filter tabs." },
-      { "name": "refresh-spin", "value": "0.9s linear infinite", "purpose": "Refresh glyph rotation while /api/status is in flight; disabled under prefers-reduced-motion." }
+      {
+        "name": "report-reveal",
+        "value": "reveal 0.2s ease-out",
+        "purpose": "打开报告时展开，减少动态效果时关闭。"
+      }
     ],
     "breakpoints": [
-      { "name": "qhd-scale", "value": "2240px" },
-      { "name": "desktop-stack", "value": "1440px" }
+      {
+        "name": "large-desktop",
+        "value": "2240px"
+      }
     ]
   },
   "components": [
     {
-      "name": "Primary Console Button",
+      "name": "仅本地检测",
       "kind": "button",
-      "refersTo": "button-primary",
-      "description": "Calm cobalt primary button for explicit on-demand probes and VM start (30px @ 1080p / 36px @ 1440p).",
-      "html": "<button type=\"button\" class=\"ds-btn-primary\">检测公网出口</button>",
-      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 12px; border-radius: 3px; border: 1px solid #3672bd; background: #23599c; color: #f1f6fc; font: 500 0.8125rem/1 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; cursor: pointer; transition: background-color 140ms cubic-bezier(0.16, 1, 0.3, 1), border-color 140ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-btn-primary:hover { background: #2b68b3; border-color: #4c86cf; } .ds-btn-primary:focus-visible { outline: 2px solid #6cb6ff; outline-offset: -2px; }"
+      "description": "白色报告的主操作。",
+      "html": "<button class=\"ds-local\">仅本地检测</button>",
+      "css": ".ds-local{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#0067d5;color:#fff;border:0}.ds-local:hover:enabled{background:#0057b8}.ds-local:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-local:active:enabled{transform:scale(.98)}.ds-local:disabled{opacity:.46}",
+      "refersTo": "primary-action"
     },
     {
-      "name": "Isolated Destructive Button",
+      "name": "含公网 STUN 采样",
       "kind": "button",
-      "refersTo": "button-danger-isolated",
-      "description": "Dashed hairline outline trigger physically isolated at the far right of the command bar before inline stop confirmation.",
-      "html": "<button type=\"button\" class=\"ds-btn-danger-iso\">停止 VM</button>",
-      "css": ".ds-btn-danger-iso { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 12px; border-radius: 3px; border: 1px dashed #5e2c2c; background: #111214; color: #f47670; font: 500 0.8125rem/1 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; cursor: pointer; transition: background-color 140ms cubic-bezier(0.16, 1, 0.3, 1), border-color 140ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-btn-danger-iso:hover, .ds-btn-danger-iso:focus-visible { background: #261617; border-style: solid; border-color: #9e4340; color: #ff9c97; outline: 2px solid #6cb6ff; outline-offset: -2px; }"
+      "description": "可选的另一种采样范围。",
+      "html": "<button class=\"ds-stun\">含公网 STUN 采样</button>",
+      "css": ".ds-stun{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#edeff3;color:#2b3542;border:0}.ds-stun:hover:enabled{background:#e0e4ea}.ds-stun:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-stun:active:enabled{transform:scale(.98)}.ds-stun:disabled{opacity:.46}"
     },
     {
-      "name": "Underline Filter Tabs",
+      "name": "重新检测出口",
+      "kind": "button",
+      "description": "深色卡的主操作。",
+      "html": "<button class=\"ds-probe\">重新检测出口</button>",
+      "css": ".ds-probe{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#f3f5f9;color:#172239;border:0}.ds-probe:hover:enabled{background:#dae5f2}.ds-probe:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-probe:active:enabled{transform:scale(.98)}.ds-probe:disabled{opacity:.46}"
+    },
+    {
+      "name": "刷新状态",
+      "kind": "button",
+      "description": "页头的本地刷新。",
+      "html": "<button class=\"ds-refresh\">刷新状态</button>",
+      "css": ".ds-refresh{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:rgba(255,255,255,.9);color:var(--ink,#1c1d21);border:1px solid #d9dae0}.ds-refresh:hover:enabled{background:#ebeef1}.ds-refresh:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-refresh:active:enabled{transform:scale(.98)}.ds-refresh:disabled{opacity:.46}"
+    },
+    {
+      "name": "采样模式",
+      "kind": "chip",
+      "description": "报告右上角的样本范围。",
+      "html": "<span class=\"ds-mode\">完整采样</span>",
+      "css": ".ds-mode{display:inline-block;background:#f2f3f6;color:#565c67;padding:.25rem .6rem;border-radius:1rem;font:500 .82rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif}"
+    },
+    {
+      "name": "出口读数",
+      "kind": "card",
+      "description": "实测与预期 IP 共用字号。",
+      "html": "<section class=\"ds-exit\"><span>实测公网 IP</span><strong>203.0.113.42</strong><span>预期出口 IP</span><strong class=\"ds-expected\">203.0.113.42</strong></section>",
+      "css": ".ds-exit{padding:1.85rem;border-radius:1.5rem;background:#121a2a;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;box-shadow:0 11px 23px -19px rgba(13,29,54,.47)}.ds-exit span{display:block;color:#c1ccdc;font-size:.77rem}.ds-exit strong{display:block;margin:.13rem 0 .54rem;font-size:2.82rem;line-height:1.06;letter-spacing:-.034em;font-weight:565;font-variant-numeric:tabular-nums lining-nums}.ds-exit .ds-expected{color:#abb9cc;font-weight:395}",
+      "refersTo": "exit-card"
+    },
+    {
+      "name": "采样覆盖",
+      "kind": "custom",
+      "description": "每段对应一项信号。",
+      "html": "<div class=\"ds-coverage\"><div class=\"ds-legend\"><span>采样覆盖</span><span>9 / 10 项</span></div><div class=\"ds-track\" aria-hidden=\"true\"><i></i><i></i><i></i><i></i><i class=\"ds-missing\"></i><i></i><i></i><i></i><i></i><i></i></div></div>",
+      "css": ".ds-coverage{color:var(--muted,#60636d);font:.78rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif}.ds-legend,.ds-track{display:flex;justify-content:space-between}.ds-track{margin-top:.38rem;gap:.27rem}.ds-track i{background:#6999d5;border-radius:1rem;flex:1;height:.29rem}.ds-track .ds-missing{background:#dde0e7}"
+    },
+    {
+      "name": "报告入口",
       "kind": "nav",
-      "description": "Hairline-underlined passive check filter tabs without pill-box chrome.",
-      "html": "<div class=\"ds-tabs\"><button type=\"button\" class=\"ds-tab ds-tab-active\">全部 <span class=\"ds-cnt\">23</span></button><button type=\"button\" class=\"ds-tab\">异常 <span class=\"ds-cnt-fail\">5</span></button></div>",
-      "css": ".ds-tabs { display: inline-flex; gap: 18px; background: #15171a; padding: 7px 20px 0; border-bottom: 1px solid #262930; } .ds-tab { border: 0; border-bottom: 2px solid transparent; background: transparent; color: #929aa8; padding: 5px 2px 7px; font: 500 0.8125rem/1 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; cursor: pointer; } .ds-tab:hover { color: #e8eaee; } .ds-tab-active { color: #e8eaee; border-bottom-color: #6cb6ff; font-weight: 600; } .ds-cnt { font-family: ui-monospace, 'SF Mono', Menlo, monospace; margin-left: 5px; color: #929aa8; } .ds-cnt-fail { font-family: ui-monospace, 'SF Mono', Menlo, monospace; margin-left: 5px; color: #f47670; font-weight: 600; }"
+      "description": "操作带右侧进入完整检测报告。",
+      "html": "<button class=\"ds-report\">检测报告 <svg aria-hidden=\"true\" width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\"><path d=\"m9 5 7 7-7 7\"/></svg></button>",
+      "css": ".ds-report{display:inline-flex;align-items:center;gap:.16rem;min-height:2.35rem;padding:.25rem .05rem;border:0;background:transparent;color:#075fbc;font:510 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;cursor:pointer}.ds-report:hover{text-decoration:underline;text-underline-offset:.22em}.ds-report:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-report:active{transform:scale(.98)}"
     },
     {
-      "name": "2-Tier Evidence Specification Inspector",
-      "kind": "custom",
-      "description": "50%-centerline-aligned evidence sheet pairing actual-vs-expected comparison above a hairline-divided metadata specification grid.",
-      "html": "<div class=\"ds-insp\"><div class=\"ds-insp-cmp\"><div class=\"ds-insp-c\"><span class=\"ds-insp-lbl\">实测状态</span><strong class=\"ds-insp-val\">内核规则与配置一致</strong></div><div class=\"ds-insp-c ds-insp-b\"><span class=\"ds-insp-lbl\">预期基线</span><strong class=\"ds-insp-val\">所需规则存在且与配置一致</strong></div></div></div>",
-      "css": ".ds-insp { width: 520px; background: #111214; border: 1px solid #262930; } .ds-insp-cmp { display: grid; grid-template-columns: 1fr 1fr; background: #15171a; } .ds-insp-c { padding: 13px 20px; display: flex; flex-direction: column; gap: 5px; } .ds-insp-b { border-left: 1px solid #262930; } .ds-insp-lbl { font: 500 0.75rem/1.4 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; color: #929aa8; } .ds-insp-val { font: 600 0.9375rem/1.35 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; color: #e8eaee; }"
-    },
-    {
-      "name": "Emission-Line Score Spectrum",
-      "kind": "custom",
-      "description": "Strict-CSP 3px charcoal calibration rail with vertical emission marker for the 0-100 Firefox audit score.",
-      "html": "<div class=\"ds-spectrum\"><span class=\"ds-score\">47 / 100</span><svg width=\"240\" height=\"30\" viewBox=\"0 0 360 32\" aria-hidden=\"true\"><rect x=\"4\" y=\"7\" width=\"105\" height=\"3\" fill=\"#285741\"/><rect x=\"111\" y=\"7\" width=\"105\" height=\"3\" fill=\"#5e4921\"/><rect x=\"218\" y=\"7\" width=\"138\" height=\"3\" fill=\"#632828\"/><rect x=\"167\" y=\"2\" width=\"4\" height=\"13\" fill=\"#e5b756\"/><text x=\"4\" y=\"29\" font-size=\"12\" fill=\"#929aa8\" font-family=\"ui-monospace, monospace\">0</text><text x=\"110\" y=\"29\" text-anchor=\"middle\" font-size=\"12\" fill=\"#929aa8\" font-family=\"ui-monospace, monospace\">30</text><text x=\"217\" y=\"29\" text-anchor=\"middle\" font-size=\"12\" fill=\"#929aa8\" font-family=\"ui-monospace, monospace\">60</text><text x=\"356\" y=\"29\" text-anchor=\"end\" font-size=\"12\" fill=\"#929aa8\" font-family=\"ui-monospace, monospace\">100</text></svg></div>",
-      "css": ".ds-spectrum { display: inline-flex; align-items: center; gap: 16px; padding: 12px 20px; background: #15171a; border: 1px solid #262930; } .ds-score { font: 700 1.5rem/1.05 ui-monospace, 'SF Mono', Menlo, monospace; color: #e8eaee; font-variant-numeric: tabular-nums; }"
+      "name": "打开时自动检测",
+      "kind": "input",
+      "description": "有控制权限时显示的开关。",
+      "html": "<label class=\"ds-switch\"><input type=\"checkbox\" role=\"switch\"><span class=\"ds-switch-track\" aria-hidden=\"true\"><i></i></span>打开时自动检测</label>",
+      "css": ".ds-switch{position:relative;display:inline-flex;align-items:center;gap:.43rem;color:#d4dce8;background:#121a2a;padding:.6rem;font:.79rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;cursor:pointer}.ds-switch input{position:absolute;opacity:0}.ds-switch-track{box-sizing:border-box;display:flex;align-items:center;width:1.78rem;height:1.06rem;padding:.12rem;border-radius:2rem;background:#626877}.ds-switch-track i{width:.82rem;height:.82rem;border-radius:50%;background:#fff}.ds-switch input:checked+.ds-switch-track{background:#34865c}.ds-switch input:checked+.ds-switch-track i{transform:translateX(.7rem)}.ds-switch input:focus-visible+.ds-switch-track{outline:3px solid #69acfb;outline-offset:3px}"
     }
   ],
   "narrative": {
-    "northStar": "The Hairline-Seamed Graphite Console",
-    "overview": "This visual system defines the local macOS desktop diagnostics and lifecycle control console (host/status-panel.html) for agent-sandbox-vm, engineered exclusively for 1920x1080 and 2560x1440 displays. Revision 3 introduces an explicit 7-level dual-baseline typography ramp and calibrated whitespace rhythm so both 1080p and 1440p fill the viewport edge-to-edge without bottom dead voids or cramped micro-text.",
+    "northStar": "macOS 系统设置",
+    "overview": "进入面板就能核对公网出口，再读 Firefox 的检测结论。灰白画布留出两侧空白，两张并排的卡片分别承载一件常做的事。检查项按组收起，需要核实结果时再查看观测值与来源。",
     "keyCharacteristics": [
-      "Neutral warm-charcoal graphite continuum (#111214 / #15171A / #191B1F) with zero blue-slate cast and zero ambient glow.",
-      "Full-bleed edge-to-edge tiled panes (0px structural radius) separated strictly by 1px seams (#262930, #1D2026).",
-      "Dedicated 7-step dual-baseline typography scale (12px-24px at 1920x1080, 14px-36px at 2560x1440) and calibrated row heights eliminating 1440p dead voids.",
-      "50% continuous architectural centerline down the left workbench uniting passive check grids and the 2-tier Evidence Specification Sheet."
+      "公网出口使用深底与地球图，Firefox 报告使用白底与黑色读数。",
+      "主要数据和采样时间分层，状态用短句说明。",
+      "异常可从首屏进入证据，常规明细按需展开。"
     ],
-    "rules": [
-      {
-        "name": "The Zero-Pill-Soup Rule",
-        "body": "Status in tables, verdicts, and headers is communicated via colored typography and a single crisp geometric indicator (6-10px)—never by wrapping every word in bordered pastel pill boxes.",
-        "section": "colors"
-      },
-      {
-        "name": "The Hue-Tinted Subtext Rule",
-        "body": "Secondary values inside tinted semantic rows (fail, warn, unknown) are always tinted from that surface's hue (#dca19e, #d2b67c, #9fbce0) rather than flat gray.",
-        "section": "colors"
-      },
-      {
-        "name": "The Tabular Figures Rule",
-        "body": "Every count, score, IP, timezone offset, weight, PID, and timestamp uses font-variant-numeric: tabular-nums so columns stay rock-steady across refreshes.",
-        "section": "typography"
-      },
-      {
-        "name": "The Seam-Only Architecture Rule",
-        "body": "Structural panels never float on margins, never cast shadows, and never carry rounded corners (border-radius: 0); they meet flush along shared 1px seams.",
-        "section": "elevation"
-      }
-    ],
+    "rules": [],
     "dos": [
-      "Do keep structural panes flush edge-to-edge along 1px seams with dedicated 1080p and 1440p type/spacing tokens so both monitors achieve natural top-to-bottom density without bottom voids.",
-      "Do maintain the continuous 50% centerline down the left workbench (runtime checks, network/guest columns, and the 2-tier evidence inspector).",
-      "Do isolate destructive lifecycle controls (停止 VM) with deliberate empty space and dashed-outline restraint before confirmation.",
-      "Do keep all CSS/JS inside nonce-bound tags with zero inline style=\"...\" attributes, zero external requests, and >=5.2:1 WCAG AA contrast on all dark graphite surfaces."
+      "Do 保留实测和预期的完整标签，以及采样时间。",
+      "Do 让完整采样、部分采样、过期样本和检测失败各有明确文字。"
     ],
     "donts": [
-      "Don't flatten typography into uniform 12px text across a 2560x1440 monitor or rely on a tiny root font bump that leaves bottom dead voids.",
-      "Don't reintroduce floating rounded cards on a light-gray backdrop, dark SaaS sidebars, or bordered rounded pill badges around every table value.",
-      "Don't add neon glows, diffuse drop shadows, gradient text, fake rounded-square checkbox logos, or kickers above headings."
+      "Don't 把采样覆盖条当作风险表盘。",
+      "Don't 用固定地点标记填补缺失的坐标。"
     ]
   }
 }

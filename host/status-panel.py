@@ -857,7 +857,7 @@ def serve(state_dir, open_browser, write_token_file=None):
                 "Content-Security-Policy",
                 "default-src 'none'; "
                 f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                "img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
             )
             self.end_headers()
             self.wfile.write(content)

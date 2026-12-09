@@ -1556,6 +1556,7 @@ class _Resp:
         "country": "US",
         "region": "California\\n\\x00",
         "city": "Los Angeles",
+        "loc": "34.05,-118.25",
         "org": "AS15169 " + ("X" * 200),
     })
 def guest(action, **kwargs):
@@ -1564,6 +1565,7 @@ sample = egress_sample()
 assert sample["status"] == "pass"
 assert sample["actual"] == {"ip": "203.0.113.10", "timezone": "America/Los_Angeles"}
 assert sample["meta"]["country"] == "US"
+assert sample["meta"]["loc"] == "34.05,-118.25"
 assert sample["meta"]["region"] == "California"
 assert len(sample["meta"]["org"]) == 120
 assert sample["purity"] == {"status": "not_evaluated", "reason": "reputation_unconfigured"}
@@ -1588,6 +1590,12 @@ for ip, status in (("203.0.113.10", "pass"), ("203.0.113.11", "fail")):
     with patch("__main__.guest", return_value=result), patch.object(subprocess, "run") as runner:
         sample = dashboard_egress()
         assert sample["status"] == status and sample["reachability"] == "reachable" and not runner.called
+        assert "loc" not in sample["meta"]
+for invalid_loc in ("90.01,0", "0,-180.1", "abc,12", [0, 1]):
+    data = {"ip": "203.0.113.10", "timezone": "America/Los_Angeles", "loc": invalid_loc}
+    with patch("__main__.guest", return_value=subprocess.CompletedProcess([], 0, json.dumps(data))):
+        sample = egress_sample()
+        assert sample["status"] == "pass" and "loc" not in sample["meta"]
 """
     r_eg = run([sys.executable, "-I", "-"], input=probe_code, env=ns_env)
     assert r_eg.returncode == 0, f"egress_sample compat test failed: {r_eg.stderr}"
