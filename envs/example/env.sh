@@ -25,5 +25,8 @@ ASVM_COMMAND_PATH=""
 EGRESS_IP="203.0.113.10"
 EGRESS_TZ="America/Los_Angeles"
 
+# Set to "fuckclaude" to query its public IP reputation API from the VM during Dashboard egress checks.
+DASHBOARD_IP_REPUTATION_SOURCE=""
+
 # Optional AgentSpeed SSH private key filename inside STATE_DIR (empty = do not install LaunchAgent)
 AGENTSPEED_KEY_FILE=""

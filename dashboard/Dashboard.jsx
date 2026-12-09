@@ -29,6 +29,7 @@ import {
   labels,
   networkIds,
   refresh,
+  runFirefoxAudit,
   runtimeIds,
   startVmOperation,
   subscribe,
@@ -162,7 +163,7 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
     </section>
   );
 }
-function Report({ kind, state, issues, onlyIssues, setKind, close }) {
+function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
   const ref = useRef(null);
   useEffect(() => {
     ref.current?.focus({ preventScroll: true });
@@ -172,7 +173,7 @@ function Report({ kind, state, issues, onlyIssues, setKind, close }) {
   const title = check
     ? check.name
     : kind === "firefox"
-      ? "Firefox 检测报告"
+      ? "Firefox 检测明细"
       : "公网出口明细";
   const ordered = onlyIssues && issues.includes(kind) ? issues : allCheckIds;
   function move(dir) {
@@ -194,6 +195,17 @@ function Report({ kind, state, issues, onlyIssues, setKind, close }) {
     >
       <header>
         <h2>{title}</h2>
+        {kind === "firefox" && (
+          <button
+            id="firefox-audit-local"
+            className="secondary"
+            disabled={disabled}
+            title="查看语言、时区等浏览器配置，跳过公网 STUN 探测"
+            onClick={() => runFirefoxAudit("local")}
+          >
+            {state.busy === "firefox-local" ? "正在检查配置…" : "仅检查浏览器配置"}
+          </button>
+        )}
         <button className="quiet" onClick={close}>
           <Icon name="close" />
           收起
@@ -491,6 +503,7 @@ function Dashboard() {
           <Report
             kind={report}
             state={state}
+            disabled={disabled}
             issues={issues}
             onlyIssues={onlyIssues}
             setKind={setReport}

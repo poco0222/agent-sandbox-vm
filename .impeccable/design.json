@@ -214,19 +214,19 @@
   },
   "components": [
     {
-      "name": "仅本地检测",
+      "name": "运行 Firefox 检测",
       "kind": "button",
-      "description": "白色报告的主操作。",
-      "html": "<button class=\"ds-local\">仅本地检测</button>",
-      "css": ".ds-local{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#0067d5;color:#fff;border:0}.ds-local:hover:enabled{background:#0057b8}.ds-local:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-local:active:enabled{transform:scale(.98)}.ds-local:disabled{opacity:.46}",
+      "description": "首屏蓝色主按钮，执行包含公网 STUN 的完整检测。",
+      "html": "<button class=\"ds-stun\">运行 Firefox 检测</button>",
+      "css": ".ds-stun{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#0067d5;color:#fff;border:0}.ds-stun:hover:enabled{background:#0057b8}.ds-stun:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-stun:active:enabled{transform:scale(.98)}.ds-stun:disabled{opacity:.46}",
       "refersTo": "primary-action"
     },
     {
-      "name": "含公网 STUN 采样",
+      "name": "仅检查浏览器配置",
       "kind": "button",
-      "description": "可选的另一种采样范围。",
-      "html": "<button class=\"ds-stun\">含公网 STUN 采样</button>",
-      "css": ".ds-stun{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#edeff3;color:#2b3542;border:0}.ds-stun:hover:enabled{background:#e0e4ea}.ds-stun:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-stun:active:enabled{transform:scale(.98)}.ds-stun:disabled{opacity:.46}"
+      "description": "检测明细中的次要操作，检查本地浏览器配置。",
+      "html": "<button class=\"ds-local\">仅检查浏览器配置</button>",
+      "css": ".ds-local{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#edeff3;color:#2b3542;border:0}.ds-local:hover:enabled{background:#e0e4ea}.ds-local:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-local:active:enabled{transform:scale(.98)}.ds-local:disabled{opacity:.46}"
     },
     {
       "name": "重新检测出口",
@@ -267,8 +267,8 @@
     {
       "name": "报告入口",
       "kind": "nav",
-      "description": "操作带右侧进入完整检测报告。",
-      "html": "<button class=\"ds-report\">检测报告 <svg aria-hidden=\"true\" width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\"><path d=\"m9 5 7 7-7 7\"/></svg></button>",
+      "description": "操作带右侧进入检测明细，首次采样前也可打开。",
+      "html": "<button class=\"ds-report\">检测明细 <svg aria-hidden=\"true\" width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\"><path d=\"m9 5 7 7-7 7\"/></svg></button>",
       "css": ".ds-report{display:inline-flex;align-items:center;gap:.16rem;min-height:2.35rem;padding:.25rem .05rem;border:0;background:transparent;color:#075fbc;font:510 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;cursor:pointer}.ds-report:hover{text-decoration:underline;text-underline-offset:.22em}.ds-report:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-report:active{transform:scale(.98)}"
     },
     {

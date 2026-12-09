@@ -87,6 +87,24 @@ function egressReason(s) {
     ? label(s.reason)
     : egressTitle(s);
 }
+function purityText(purity) {
+  if (purity?.status === "scored") {
+    const band = { high: "高", medium: "中", low: "低" }[purity.band];
+    return `${purity.score} / 100 · ${band}纯净度${purity.partial ? "（部分来源）" : ""}`;
+  }
+  if (purity?.reason === "http_error" && purity.http_status)
+    return `原站返回 HTTP ${purity.http_status}`;
+  return purity?.reason ? label(purity.reason) : "本次无读数";
+}
+function sourceStatus(status) {
+  const labels = {
+    ok: "已返回数据",
+    unconfigured: "原站未配置",
+    unavailable: "暂不可用",
+    error: "查询失败",
+  };
+  return Object.hasOwn(labels, status) ? labels[status] : "状态未知";
+}
 function expired(s) {
   return Boolean(
     s && (s.stale || Date.now() - Date.parse(s.checked_at) >= 300000),
@@ -242,6 +260,16 @@ export function ExitArea({ state, disabled, open }) {
 export function ExitReport({ state }) {
   const s = state.lastSample;
   if (!s) return null;
+  const sources = s.purity?.sources;
+  let reputationSources;
+  if (s.purity?.source === "fuckclaude") {
+    reputationSources = sources ? (
+      <>
+        proxycheck.io · {sourceStatus(sources.proxycheck)}<br />
+        AbuseIPDB · {sourceStatus(sources.abuseipdb)}
+      </>
+    ) : s.purity.status === "scored" ? "此记录未保存来源，可重新检测" : "未取得来源明细";
+  }
   const history = expired(s) || state.opRunning || state.busy === "probe";
   const source =
     s.status === "not_run"
@@ -263,7 +291,8 @@ export function ExitReport({ state }) {
             ["预期出口 IP", s.expected?.ip || "—"],
             ["地区", formatEgressRegion(s.meta)],
             ["归属（ASN / Org）", s.meta?.org],
-            ["IP 纯净度", label(s.purity?.status || "not_evaluated")],
+            ["IP 纯净度", purityText(s.purity)],
+            ["本次信誉源", reputationSources],
           ]}
         />
         <Rows
@@ -274,10 +303,12 @@ export function ExitReport({ state }) {
             ["三方时区校验", computeTriTimezoneStatus(s)],
             ["检测结果", egressReason(s)],
             ["检查来源", source],
+            ["原站地理与归属数据", sources && `ipwho.is · ${sourceStatus(sources.ipwho)}`],
           ]}
         />
       </div>
       <p className="credit">
+        {s.purity?.source === "fuckclaude" && "评分由 FuckClaude 根据可用的第三方信誉数据计算。"}
         地球底图来自 Solar System Scope（CC BY 4.0），按出口采样返回的坐标投影。
       </p>
     </>
@@ -357,7 +388,7 @@ export function FirefoxArea({ state, disabled, open }) {
   ).length;
   let mood = "idle";
   let title = "等待采样",
-    summary = "选择采样范围后开始检测。";
+    summary = "检查浏览器环境，并通过 Google STUN 检测 WebRTC。";
   if (a) {
     if (v.error) {
       mood = "unavailable";
@@ -494,25 +525,16 @@ export function FirefoxArea({ state, disabled, open }) {
       </div>
       <div className="actions">
         <button
-          id="firefox-audit-local"
-          className="primary"
-          title={sessionHint}
-          disabled={disabled}
-          onClick={() => runFirefoxAudit("local")}
-        >
-          {state.busy === "firefox-local" ? "正在本地采样…" : "仅本地检测"}
-        </button>
-        <button
           id="firefox-audit-stun"
-          className="secondary"
+          className="primary"
           title={"向 Google STUN 发送探测。" + sessionHint}
           disabled={disabled}
           onClick={() => runFirefoxAudit("stun")}
         >
-          {state.busy === "firefox-stun" ? "正在采样…" : "含公网 STUN 采样"}
+          {state.busy === "firefox-stun" ? "正在完整检测…" : "运行 Firefox 检测"}
         </button>
-        <DetailsButton open={open} kind="firefox" disabled={!a}>
-          检测报告
+        <DetailsButton open={open} kind="firefox">
+          检测明细
         </DetailsButton>
       </div>
     </article>
@@ -520,7 +542,11 @@ export function FirefoxArea({ state, disabled, open }) {
 }
 export function FirefoxReport({ state }) {
   const a = state.firefoxAudit;
-  if (!a) return null;
+  if (!a) return (
+    <p className="report-summary" role="status">
+      {state.busy.startsWith("firefox-") ? "正在读取客机 Firefox 环境…" : "尚无检测结果。"}
+    </p>
+  );
   const v = auditView(a, state.local),
     dev = a.device || {},
     env = extractEnvChecksMap(a);

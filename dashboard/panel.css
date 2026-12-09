@@ -654,7 +654,8 @@ h1 {
   margin-top: auto;
   border-top: 1px solid var(--rule);
 }
-.actions button {
+.actions button,
+.report-sheet .secondary {
   min-height: 2.35rem;
   padding: 0.25rem 0.9rem;
   border-radius: 1.5rem;
@@ -674,6 +675,7 @@ h1 {
   background: #0057b8;
 }
 .secondary {
+  margin-left: auto;
   color: #2b3542;
   background: #edeff3;
 }

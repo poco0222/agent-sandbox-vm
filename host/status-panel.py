@@ -1190,7 +1190,6 @@ def serve(state_dir, open_browser, write_token_file=None):
                 payload["checked_at"] = now()
                 payload["generation"] = start_epoch
                 if self.path == "/api/egress":
-                    payload.setdefault("purity", {"status": "not_evaluated", "reason": "reputation_unconfigured"})
                     if writable and self.has_write_token() and payload.get("status") != "not_run":
                         try:
                             with tempfile.NamedTemporaryFile(mode="w", dir=state_dir, delete=False) as tmp:

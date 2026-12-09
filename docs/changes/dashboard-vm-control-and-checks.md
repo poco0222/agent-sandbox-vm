@@ -67,7 +67,7 @@
    - Rejects `409 {"error": "operation_in_progress"}` during VM lifecycle transition, `409 {"error": "busy"}` during another diagnostic probe.
    - Calls `open-claude-browser.sh --egress-json`.
    - Preserves `actual = { ip, timezone }` and `expected = { ip, timezone }` for `egress_gate()`.
-   - Adds `meta: { country, region, city, org }` (type/length validated), `purity: { status: "not_evaluated", reason: "reputation_unconfigured" }`, `checked_at`, `generation`.
+   - Adds `meta: { country, region, city, org }` (type/length validated), `purity`, `checked_at`, `generation`. With `DASHBOARD_IP_REPUTATION_SOURCE=fuckclaude`, the guest calls the original site's `/api/ip`. A matching IP and a valid score produce `purity: { status: "scored", source: "fuckclaude", score, band, partial, sources }`. Matching responses retain per-sample statuses for the reputation sources (`proxycheck`, `abuseipdb`) and the geography/ASN fallback (`ipwho`), including when the score is null. An upstream failure yields `unavailable` with a reason. A disabled or skipped query yields `not_evaluated` with a reason.
 5. `POST /api/firefox-audit` (local `iceServers: []`) and `POST /api/firefox-audit-stun` (STUN `stun:stun.l.google.com:19302`):
    - Rejects `409 {"error": "operation_in_progress"}` during VM transition, `409 {"error": "busy"}` during another diagnostic probe.
    - Runs `host/guest-firefox-audit.py` (supports `--mode local|stun`).

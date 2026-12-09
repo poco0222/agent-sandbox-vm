@@ -1544,6 +1544,7 @@ def test_extended_checks_and_egress_compat():
         "SANDBOX_BROWSER_VNC_PORT": "16081",
         "SANDBOX_EGRESS_IP": "203.0.113.10",
         "SANDBOX_EGRESS_TZ": "America/Los_Angeles",
+        "SANDBOX_IP_REPUTATION_SOURCE": "",
     }
     prefix, sep, _ = m_py.group(1).partition("\ntry:\n    sys.exit(main())")
     assert sep, "Could not locate main() entrypoint in host/open-claude-browser.sh"
@@ -1596,6 +1597,57 @@ for invalid_loc in ("90.01,0", "0,-180.1", "abc,12", [0, 1]):
     with patch("__main__.guest", return_value=subprocess.CompletedProcess([], 0, json.dumps(data))):
         sample = egress_sample()
         assert sample["status"] == "pass" and "loc" not in sample["meta"]
+
+ip = json.loads(_Resp.stdout)["ip"]
+upstream = {"ip": ip, "purity": 0, "band": "low", "notice": None,
+            "sources": {"proxycheck": {"status": "ok"}, "abuseipdb": {"status": "ok"},
+                        "ipwho": {"status": "error", "detail": "discard this detail"}}}
+def reply(body, code=200):
+    return subprocess.CompletedProcess([], 0, json.dumps(body).encode() + b"\\n" + str(code).encode())
+with patch.dict(os.environ, {"SANDBOX_IP_REPUTATION_SOURCE": "fuckclaude"}):
+    with patch.object(subprocess, "run", return_value=reply(upstream)) as runner:
+        egress_gate()
+        runner.assert_not_called()
+        assert dashboard_egress()["purity"] == {
+            "status": "scored", "source": "fuckclaude", "score": 0, "band": "low", "partial": False,
+            "sources": {"proxycheck": "ok", "abuseipdb": "ok", "ipwho": "error"}}
+        runner.assert_called_once()
+        command = runner.call_args.args[0]
+        assert command[:-2] == ssh and command[-2] == ssh_host
+        assert "sudo -n -u reviewer" in command[-1] and "https://fuck-claude.vercel.app/api/ip?format=json" in command[-1]
+    incomplete = {"proxycheck": {"status": "ok"}, "abuseipdb": {"status": "unconfigured"}}
+    with patch.object(subprocess, "run", return_value=reply(dict(upstream, purity=92, band="medium", sources=incomplete))):
+        assert dashboard_egress()["purity"] == {
+            "status": "scored", "source": "fuckclaude", "score": 92, "band": "medium", "partial": True,
+            "sources": {"proxycheck": "ok", "abuseipdb": "unconfigured", "ipwho": "unknown"}}
+    no_score = dict(upstream, purity=None, sources={
+        "proxycheck": {"status": "unavailable"}, "abuseipdb": {"status": "unexpected"},
+        "ipwho": {"status": "ok"}, "another": {"status": "ok"}})
+    with patch.object(subprocess, "run", return_value=reply(no_score)):
+        purity = dashboard_egress()["purity"]
+        assert purity["status"] == "unavailable" and "score" not in purity
+        assert purity["sources"] == {"proxycheck": "unavailable", "abuseipdb": "unknown", "ipwho": "ok"}
+    with patch("__main__.guest", return_value=subprocess.CompletedProcess([], 255, "")), patch.object(subprocess, "run") as runner:
+        assert dashboard_egress()["purity"]["reason"] == "missing_egress_ip"
+        runner.assert_not_called()
+    for response, reason in (
+        (reply(dict(upstream, ip="203.0.113.11")), "reputation_ip_mismatch"),
+        (reply(dict(upstream, purity=None)), "reputation_no_score"),
+        (reply(dict(upstream, purity=None, notice={"code": "unconfigured"})), "upstream_unconfigured"),
+        (reply(dict(upstream, purity=None, notice={"code": "degraded"})), "reputation_degraded"),
+        (reply(dict(upstream, purity=True)), "invalid_response"),
+        (reply(dict(upstream, purity=101)), "invalid_response"),
+        (reply({}, 429), "reputation_rate_limited"),
+        (reply({}, 503), "http_error"),
+        (subprocess.CompletedProcess([], 0, b"<html>\\n200"), "invalid_response"),
+        (subprocess.CompletedProcess([], 28, b""), "timeout"),
+    ):
+        with patch.object(subprocess, "run", return_value=response):
+            sample = dashboard_egress()
+            assert sample["status"] == "pass" and sample["actual"]["ip"] == ip, sample
+            assert sample["purity"]["reason"] == reason and "score" not in sample["purity"], sample
+            if reason in ("reputation_ip_mismatch", "reputation_rate_limited", "http_error", "timeout"):
+                assert "sources" not in sample["purity"], sample
 """
     r_eg = run([sys.executable, "-I", "-"], input=probe_code, env=ns_env)
     assert r_eg.returncode == 0, f"egress_sample compat test failed: {r_eg.stderr}"

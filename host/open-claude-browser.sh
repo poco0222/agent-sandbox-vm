@@ -9,6 +9,7 @@ if [ ! -f "$env_file" ]; then
   printf 'Missing required environment config: %s\n' "$env_file" >&2
   exit 1
 fi
+unset DASHBOARD_IP_REPUTATION_SOURCE
 . "$env_file"
 
 : "${LIMA_BIN:?LIMA_BIN required in $env_file}"
@@ -29,6 +30,7 @@ export SANDBOX_GUEST_USER="$GUEST_USER"
 export SANDBOX_BROWSER_VNC_PORT="$BROWSER_VNC_PORT"
 export SANDBOX_EGRESS_IP="$EGRESS_IP"
 export SANDBOX_EGRESS_TZ="$EGRESS_TZ"
+export SANDBOX_IP_REPUTATION_SOURCE="${DASHBOARD_IP_REPUTATION_SOURCE:-}"
 
 exec /usr/bin/python3 -I - "$@" <<'PYTHON'
 import argparse
@@ -137,8 +139,67 @@ def egress_sample():
     return result
 
 
+def fuckclaude_purity(actual_ip):
+    result = {'status': 'unavailable', 'source': 'fuckclaude', 'reason': 'invalid_response'}
+    command = (f'sudo -n -u {shlex.quote(guest_user)} -H -- curl -q -4 --noproxy "*" --proto "=https" '
+               '--connect-timeout 4 --max-time 10 --max-filesize 32768 -sS '
+               '-H "Accept: application/json" -w "\\n%{http_code}" '
+               '"https://fuck-claude.vercel.app/api/ip?format=json"')
+    try:
+        response = subprocess.run([*ssh, ssh_host, command], capture_output=True, timeout=14)
+        if response.returncode:
+            result['reason'] = CURL_NETWORK_ERRORS.get(response.returncode, 'probe_failed')
+            return result
+        body, _, code = response.stdout.rpartition(b'\n')
+        if code != b'200':
+            result['reason'] = 'reputation_rate_limited' if code == b'429' else 'http_error'
+            if re.fullmatch(rb'[1-5][0-9]{2}', code):
+                result['http_status'] = int(code)
+            return result
+        data = json.loads(body)
+        if not isinstance(data, dict) or 'purity' not in data:
+            return result
+        if not data.get('ip'):
+            result['reason'] = 'reputation_no_ip'
+            return result
+        if not isinstance(data['ip'], str):
+            return result
+        if ipaddress.ip_address(data['ip']) != ipaddress.ip_address(actual_ip):
+            result['reason'] = 'reputation_ip_mismatch'
+            return result
+        reports = data.get('sources')
+        sources = {}
+        for name in ('proxycheck', 'abuseipdb', 'ipwho'):
+            entry = reports.get(name) if isinstance(reports, dict) else None
+            status = entry.get('status') if isinstance(entry, dict) else None
+            sources[name] = status if status in ('ok', 'unconfigured', 'unavailable', 'error') else 'unknown'
+        result['sources'] = sources
+        score, band = data['purity'], data.get('band')
+        notice = (data.get('notice') or {}).get('code')
+        if score is None:
+            result['reason'] = {
+                'unconfigured': 'upstream_unconfigured', 'degraded': 'reputation_degraded',
+            }.get(notice, 'reputation_no_score')
+        elif (isinstance(reports, dict) and reports and type(score) is int
+              and 0 <= score <= 100 and band in ('low', 'medium', 'high')):
+            partial = notice in ('partial', 'degraded') or any(
+                sources[name] != 'ok' for name in ('proxycheck', 'abuseipdb'))
+            return {'status': 'scored', 'source': 'fuckclaude', 'score': score, 'band': band,
+                    'partial': partial, 'sources': sources}
+    except subprocess.TimeoutExpired:
+        result['reason'] = 'timeout'
+    except OSError:
+        result['reason'] = 'ssh_failed'
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        pass
+    return result
+
+
 def dashboard_egress():
     sample = egress_sample()
+    if os.environ.get('SANDBOX_IP_REPUTATION_SOURCE') == 'fuckclaude':
+        ip = sample['actual'].get('ip')
+        sample['purity'] = fuckclaude_purity(ip) if ip else {'status': 'not_evaluated', 'reason': 'missing_egress_ip'}
     if sample['status'] in ('pass', 'fail') or sample['reason'] in ('ssh_failed', 'guest_timeout'):
         return sample
     # Use the same confined guest account. A numeric HTTPS target is independent of ipinfo and DNS.
@@ -278,7 +339,7 @@ def main():
     running = vm_running()
     if args.egress_json:
         fallback = {'status': 'not_run', 'reason': 'vm_not_running',
-                    'purity': {'status': 'not_evaluated', 'reason': 'reputation_unconfigured'}}
+                    'purity': {'status': 'not_evaluated', 'reason': 'vm_not_running'}}
         print(json.dumps(dashboard_egress() if running else fallback))
         return 0
     if args.egress:
