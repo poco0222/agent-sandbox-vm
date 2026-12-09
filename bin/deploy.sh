@@ -58,13 +58,23 @@ fi
   done
 ' _ "$env_file"
 
-# Clear ambient profile variables before sourcing so optional fields (e.g. AGENTSPEED_KEY_FILE)
+# Clear ambient profile variables before sourcing so optional fields
 # come strictly from env.sh rather than caller environment.
 unset ENV_NAME STATE_DIR LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST SSH_LOCAL_PORT \
       ORCA_PORT ORCA_ENV GUEST_USER GUEST_UID HOST_PROXY_PORT VM_TUNNEL_PORT \
       BROWSER_VNC_PORT EGRESS_IP EGRESS_TZ \
-      AGENTSPEED_KEY_FILE ORCA_CLI_COMMAND
+      AGENTSPEED_KEY_FILE ASVM_COMMAND_PATH ORCA_CLI_COMMAND
 . "$env_file"
+
+asvm_path="${ASVM_COMMAND_PATH:-}"
+case "$asvm_path" in
+  ''|/*/asvm) ;;
+  *) printf '%s\n' 'ASVM_COMMAND_PATH must be an absolute path ending in /asvm.' >&2; exit 64 ;;
+esac
+if [ -n "$asvm_path" ] && { [ -L "$asvm_path" ] || { [ -e "$asvm_path" ] && [ ! -f "$asvm_path" ]; }; }; then
+  printf 'ASVM_COMMAND_PATH must point to a regular file or an unused path: %s\n' "$asvm_path" >&2
+  exit 1
+fi
 
 # Validate EGRESS_TZ upfront
 /usr/bin/python3 -I - "$EGRESS_TZ" <<'PY'
@@ -92,6 +102,17 @@ trap 'rm -rf "$tmpdir"' EXIT
 sh -n "$repo_root/host/ctl.sh"
 sh -n "$repo_root/host/proxy-tunnel.sh"
 sh -n "$repo_root/host/open-claude-browser.sh"
+if [ -n "$asvm_path" ]; then
+  /usr/bin/python3 -I - "$repo_root/templates/asvm.sh.tmpl" "$tmpdir/asvm" "$STATE_DIR/ctl.sh" <<'PY'
+from pathlib import Path
+from shlex import quote
+import sys
+
+src, dst, ctl = sys.argv[1:]
+Path(dst).write_text(Path(src).read_text().replace("__ASVM_CTL__", quote(ctl)))
+PY
+  sh -n "$tmpdir/asvm"
+fi
 if [ -f "$lima_yaml_src" ]; then
   if [ ! -x "$LIMA_BIN" ]; then
     printf 'limactl not executable: %s\n' "$LIMA_BIN" >&2
@@ -445,6 +466,11 @@ sync_file "$repo_root/host/proxy-tunnel.sh" "$STATE_DIR/proxy-tunnel.sh" 0700 ho
 sync_file "$repo_root/host/ctl.sh" "$STATE_DIR/ctl.sh" 0700 host
 sync_file "$env_file" "$STATE_DIR/env.sh" 0600 host
 sync_file "$repo_root/host/open-claude-browser.sh" "$STATE_DIR/open-claude-browser.sh" 0700 host
+sync_file "$repo_root/host/status-panel.py" "$STATE_DIR/status-panel.py" 0600 host
+sync_file "$repo_root/host/status-panel.html" "$STATE_DIR/status-panel.html" 0600 host
+if [ -n "$asvm_path" ]; then
+  sync_file "$tmpdir/asvm" "$asvm_path" 0700 host
+fi
 
 sync_file "$tmpdir/local.$ENV_NAME.vm.plist" "$agents_dir/local.$ENV_NAME.vm.plist" 0600 plist
 sync_file "$tmpdir/local.$ENV_NAME.proxy-tunnel.plist" "$agents_dir/local.$ENV_NAME.proxy-tunnel.plist" 0600 plist

@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
-state_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+state_dir="$script_dir"
+status_format=text
+if [ "${1:-}" = status ] && [ "${2:-}" = --json ]; then
+  status_format=records
+  state_dir="${SANDBOX_DIAGNOSTIC_STATE_DIR:-$script_dir}"
+fi
 env_file="$state_dir/env.sh"
 if [ ! -f "$env_file" ]; then
   printf 'Missing required environment config: %s\n' "$env_file" >&2
@@ -44,7 +50,7 @@ vm_label="local.$env_name.vm"
 domain="gui/$(id -u)"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 vm_plist="$HOME/Library/LaunchAgents/$vm_label.plist"
-browser_script="$state_dir/open-claude-browser.sh"
+browser_script="$script_dir/open-claude-browser.sh"
 tunnel_flag="$state_dir/.tunnel-enabled"
 orca_cli="${ORCA_CLI_COMMAND:-/Applications/Orca.app/Contents/Resources/bin/orca}"
 ssh_config="$lima_home/$lima_instance/ssh.config"
@@ -65,7 +71,29 @@ tunnel_listening() {
   vm_ssh "ports=\$(ss -H -ltn \"src 127.0.0.1 and sport = :$vm_tunnel_port\") || exit 2; test -n \"\$ports\""
 }
 
+status_record() {
+  printf 'check\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}"
+}
+
 agent_status() {
+  if [ -n "${2:-}" ]; then
+    if details=$(launchctl print "$domain/$1" 2>/dev/null); then
+      printf '%s\n' "$details" | awk -v id="$2" '
+        /^\tstate = / { state = substr($0, 10) }
+        /^\tpid = [0-9]+$/ { pid = $3 }
+        END {
+          status = state == "running" ? "pass" : state == "" ? "unknown" : "fail"
+          if (state !~ /^[a-z ]+$/) state = "unavailable"
+          printf "check\t%s\t%s\t%s\t%s\n", id, status, state, pid
+        }'
+    else
+      case "$?" in
+        113) status_record "$2" fail unloaded ;;
+        *) status_record "$2" unknown unavailable ;;
+      esac
+    fi
+    return
+  fi
   if details=$(launchctl print "$domain/$1" 2>/dev/null); then
     printf '%s\n' "$details" | awk '
       /^\t(state|pid|last exit code) = / { print }
@@ -98,44 +126,66 @@ tunnel_start() {
 }
 
 vm_services_status() {
-  vm_ssh "guest_user='$guest_user' guest_uid='$guest_uid' vm_tunnel_port='$vm_tunnel_port'; "'
+  vm_ssh "guest_user='$guest_user' guest_uid='$guest_uid' vm_tunnel_port='$vm_tunnel_port' format='$status_format'; "'
     rc=0
+    service_state() {
+      if [ "$format" = records ]; then
+        case "$2" in
+          active) result=pass ;;
+          inactive|failed|activating|deactivating|reloading|maintenance) result=fail ;;
+          *) result=unknown; set -- "$1" unavailable ;;
+        esac
+        printf "check\t%s\t%s\t%s\t\n" "$1" "$result" "${2:-unavailable}"
+      else
+        printf "  %s: %s\n" "$1" "${2:-unavailable}"
+      fi
+    }
     for unit in nftables.service systemd-networkd.service mihomo.service; do
       state=$(systemctl show -p ActiveState --value "$unit") || state=unavailable
       [ "$state" = active ] || rc=1
-      printf "  %s: %s\n" "$unit" "${state:-unavailable}"
+      service_state "$unit" "$state"
     done
     state=$(sudo -n -u "$guest_user" -H -- env "XDG_RUNTIME_DIR=/run/user/$guest_uid" systemctl --user show -p ActiveState --value orca-serve.service) || state=unavailable
     [ "$state" = active ] || rc=1
-    printf "  orca-serve.service: %s\n" "${state:-unavailable}"
-    sudo -n -u "$guest_user" -H -- /usr/bin/python3 -I - "$guest_user" <<'\''ORCA_PY'\'' || rc=1
+    service_state orca-serve.service "$state"
+    sudo -n -u "$guest_user" -H -- /usr/bin/python3 -I - "$guest_user" "$format" <<'\''ORCA_PY'\'' || rc=1
 import json, sqlite3, sys
-guest_user = sys.argv[1]
+guest_user, output = sys.argv[1:]
+
+def report(state, value, text):
+    print(f"check\torca_usage\t{state}\t{value}\t" if output == "records" else text)
+
 try:
     conn = sqlite3.connect(f"file:/home/{guest_user}/.config/orca/profiles/local-default/profile-state.db?mode=ro", uri=True)
     row = conn.execute("SELECT payload FROM profile_state_documents WHERE domain=?", ("settings",)).fetchone()
     conn.close()
     if not row:
-        print("  orca claudeOAuthUsageEnabled: missing [FAIL]")
+        report("fail", "missing", "  orca claudeOAuthUsageEnabled: missing [FAIL]")
         sys.exit(1)
     val = json.loads(row[0]).get("claudeOAuthUsageEnabled")
     if val is False:
-        print("  orca claudeOAuthUsageEnabled: false (verified)")
+        report("pass", "disabled", "  orca claudeOAuthUsageEnabled: false (verified)")
         sys.exit(0)
-    print(f"  orca claudeOAuthUsageEnabled: {val!r} [FAIL: expected false]")
+    report("fail", "unexpected", f"  orca claudeOAuthUsageEnabled: {val!r} [FAIL: expected false]")
     sys.exit(1)
 except Exception as err:
-    print(f"  orca claudeOAuthUsageEnabled: unavailable ({err})")
+    report("unknown", "unavailable", f"  orca claudeOAuthUsageEnabled: unavailable ({err})")
     sys.exit(1)
 ORCA_PY
-    /usr/bin/python3 -I - "$vm_tunnel_port" <<'\''PY'\'' || rc=1
+    /usr/bin/python3 -I - "$vm_tunnel_port" "$format" <<'\''PY'\'' || rc=1
 import pwd
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-tunnel_port = sys.argv[1]
+tunnel_port, output = sys.argv[1:]
+
+def report(state, value, text):
+    if output == "records":
+        print(f"check\tfirewall\t{state}\t{value}\t")
+    else:
+        print(f"  nftables kernel rules (inet claude_egress): {text}")
 
 def norm(text, uid_map):
     lines = []
@@ -166,7 +216,7 @@ try:
         capture_output=True, text=True, timeout=5,
     )
     if proc.returncode != 0:
-        print("  nftables kernel rules (inet claude_egress): missing or unavailable")
+        report("unknown", "missing_or_unavailable", "missing or unavailable")
         sys.exit(1)
     live = norm(proc.stdout, uid_map)
     conf = norm(conf_text, uid_map)
@@ -181,14 +231,14 @@ try:
     ]
     missing = [rule for rule in required if rule not in live]
     if missing:
-        print("  nftables kernel rules (inet claude_egress): mismatch (missing required rules)")
+        report("fail", "missing_rules", "mismatch (missing required rules)")
         sys.exit(1)
     if live != conf:
-        print("  nftables kernel rules (inet claude_egress): mismatch (differs from /etc/nftables.conf)")
+        report("fail", "differs", "mismatch (differs from /etc/nftables.conf)")
         sys.exit(1)
-    print("  nftables kernel rules (inet claude_egress): verified (policy drop, matches /etc/nftables.conf)")
+    report("pass", "verified", "verified (policy drop, matches /etc/nftables.conf)")
 except Exception:
-    print("  nftables kernel rules (inet claude_egress): unavailable")
+    report("unknown", "unavailable", "unavailable")
     sys.exit(1)
 PY
     exit "$rc"
@@ -196,8 +246,9 @@ PY
 }
 
 clash_first_hop_status() {
-  /usr/bin/python3 -I - "$vds_ip" <<'PY'
+  /usr/bin/python3 -I - "$vds_ip" "$status_format" <<'PY'
 from collections import Counter
+from hashlib import sha256
 import http.client
 import ipaddress
 import json
@@ -207,6 +258,15 @@ import socket
 import sys
 
 vds_ip = sys.argv[1]
+records = sys.argv[2:] == ["records"]
+
+def unavailable(code, text):
+    if records:
+        print("clash\t" + json.dumps({"clash_rules": {"status": "unknown", "value": code}}))
+    else:
+        print(f"Host Clash first-hop ({vds_ip}): unavailable ({text})")
+    sys.exit(1)
+
 target_addr = ipaddress.ip_address(vds_ip)
 cfg_path = Path.home() / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
 
@@ -223,8 +283,7 @@ if cfg_path.is_file():
 
 sock_path = next((p for p in candidates if os.path.exists(p)), None)
 if not sock_path:
-    print(f"Host Clash first-hop ({vds_ip}): unavailable (control socket not found)")
-    sys.exit(1)
+    unavailable("no_socket", "control socket not found")
 
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path):
@@ -273,8 +332,7 @@ try:
     proxies = proxies_resp["proxies"]
     conns = conns_resp["connections"]
 except Exception as err:
-    print(f"Host Clash first-hop ({vds_ip}): unavailable ({err})")
-    sys.exit(1)
+    unavailable("controller_unavailable", str(err))
 
 DOMAIN_ONLY_RULES = {
     "DOMAIN", "DOMAINSUFFIX", "DOMAINKEYWORD",
@@ -391,6 +449,7 @@ if mode != "rule":
 
 expected_entry = ""
 rule_desc = "no matching rule"
+chain = []
 if shadow_reason and not matched:
     ok = False
     reasons.append(shadow_reason)
@@ -420,6 +479,7 @@ else:
         ok = False
         reasons.append(resolve_err)
 
+rules_ok = ok
 vds_conns = []
 malformed_conns = 0
 for c in conns:
@@ -437,13 +497,11 @@ if malformed_conns:
     ok = False
     reasons.append(f"{malformed_conns} malformed connection entry(s)")
 
+chain_counts = Counter()
+forbidden_count = unknown_count = mismatch_count = 0
 if not vds_conns:
     conn_desc = "none (live chain unknown)"
 else:
-    chain_counts = Counter()
-    forbidden_count = 0
-    unknown_count = 0
-    mismatch_count = 0
     for c in vds_conns:
         raw_chains = c.get("chains")
         if not isinstance(raw_chains, list) or not raw_chains or not all(isinstance(x, str) and x.strip() for x in raw_chains):
@@ -474,83 +532,184 @@ else:
         ok = False
         reasons.append(f"{mismatch_count} connection(s) entry != {expected_entry}")
 
-suffix = f" [FAIL: {'; '.join(reasons)}]" if reasons else ""
-print(f"Host Clash first-hop ({vds_ip}): mode={mode or 'unknown'}, {rule_desc}{suffix}")
-print(f"  active VDS connections: {conn_desc}")
+if records:
+    def fingerprint(value):
+        return sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    def display_label(value):
+        if any(marker in value for marker in ("://", "Bearer ", "?", "\\")):
+            return "[…]"
+        return "".join(char for char in value if char.isprintable())[:90]
+
+    live_status = "not_run"
+    if forbidden_count or mismatch_count:
+        live_status = "fail"
+    elif malformed_conns or unknown_count:
+        live_status = "unknown"
+    elif vds_conns:
+        live_status = "pass"
+    if mode != "rule":
+        rule_result = "wrong_mode"
+    elif not matched:
+        rule_result = "no_match" if not shadow_reason else "invalid_rules"
+    elif shadow_reason or not expected_entry:
+        rule_result = "preempted"
+    else:
+        rule_result = "matched" if rules_ok else "invalid_route"
+    print("clash\t" + json.dumps({
+        "clash_rules": {
+            "status": "pass" if rules_ok else "fail",
+            "value": rule_result,
+            "mode": mode if mode in ("rule", "global", "direct", "script") else "unknown",
+            "position": matched[0] + 1 if matched else None,
+            "route": [display_label(name) for name, _ in chain],
+            "fingerprint": fingerprint([vds_ip, mode, matched, chain]),
+        },
+        "clash_connections": {
+            "status": live_status,
+            "value": len(vds_conns),
+            "routes": [{"route": display_label(route), "count": count}
+                       for route, count in chain_counts.most_common(8)],
+            "fingerprint": fingerprint(sorted(chain_counts)) if vds_conns else None,
+        },
+    }))
+else:
+    suffix = f" [FAIL: {'; '.join(reasons)}]" if reasons else ""
+    print(f"Host Clash first-hop ({vds_ip}): mode={mode or 'unknown'}, {rule_desc}{suffix}")
+    print(f"  active VDS connections: {conn_desc}")
 sys.exit(0 if ok else 1)
 PY
 }
 
 orca_status() {
-  "$orca_cli" status --environment "$orca_env" --json 2>/dev/null | /usr/bin/python3 -I -c '
+  /usr/bin/python3 -I -c '
 import json
+import subprocess
 import sys
 
+format, command, environment = sys.argv[1:]
 try:
-    response = json.load(sys.stdin)
+    result = subprocess.run([command, "status", "--environment", environment, "--json"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=5 if format == "records" else None)
+    response = json.loads(result.stdout)
     runtime = response["result"]["runtime"]
     state = runtime["state"]
     connection = runtime["connectionState"]
     healthy = response["ok"] and runtime["reachable"] and (state, connection) == ("ready", "connected")
-except (ValueError, KeyError, TypeError):
+except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
     state = connection = "unavailable"
     healthy = False
-print(f"{state} / {connection}")
+if format == "records":
+    if not all(isinstance(value, str) and value.isascii() and value.replace("-", "").replace("_", "").isalpha()
+               for value in (state, connection)):
+        state = connection = "unavailable"
+        healthy = False
+    verdict = "pass" if healthy else "unknown" if state == "unavailable" else "fail"
+    print(f"check\torca\t{verdict}\t{state} / {connection}\t")
+else:
+    print(f"{state} / {connection}")
 sys.exit(0 if healthy else 1)
-'
+' "$status_format" "$orca_cli" "$orca_env"
 }
 
-usage() {
-  printf '%s\n' "Usage: $0 {status [--egress]|tunnel-stop|tunnel-start|vm-start|vm-stop|browser|browser-stop}" >&2
-  exit 64
+status_line() {
+  if [ "$status_format" = records ]; then
+    status_record "$1" "$2" "$3"
+  else
+    printf '%s\n' "$4"
+  fi
 }
 
-case "${1:-}" in
-  status)
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --egress ]; } || usage
-    rc=0
-    state=$(vm_state) || state=unavailable
-    printf 'VM: %s\n' "${state:-unavailable}"
+status_snapshot() {
+  rc=0
+  state=$(vm_state) || state=unavailable
+  case "$state" in
+    Running) vm_result=pass ;;
+    Stopped) vm_result=stopped ;;
+    Broken) vm_result=fail ;;
+    *) vm_result=unknown ;;
+  esac
+  status_line vm "$vm_result" "$state" "VM: ${state:-unavailable}"
+  if [ "$status_format" = records ]; then
+    agent_status "$vm_label" vm_agent
+  else
     printf '%s\n' 'VM LaunchAgent:'
     agent_status "$vm_label" || rc=1
-    [ "$state" = Running ] || rc=1
+  fi
+  [ "$state" = Running ] || rc=1
 
-    if /usr/bin/nc -z -G 2 -w 2 127.0.0.1 "$host_proxy_port" >/dev/null 2>&1; then
-      printf 'Host Clash upstream (127.0.0.1:%s): reachable\n' "$host_proxy_port"
-    else
-      printf 'Host Clash upstream (127.0.0.1:%s): unreachable\n' "$host_proxy_port"
-      rc=1
-    fi
+  if /usr/bin/nc -z -G 2 -w 2 127.0.0.1 "$host_proxy_port" >/dev/null 2>&1; then
+    status_line host_proxy pass reachable "Host Clash upstream (127.0.0.1:$host_proxy_port): reachable"
+  else
+    status_line host_proxy fail unreachable "Host Clash upstream (127.0.0.1:$host_proxy_port): unreachable"
+    rc=1
+  fi
 
+  if [ "$status_format" = records ]; then
+    agent_status "$label" tunnel_agent
+  else
     printf 'Reverse tunnel (%s) LaunchAgent:\n' "$vm_tunnel_port"
     agent_status "$label" || rc=1
-    if [ "$state" = Running ]; then
-      if tunnel_listening; then
-        printf '  VM 127.0.0.1:%s: listening\n' "$vm_tunnel_port"
-      else
-        case "$?" in
-          1) printf '  VM 127.0.0.1:%s: not listening\n' "$vm_tunnel_port" ;;
-          *) printf '  VM 127.0.0.1:%s: unavailable\n' "$vm_tunnel_port" ;;
-        esac
-        rc=1
-      fi
+  fi
+  if [ "$state" = Running ]; then
+    if tunnel_listening; then
+      status_line tunnel_listener pass listening "  VM 127.0.0.1:$vm_tunnel_port: listening"
+    else
+      case "$?" in
+        1) status_line tunnel_listener fail not_listening "  VM 127.0.0.1:$vm_tunnel_port: not listening" ;;
+        *) status_line tunnel_listener unknown unavailable "  VM 127.0.0.1:$vm_tunnel_port: unavailable" ;;
+      esac
+      rc=1
+    fi
+    if [ "$status_format" = records ]; then
+      vm_services_status | awk -F '\t' '$1 == "check" &&
+        ($2 ~ /^(nftables|systemd-networkd|mihomo|orca-serve)\.service$/ || $2 ~ /^(orca_usage|firewall)$/)'
+    else
       printf '%s\n' 'VM services:'
       vm_services_status || {
         [ "$?" -eq 1 ] || printf '%s\n' '  unavailable'
         rc=1
       }
-    else
-      printf '  VM 127.0.0.1:%s: unavailable\nVM services: unavailable\n' "$vm_tunnel_port"
     fi
+  elif [ "$status_format" = text ]; then
+    printf '  VM 127.0.0.1:%s: unavailable\nVM services: unavailable\n' "$vm_tunnel_port"
+  fi
 
+  if [ "$status_format" = records ]; then
+    orca_status || rc=1
+    if [ "$state" = Running ]; then
+      SANDBOX_DIAGNOSTIC_STATE_DIR="$state_dir" "$browser_script" --status-record || rc=1
+    fi
+    clash_first_hop_status || rc=1
+  else
     printf 'Orca paired runtime (%s): ' "$orca_env"
     orca_status || rc=1
     "$browser_script" --status || rc=1
-    if [ "${2:-}" = --egress ]; then
+    if [ "${1:-}" = --egress ]; then
       "$browser_script" --egress || rc=1
       clash_first_hop_status || rc=1
     fi
-    exit "$rc"
+  fi
+  return "$rc"
+}
+
+usage() {
+  printf '%s\n' "Usage: $0 {status [--egress|--json]|dashboard|tunnel-stop|tunnel-start|vm-start|vm-stop|browser|browser-stop}" >&2
+  exit 64
+}
+
+case "${1:-}" in
+  status)
+    case "$#:${2:-}" in
+      1:|2:--egress) status_snapshot "${2:-}" ;;
+      2:--json) status_snapshot | /usr/bin/python3 -I "$script_dir/status-panel.py" --pack "$env_name" ;;
+      *) usage ;;
+    esac
+    ;;
+  dashboard)
+    [ "$#" -eq 1 ] || usage
+    exec /usr/bin/python3 -I "$script_dir/status-panel.py" "$state_dir"
     ;;
   tunnel-stop) tunnel_stop ;;
   tunnel-start) tunnel_start ;;

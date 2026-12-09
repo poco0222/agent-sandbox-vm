@@ -35,11 +35,31 @@ python3 tests/test_suite.py
 # 4. 日常控制（以 STATE_DIR=~/DevTools/state/<env>-vm 为例）
 ~/DevTools/state/<env>-vm/ctl.sh status
 ~/DevTools/state/<env>-vm/ctl.sh status --egress
+~/DevTools/state/<env>-vm/ctl.sh dashboard
 ~/DevTools/state/<env>-vm/ctl.sh vm-start
 ~/DevTools/state/<env>-vm/ctl.sh vm-stop
 
 # 5. 在 VM 运行态拉取客机侧非敏感脚本（停机时不唤醒 VM）
 ./bin/sync-guest.sh <env>
+```
+
+`dashboard` 会打开本机状态面板。打开时刷新 VM、Orca、隔离规则和 Clash 首跳，点击「检测公网出口」才会由客机发起公网请求。退出启动命令即可关闭面板服务。
+
+要安装 `asvm` 快捷命令，在本地 `env.sh` 设置 `ASVM_COMMAND_PATH`，填写 `PATH` 内的绝对路径，例如 `"$HOME/DevTools/containers/agent-sandbox-vm/bin/asvm"`。部署时会安装命令并绑定该实例，`--diff` 会核对内容和权限。多个实例应使用不同的安装目录。
+
+```sh
+asvm --start
+asvm --stop
+asvm --status
+asvm --dashboard
+asvm --egress
+asvm --help
+```
+
+在源码工作区预览时，可直接复用已部署的环境配置。
+
+```sh
+/usr/bin/python3 -I host/status-panel.py ~/DevTools/state/<env>-vm
 ```
 
 ## 已有 VM 更新规则与重建/恢复要点

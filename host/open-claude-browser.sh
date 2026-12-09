@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 state_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+case "${1:-}" in
+    --status-record|--egress-json) state_dir="${SANDBOX_DIAGNOSTIC_STATE_DIR:-$state_dir}" ;;
+esac
 env_file="$state_dir/env.sh"
 if [ ! -f "$env_file" ]; then
   printf 'Missing required environment config: %s\n' "$env_file" >&2
@@ -31,6 +34,7 @@ exec /usr/bin/python3 -I - "$@" <<'PYTHON'
 import argparse
 from contextlib import suppress
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -72,15 +76,37 @@ def vm_running():
     ).strip() == 'Running'
 
 
-def egress_gate():
-    response = guest('egress', capture_output=True, timeout=18)
+def egress_sample():
+    result = {'status': 'unknown', 'expected': {'ip': egress_ip, 'timezone': egress_tz},
+              'actual': {}, 'reason': 'invalid_response'}
     try:
-        data = json.loads(response.stdout) if response.returncode == 0 else {}
-        if (data['ip'], data['timezone']) == (egress_ip, egress_tz):
-            print(f'US residential VPS egress verified: {egress_ip} / {egress_tz}', flush=True)
-            return
+        response = guest('egress', capture_output=True, timeout=18)
+        if response.returncode:
+            result['reason'] = {
+                6: 'dns_failed', 7: 'connect_failed', 22: 'http_error', 28: 'timeout', 255: 'ssh_failed',
+            }.get(response.returncode, 'probe_failed')
+            return result
+        data = json.loads(response.stdout)
+        if not isinstance(data['ip'], str) or not re.fullmatch(r'[A-Za-z0-9_+/-]{1,100}', data['timezone']):
+            return result
+        ipaddress.ip_address(data['ip'])
+        actual = {'ip': data['ip'], 'timezone': data['timezone']}
+        matched = actual == result['expected']
+        result.update(actual=actual, status='pass' if matched else 'fail',
+                      reason='matched' if matched else 'mismatch')
+    except subprocess.TimeoutExpired:
+        result['reason'] = 'timeout'
+    except OSError:
+        result['reason'] = 'ssh_failed'
     except (ValueError, KeyError, TypeError):
         pass
+    return result
+
+
+def egress_gate():
+    if egress_sample()['status'] == 'pass':
+        print(f'US residential VPS egress verified: {egress_ip} / {egress_tz}', flush=True)
+        return
     raise RuntimeError('US residential VPS egress verification failed. No graphical session or tunnel was started.')
 
 
@@ -144,7 +170,9 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check-only', action='store_true')
     modes.add_argument('--status', action='store_true', help=argparse.SUPPRESS)
+    modes.add_argument('--status-record', action='store_true', help=argparse.SUPPRESS)
     modes.add_argument('--egress', action='store_true', help=argparse.SUPPRESS)
+    modes.add_argument('--egress-json', action='store_true', help=argparse.SUPPRESS)
     modes.add_argument('--stop', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('url', nargs='?', default='https://claude.ai')
     args = parser.parse_args()
@@ -152,7 +180,7 @@ def main():
     if parsed.scheme not in ('http', 'https') or not parsed.hostname or re.search(r'[\x00-\x20\x7f]', args.url):
         parser.error('expected an HTTP or HTTPS URL')
 
-    if args.status:
+    if args.status or args.status_record:
         status = 'unavailable'
         try:
             if vm_running():
@@ -163,9 +191,16 @@ def main():
                 status = 'inactive'
         except (OSError, subprocess.SubprocessError):
             pass
-        print(f'VM browser session: {status}')
+        if args.status_record:
+            verdict = 'unknown' if status == 'unavailable' else 'info'
+            print(f'check\tbrowser\t{verdict}\t{status}\t')
+        else:
+            print(f'VM browser session: {status}')
         return int(status == 'unavailable')
     running = vm_running()
+    if args.egress_json:
+        print(json.dumps(egress_sample() if running else {'status': 'not_run', 'reason': 'vm_not_running'}))
+        return 0
     if args.egress:
         if not running:
             raise RuntimeError(f'Start the {lima_instance} VM before checking egress.')

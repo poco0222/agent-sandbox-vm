@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Self-check test suite for agent-sandbox-vm (fully isolated from host launchd/HOME/Clash)."""
 
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -420,6 +422,38 @@ def test_deploy_isolated_lifecycle_and_plist_invariants():
         r = run([deploy_fake, "--diff", "synth"], env=env)
         assert r.returncode == 0 and "Zero drift" in r.stdout, f"expected zero drift after deploy: {r.stdout}\n{r.stderr}"
 
+        # The shortcut is opt-in and is kept in sync with the selected instance.
+        asvm_path = fake_home / "DevTools/user commands/bin/asvm"
+        assert not asvm_path.exists()
+        synth_env_patched += '\nASVM_COMMAND_PATH="$HOME/DevTools/user commands/bin/asvm"\n'
+        synth_env_path.write_text(synth_env_patched, encoding="utf-8")
+        r = run([deploy_fake, "--dry-run", "synth"], env=env)
+        assert r.returncode == 0 and str(asvm_path) in r.stdout and not asvm_path.exists(), r.stdout
+        r = run([deploy_fake, "--diff", "synth"], env=env)
+        assert r.returncode == 1 and f"{asvm_path} (missing on target)" in r.stdout, r.stdout
+        r = run([deploy_fake, "--no-reload", "synth"], env=env)
+        assert r.returncode == 0 and asvm_path.stat().st_mode & 0o777 == 0o700, r.stderr
+        r = run([deploy_fake, "--diff", "synth"], env=env)
+        assert r.returncode == 0 and "Zero drift" in r.stdout, r.stdout
+        asvm_path.chmod(0o600)
+        r = run([deploy_fake, "--diff", "synth"], env=env)
+        assert r.returncode == 1 and f"{asvm_path} (mode 600 != expected 700)" in r.stdout, r.stdout
+        asvm_path.chmod(0o700)
+        ctl = state_dir / "ctl.sh"
+        ctl_source = ctl.read_bytes()
+        try:
+            ctl.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+            options = {
+                "--start": ["vm-start"], "--stop": ["vm-stop"], "--status": ["status"],
+                "--dashboard": ["dashboard"], "--egress": ["status", "--egress"],
+            }
+            for option, expected in options.items():
+                r = run([asvm_path, option], env=env)
+                assert r.returncode == 0 and r.stdout.splitlines() == expected, r
+            assert run([asvm_path, "--stop", "extra"], env=env).returncode == 64
+        finally:
+            ctl.write_bytes(ctl_source)
+
         # 6. STATE_DIR permission drift caught by --diff
         state_dir.chmod(0o755)
         r = run([deploy_fake, "--diff", "synth"], env=env)
@@ -759,7 +793,7 @@ def test_clash_first_hop_offline():
     """Offline mock Unix-socket tests for clash_first_hop_status() embedded in host/ctl.sh (isolated HOME)."""
     ctl_text = (REPO / "host/ctl.sh").read_text(encoding="utf-8")
     m = re.search(
-        r"clash_first_hop_status\(\)\s*\{\s*/usr/bin/python3 -I - \"\$vds_ip\" <<'PY'\n(.*?)\nPY\n\}",
+        r"clash_first_hop_status\(\)\s*\{\s*/usr/bin/python3 -I - \"\$vds_ip\" \"\$status_format\" <<'PY'\n(.*?)\nPY\n\}",
         ctl_text,
         re.S,
     )
@@ -769,7 +803,7 @@ def test_clash_first_hop_offline():
     class UnixServer(socketserver.UnixStreamServer):
         allow_reuse_address = True
 
-    def run_case(responses, expect_rc, label):
+    def run_case(responses, expect_rc, label, expected_checks):
         with tempfile.TemporaryDirectory(prefix="clash-mock-") as td:
             sock_path = os.path.join(td, "mock.sock")
             patched_src = script_src.replace(
@@ -803,6 +837,10 @@ def test_clash_first_hop_offline():
                 assert r.returncode == expect_rc, (
                     f"Clash mock {label}: expected rc={expect_rc}, got {r.returncode}\nout={r.stdout}\nerr={r.stderr}"
                 )
+                records = run([sys.executable, "-I", "-", "203.0.113.10", "records"], input=patched_src, env=iso_env)
+                assert records.returncode == expect_rc and records.stdout.startswith("clash\t"), records.stderr
+                data = json.loads(records.stdout.split("\t", 1)[1])
+                assert (data["clash_rules"]["status"], data["clash_connections"]["status"]) == expected_checks, data
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -825,13 +863,67 @@ def test_clash_first_hop_offline():
         ]
     }
 
-    run_case({"/configs": {"mode": "rule"}, "/rules": good_rules, "/proxies": {"proxies": good_proxies}, "/connections": good_conns}, 0, "healthy rule + active proxy chain")
-    run_case({"/configs": {"mode": "rule"}, "/rules": good_rules, "/proxies": {"proxies": good_proxies}, "/connections": {"connections": []}}, 0, "healthy rule + idle")
-    run_case({"/configs": {"mode": "direct"}, "/rules": good_rules, "/proxies": {"proxies": good_proxies}, "/connections": good_conns}, 1, "mode=direct fails")
-    run_case({"/configs": {"mode": "rule"}, "/rules": {"rules": [{"type": "MATCH", "payload": "", "proxy": "EntryGroup"}]}, "/proxies": {"proxies": good_proxies}, "/connections": good_conns}, 1, "MATCH preemption fails")
-    run_case({"/configs": {"mode": "rule"}, "/rules": good_rules, "/proxies": {"proxies": good_proxies}, "/connections": {"connections": [{"metadata": {"destinationIP": "203.0.113.10"}, "chains": ["DIRECT"]}]}}, 1, "active DIRECT connection fails")
-    run_case({"/configs": {"mode": "rule"}, "/rules": good_rules, "/proxies": {"proxies": {**good_proxies, "US-Node-1": {"type": None}}}, "/connections": good_conns}, 1, "null proxy.type fails")
+    run_case({"/configs": {"mode": "rule"}, "/rules": good_rules, "/proxies": {"proxies": good_proxies}, "/connections": good_conns}, 0, "healthy rule + active proxy chain", ("pass", "pass"))
+    run_case({"/configs": {"mode": "rule"}, "/rules": good_rules, "/proxies": {"proxies": good_proxies}, "/connections": {"connections": []}}, 0, "healthy rule + idle", ("pass", "not_run"))
+    run_case({"/configs": {"mode": "direct"}, "/rules": good_rules, "/proxies": {"proxies": good_proxies}, "/connections": good_conns}, 1, "mode=direct fails", ("fail", "pass"))
+    run_case({"/configs": {"mode": "rule"}, "/rules": {"rules": [{"type": "MATCH", "payload": "", "proxy": "EntryGroup"}]}, "/proxies": {"proxies": good_proxies}, "/connections": good_conns}, 1, "MATCH preemption fails", ("fail", "pass"))
+    run_case({"/configs": {"mode": "rule"}, "/rules": good_rules, "/proxies": {"proxies": good_proxies}, "/connections": {"connections": [{"metadata": {"destinationIP": "203.0.113.10"}, "chains": ["DIRECT"]}]}}, 1, "active DIRECT connection fails", ("pass", "fail"))
+    run_case({"/configs": {"mode": "rule"}, "/rules": good_rules, "/proxies": {"proxies": {**good_proxies, "US-Node-1": {"type": None}}}, "/connections": good_conns}, 1, "null proxy.type fails", ("fail", "unknown"))
     print("[PASS] clash_first_hop_status() isolated offline mock suite (6 cases + zero host secret leak)")
+
+
+def test_dashboard_local_request_boundary():
+    packed = run([sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "stopped-test"],
+                 input="check\tvm\tstopped\tStopped\t\ncheck\ttunnel_agent\tfail\tnot running\t\n")
+    assert packed.returncode == 0, packed.stderr
+    checks = json.loads(packed.stdout)["checks"]
+    assert checks["tunnel_agent"]["status"] == "info" and checks["firewall"]["status"] == "not_run", checks
+
+    with tempfile.TemporaryDirectory(prefix="sandbox-panel-") as td:
+        tmp = Path(td)
+        for name in ("status-panel.py", "status-panel.html"):
+            shutil.copy2(REPO / "host" / name, tmp / name)
+        (tmp / "env.sh").touch()
+        for name, result in (
+            ("ctl.sh", '{"environment":"test","checks":{"vm":{"status":"pass","value":"Running"}}}'),
+            ("open-claude-browser.sh", '{"status":"pass","actual":{"ip":"203.0.113.1"}}'),
+        ):
+            fixture = tmp / name
+            fixture.write_text(f"#!/bin/sh\nprintf '%s\\n' '{result}'\n")
+            fixture.chmod(0o700)
+
+        server = subprocess.Popen(
+            [sys.executable, str(tmp / "status-panel.py"), "--no-open", str(tmp)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            origin = server.stdout.readline().strip()
+            assert origin.startswith("http://127.0.0.1:"), "Panel did not bind to loopback"
+
+            def request(method, path, headers=None):
+                conn = HTTPConnection(urlsplit(origin).netloc, timeout=4)
+                try:
+                    conn.request(method, path, headers=headers or {})
+                    response = conn.getresponse()
+                    return response.status, response.read().decode()
+                finally:
+                    conn.close()
+
+            status, page = request("GET", "/")
+            assert status == 200 and "状态面板" in page
+            assert request("GET", "/api/egress")[0] == 404
+            assert request("POST", "/api/egress", {"Origin": "https://example.com"})[0] == 403
+            assert request("POST", "/api/egress", {"Origin": origin})[0] == 403
+            assert request("GET", "/", {"Host": "example.com"})[0] == 403
+            nonce = re.search(r'<script nonce="([\w-]+)">', page).group(1)
+            headers = {"Origin": origin, "X-Panel-Nonce": nonce}
+            assert json.loads(request("POST", "/api/status", headers)[1])["environment"] == "test"
+            assert json.loads(request("POST", "/api/egress", headers)[1])["status"] == "pass"
+        finally:
+            server.terminate()
+            server.communicate(timeout=5)
+
+    print("[PASS] dashboard loopback, origin, and explicit probe boundaries")
 
 
 def test_no_secrets_in_repo():
@@ -922,4 +1014,5 @@ if __name__ == "__main__":
     test_stop_failure_semantics()
     test_env_yaml_guest_consistency()
     test_clash_first_hop_offline()
+    test_dashboard_local_request_boundary()
     print("ALL TESTS PASSED")

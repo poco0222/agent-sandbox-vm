@@ -1,0 +1,22 @@
+#!/bin/sh
+ctl=__ASVM_CTL__
+
+usage() {
+  printf '%s\n' \
+    'Usage: asvm <option>' \
+    '  --start      Start the VM and reverse tunnel' \
+    '  --stop       Stop the reverse tunnel and VM' \
+    '  --status     Show local VM and service status' \
+    '  --dashboard  Open the local dashboard' \
+    '  --egress     Check public egress from the VM'
+}
+
+case "$#:${1-}" in
+  1:--start) exec "$ctl" vm-start ;;
+  1:--stop) exec "$ctl" vm-stop ;;
+  1:--status) exec "$ctl" status ;;
+  1:--dashboard) exec "$ctl" dashboard ;;
+  1:--egress) exec "$ctl" status --egress ;;
+  1:--help|1:-h) usage ;;
+  *) usage >&2; exit 64 ;;
+esac

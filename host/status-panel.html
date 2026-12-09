@@ -1,0 +1,708 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sandbox VM · 状态面板</title>
+<style nonce="__PANEL_NONCE__">
+  :root {
+    color-scheme: light;
+    --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+    --bg: #ffffff;
+    --surface: #f7f7f5;
+    --surface-hover: #f3f3f0;
+    --ink: #171717;
+    --muted: #52524e;
+    --quiet: #666661;
+    --line: #e4e4df;
+    --line-soft: #ededeb;
+    --focus: #1d4ed8;
+    --selection: #dbeafe;
+    --pass: #166534;
+    --pass-dot: #16a34a;
+    --fail: #b91c1c;
+    --fail-dot: #dc2626;
+    --fail-bg: #fef5f5;
+    --fail-sub: #7c3636;
+    --fail-line: #f1c1c1;
+    --warn: #92400e;
+    --warn-dot: #d97706;
+    --warn-bg: #fffcf0;
+    --warn-sub: #754e20;
+    --warn-line: #ebd8a2;
+    --unknown: #3b4778;
+    --unknown-dot: #5a69a3;
+    --unknown-bg: #f6f7fc;
+    --unknown-sub: #4c5578;
+    --unknown-line: #ced4e8;
+    --stopped: #454541;
+    --stopped-dot: #73736e;
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--ink);
+    accent-color: var(--focus);
+    -webkit-font-smoothing: antialiased;
+  }
+  * { box-sizing: border-box; }
+  ::selection { background: var(--selection); color: var(--ink); }
+  body { margin: 0; }
+  button { font: inherit; }
+  button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 4px; }
+  h1, h2, p { margin: 0; }
+
+  .page {
+    width: min(920px, calc(100% - 48px));
+    margin-inline: auto;
+    padding-block: 24px 32px;
+  }
+
+  .head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  .head-main { min-width: 0; }
+  .head-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  h1 { font-size: 1.25rem; font-weight: 600; line-height: 1.3; letter-spacing: -.02em; }
+  .env {
+    font: 500 0.75rem/1.4 var(--font-mono);
+    color: var(--muted);
+    background: var(--surface);
+    padding: 2px 7px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+  }
+  .meta {
+    margin-top: 6px;
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    color: var(--quiet);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 34px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: 1px solid #d4d4cf;
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color .15s ease, border-color .15s ease, color .15s ease;
+  }
+  .button:hover:enabled { background: var(--surface); border-color: #b8b8b1; }
+  .button:active:enabled { background: #ecece8; }
+  .button:disabled { color: #5e5e59; background: #f2f2ef; border-color: var(--line); cursor: not-allowed; }
+  .button.primary {
+    min-height: 30px;
+    padding: 0 11px;
+    font-size: 0.75rem;
+    color: #ffffff;
+    background: var(--ink);
+    border-color: var(--ink);
+  }
+  .button.primary:hover:enabled { background: #30302d; border-color: #30302d; }
+  .button.primary:active:enabled { background: #000000; border-color: #000000; }
+  .button.primary:disabled { color: #5e5e59; background: #eaeae6; border-color: #dcdcd6; }
+
+  .notice {
+    margin-top: 16px;
+    padding: 9px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--warn-line);
+    background: var(--warn-bg);
+    color: var(--warn);
+    font-size: 0.8125rem;
+    line-height: 1.5;
+  }
+
+  .summary {
+    margin-top: 18px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .summary-item { padding: 14px 18px 15px; min-width: 0; }
+  .summary-item + .summary-item { border-left: 1px solid var(--line); }
+  .summary-item h2 { font-size: 0.75rem; font-weight: 500; line-height: 1.4; color: var(--quiet); }
+  .summary-item strong {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    min-height: 30px;
+    font-size: 1.25rem;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -.02em;
+    color: var(--ink);
+  }
+  .summary-item strong::before {
+    content: "";
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    border: 1.5px solid #9e9e97;
+    background: transparent;
+    flex: none;
+  }
+  .egress-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 10px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+    min-height: 30px;
+  }
+  .egress-row strong { margin-top: 0; min-height: 0; }
+  .summary-item p {
+    margin-top: 6px;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+  }
+  .summary-item p:empty { display: none; }
+
+  .summary-item[data-status="pass"] strong { color: var(--pass); }
+  .summary-item[data-status="pass"] strong::before { border-color: var(--pass-dot); background: var(--pass-dot); }
+  .summary-item[data-status="fail"] { background: var(--fail-bg); }
+  .summary-item[data-status="fail"] h2,
+  .summary-item[data-status="fail"] p { color: var(--fail-sub); }
+  .summary-item[data-status="fail"] strong { color: var(--fail); }
+  .summary-item[data-status="fail"] strong::before { border-color: var(--fail-dot); background: var(--fail-dot); }
+  .summary-item[data-status="warn"] { background: var(--warn-bg); }
+  .summary-item[data-status="warn"] h2,
+  .summary-item[data-status="warn"] p { color: var(--warn-sub); }
+  .summary-item[data-status="warn"] strong { color: var(--warn); }
+  .summary-item[data-status="warn"] strong::before { border-color: var(--warn-dot); background: var(--warn-dot); }
+  .summary-item[data-status="unknown"] { background: var(--unknown-bg); }
+  .summary-item[data-status="unknown"] h2,
+  .summary-item[data-status="unknown"] p { color: var(--unknown-sub); }
+  .summary-item[data-status="unknown"] strong { color: var(--unknown); }
+  .summary-item[data-status="unknown"] strong::before { border-color: var(--unknown-dot); }
+  .summary-item[data-status="stopped"] strong { color: var(--stopped); }
+  .summary-item[data-status="stopped"] strong::before {
+    border-radius: 1.5px;
+    border-color: var(--stopped-dot);
+    background: var(--stopped-dot);
+  }
+
+  .groups { margin-top: 24px; }
+  .group + .group { margin-top: 24px; }
+  .group h2 {
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--ink);
+    margin-bottom: 8px;
+  }
+  .checks {
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+  .checks:empty::before {
+    content: "正在读取状态…";
+    display: block;
+    padding: 12px 10px;
+    font-size: 0.8125rem;
+    color: var(--quiet);
+  }
+  .checks[data-unavailable]:empty::before { content: "暂未取得状态"; }
+
+  details + details { border-top: 1px solid var(--line-soft); }
+  summary {
+    display: grid;
+    grid-template-columns: 208px minmax(0, 1fr) auto 16px;
+    align-items: center;
+    column-gap: 16px;
+    min-height: 38px;
+    padding: 8px 10px;
+    cursor: pointer;
+    list-style: none;
+    transition: background-color .15s ease;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary:hover { background: var(--surface-hover); }
+  details[open] > summary { background: var(--surface); }
+  summary::after {
+    content: "";
+    grid-column: 4;
+    justify-self: end;
+    inline-size: 6px;
+    block-size: 6px;
+    border-right: 1.5px solid #8a8a84;
+    border-bottom: 1.5px solid #8a8a84;
+    transform: rotate(45deg);
+    margin-top: -3px;
+    transition: transform .15s ease, margin-top .15s ease;
+  }
+  details[open] > summary::after { transform: rotate(225deg); margin-top: 3px; }
+
+  .label {
+    grid-column: 1;
+    font-size: 0.875rem;
+    font-weight: 500;
+    line-height: 1.4;
+    color: var(--ink);
+    min-width: 0;
+  }
+  .row-value {
+    grid-column: 2;
+    font-size: 0.8125rem;
+    line-height: 1.4;
+    color: var(--muted);
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+  }
+  .badge {
+    grid-column: 3;
+    justify-self: end;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
+    color: var(--quiet);
+  }
+  .badge::before {
+    content: "";
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 50%;
+    background: #a3a39c;
+    flex: none;
+  }
+  .badge[data-status="pass"] { color: var(--pass); }
+  .badge[data-status="pass"]::before { background: var(--pass-dot); }
+  .badge[data-status="fail"] { color: var(--fail); font-weight: 600; }
+  .badge[data-status="fail"]::before { background: var(--fail-dot); }
+  .badge[data-status="warn"] { color: var(--warn); font-weight: 600; }
+  .badge[data-status="warn"]::before { background: var(--warn-dot); }
+  .badge[data-status="unknown"] { color: var(--unknown); font-weight: 600; }
+  .badge[data-status="unknown"]::before { background: transparent; border: 1.5px solid var(--unknown-dot); }
+  .badge[data-status="not_run"]::before { background: transparent; border: 1.5px solid #9e9e97; }
+  .badge[data-status="stopped"] { color: var(--stopped); }
+  .badge[data-status="stopped"]::before { border-radius: 1px; background: var(--stopped-dot); }
+
+  details:has(> summary > .badge[data-status="fail"]) > summary { background: var(--fail-bg); }
+  details:has(> summary > .badge[data-status="fail"]) > summary:hover { background: #fce9e9; }
+  details:has(> summary > .badge[data-status="fail"]) > summary .row-value { color: var(--fail-sub); }
+  details:has(> summary > .badge[data-status="warn"]) > summary { background: var(--warn-bg); }
+  details:has(> summary > .badge[data-status="warn"]) > summary:hover { background: #fdf5db; }
+  details:has(> summary > .badge[data-status="warn"]) > summary .row-value { color: var(--warn-sub); }
+  details:has(> summary > .badge[data-status="unknown"]) > summary { background: var(--unknown-bg); }
+  details:has(> summary > .badge[data-status="unknown"]) > summary:hover { background: #eceff9; }
+  details:has(> summary > .badge[data-status="unknown"]) > summary .row-value { color: var(--unknown-sub); }
+
+  .evidence {
+    margin: 0;
+    padding: 10px 10px 12px;
+    background: var(--surface);
+    border-top: 1px solid var(--line-soft);
+    display: grid;
+    grid-template-columns: 208px minmax(0, 1fr);
+    column-gap: 16px;
+    row-gap: 6px;
+    font-size: 0.8125rem;
+    line-height: 1.5;
+  }
+  .evidence dt { padding-left: 14px; color: var(--quiet); font-size: 0.75rem; font-weight: 500; }
+  .evidence dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  details:has(> summary > .badge[data-status="fail"]) > .evidence { background: var(--fail-bg); }
+  details:has(> summary > .badge[data-status="fail"]) > .evidence dt { color: var(--fail-sub); }
+  details:has(> summary > .badge[data-status="warn"]) > .evidence { background: var(--warn-bg); }
+  details:has(> summary > .badge[data-status="warn"]) > .evidence dt { color: var(--warn-sub); }
+  details:has(> summary > .badge[data-status="unknown"]) > .evidence { background: var(--unknown-bg); }
+  details:has(> summary > .badge[data-status="unknown"]) > .evidence dt { color: var(--unknown-sub); }
+
+  .sample {
+    margin-top: 14px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .sample:has(.badge[data-status="fail"]) { border-color: var(--fail-line); }
+  .sample:has(.badge[data-status="warn"]) { border-color: var(--warn-line); }
+  .sample:has(.badge[data-status="unknown"]) { border-color: var(--unknown-line); }
+  .sample summary { padding: 10px 14px; }
+  .sample .label { font-weight: 600; }
+  .sample .evidence {
+    padding: 12px 14px 14px;
+    grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
+    column-gap: 14px;
+    row-gap: 7px;
+  }
+  .sample .evidence dt { padding-left: 0; }
+  .sample .evidence dd:first-of-type { grid-column: 2 / -1; font-weight: 500; }
+  .sample .evidence dd:nth-of-type(even) { padding-inline-end: 24px; }
+  .sample .evidence dd:nth-of-type(2),
+  .sample .evidence dd:nth-of-type(3),
+  .sample .evidence dd:nth-of-type(4),
+  .sample .evidence dd:nth-of-type(5) { font-family: var(--font-mono); font-size: 0.75rem; }
+
+  footer {
+    margin-top: 22px;
+    font-size: 0.75rem;
+    line-height: 1.6;
+    color: var(--quiet);
+  }
+  [hidden] { display: none !important; }
+
+  @media (max-width: 760px) {
+    .page { width: calc(100% - 32px); padding-block: 18px 28px; }
+    .summary { grid-template-columns: 1fr; }
+    .summary-item { padding: 12px 14px 13px; }
+    .summary-item + .summary-item { border-left: 0; border-top: 1px solid var(--line); }
+    .summary-item strong { min-height: 0; font-size: 1.125rem; }
+  }
+  @media (max-width: 680px) {
+    h1 { font-size: 1.125rem; }
+    .groups { margin-top: 20px; }
+    .group + .group { margin-top: 20px; }
+    summary, .sample summary {
+      grid-template-columns: minmax(0, 1fr) auto 14px;
+      column-gap: 10px;
+      row-gap: 2px;
+      padding: 10px 8px;
+    }
+    .sample summary { padding: 10px 12px; }
+    .label { grid-column: 1; grid-row: 1; }
+    .badge { grid-column: 2; grid-row: 1; }
+    summary::after { grid-column: 3; grid-row: 1; }
+    .row-value { grid-column: 1 / -1; grid-row: 2; font-size: 0.75rem; }
+    .row-value:empty { display: none; }
+    .evidence, .sample .evidence {
+      grid-template-columns: minmax(64px, max-content) minmax(0, 1fr);
+      column-gap: 12px;
+      row-gap: 5px;
+      padding: 10px 10px 12px;
+    }
+    .sample .evidence { padding: 10px 12px 12px; }
+    .evidence dt { padding-left: 0; }
+    .sample .evidence dd:first-of-type { grid-column: auto; }
+    .sample .evidence dd:nth-of-type(even) { padding-inline-end: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .button, summary, summary::after { transition: none; }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="head">
+    <div class="head-main">
+      <div class="head-title">
+        <h1>状态面板</h1>
+        <span class="env" id="environment">读取环境中</span>
+      </div>
+      <p class="meta">Sandbox VM · 仅本机 · <span id="local-time">正在读取本地状态…</span> <span id="firefox" hidden></span></p>
+    </div>
+    <button type="button" class="button" id="refresh">刷新状态</button>
+  </header>
+  <p class="notice" id="notice" role="status" hidden></p>
+  <section class="summary" aria-label="状态概览">
+    <article class="summary-item" id="runtime-card">
+      <h2>VM / Orca</h2>
+      <strong>待检查</strong>
+      <p></p>
+    </article>
+    <article class="summary-item" id="isolation-card">
+      <h2>隔离与首跳</h2>
+      <strong>待检查</strong>
+      <p></p>
+    </article>
+    <article class="summary-item" id="egress-card">
+      <h2>公网出口</h2>
+      <div class="egress-row">
+        <strong>未采样</strong>
+        <button type="button" class="button primary" id="probe" disabled>检测公网出口</button>
+      </div>
+      <p>按需由客机发起请求</p>
+    </article>
+  </section>
+  <section class="sample" id="sample" hidden aria-label="出口采样详情"></section>
+  <div class="groups">
+    <section class="group" aria-labelledby="runtime-heading">
+      <h2 id="runtime-heading">运行与连接</h2>
+      <div class="checks" id="runtime-checks"></div>
+    </section>
+    <section class="group" aria-labelledby="network-heading">
+      <h2 id="network-heading">网络与隔离</h2>
+      <div class="checks" id="network-checks"></div>
+    </section>
+  </div>
+  <footer>刷新状态只查询本机与客机。公网出口由客机 reviewer 采样，反映采样当时的结果。Firefox 会话状态单独显示。</footer>
+</main>
+<script nonce="__PANEL_NONCE__">
+"use strict";
+const nonce = document.currentScript.nonce;
+const byId = id => document.getElementById(id);
+const refreshButton = byId("refresh");
+const probeButton = byId("probe");
+const badgeText = { pass: "通过", fail: "未通过", unknown: "未知", not_run: "未检测",
+  info: "状态", stopped: "已停止", warn: "待重测" };
+const text = {
+  Running: "运行中", Stopped: "已停止", Broken: "异常", running: "运行中", unloaded: "未加载", "not running": "未运行",
+  unavailable: "数据不可用", reachable: "端口可达", unreachable: "端口不可达",
+  listening: "正在监听", not_listening: "未监听", active: "运行中", inactive: "未启动",
+  failed: "服务失败", activating: "启动中", deactivating: "停止中", reloading: "重新加载中",
+  disabled: "已关闭", unexpected: "设置与预期不符", missing: "配置项缺失",
+  verified: "内核规则与配置一致", differs: "内核规则与配置不一致",
+  missing_rules: "内核缺少所需规则", missing_or_unavailable: "无法读取内核规则",
+  matched: "命中目标规则", no_match: "未命中目标规则", invalid_rules: "无法确认规则顺序",
+  preempted: "目标规则被更早的规则覆盖", invalid_route: "代理组或节点异常",
+  wrong_mode: "Clash 未处于规则模式", no_socket: "找不到 Clash 控制接口",
+  controller_unavailable: "Clash 控制接口不可用", vm_not_running: "VM 已停止或无法确认正在运行",
+  mismatch: "与预期 IP 或时区不一致", dns_failed: "DNS 解析失败", connect_failed: "连接失败",
+  http_error: "检测服务返回 HTTP 错误", timeout: "检测超时", ssh_failed: "无法连接客机",
+  probe_failed: "客机检测失败", invalid_response: "检测服务返回的数据不完整",
+  collector_unavailable: "无法获取状态，请确认诊断进程和实例配置", busy: "已有检测正在进行"
+};
+const labels = {
+  vm: ["Lima 虚拟机", "Lima", "VM 处于 Running"],
+  vm_agent: ["VM LaunchAgent", "macOS launchd", "VM 管理进程运行"],
+  orca: ["Orca 配对", "Orca 本机运行态", "ready / connected"],
+  "orca-serve.service": ["客机 Orca 服务", "客机 systemd", "服务运行"],
+  orca_usage: ["Orca OAuth 用量查询", "客机 Orca 设置", "关闭"],
+  browser: ["Firefox 会话", "客机会话状态"],
+  host_proxy: ["宿主 Clash 端口", "宿主机回环端口", "端口可达"],
+  tunnel_agent: ["反向隧道进程", "macOS launchd", "隧道管理进程运行"],
+  tunnel_listener: ["客机隧道端口", "客机回环端口", "端口正在监听"],
+  firewall: ["nftables 内核规则", "客机内核与 /etc/nftables.conf", "所需规则存在且与配置一致"],
+  "nftables.service": ["nftables 服务", "客机 systemd", "服务运行"],
+  "systemd-networkd.service": ["客机网络服务", "客机 systemd", "服务运行"],
+  "mihomo.service": ["客机 Mihomo", "客机 systemd", "服务运行"],
+  clash_rules: ["Clash 首跳规则", "宿主 Clash 运行态", "规则模式，目标出口命中专用规则"],
+  clash_connections: ["Clash 活跃链路", "宿主 Clash 已建立的 VDS 连接", "实际链路走预期代理组"]
+};
+const runtimeIds = ["vm", "vm_agent", "orca", "orca-serve.service", "orca_usage", "browser"];
+const networkIds = ["host_proxy", "tunnel_agent", "tunnel_listener", "firewall", "nftables.service",
+  "systemd-networkd.service", "mihomo.service", "clash_rules", "clash_connections"];
+let local = null;
+let lastSample = null;
+let busy = "";
+let localError = "";
+let probeError = "";
+
+function element(tag, value, className) {
+  const node = document.createElement(tag);
+  node.textContent = value;
+  if (className) node.className = className;
+  return node;
+}
+function label(value) {
+  return Object.hasOwn(text, value) ? text[value] : (value || "—");
+}
+function time(value) {
+  return value ? new Date(value).toLocaleString("zh-CN", {hour12: false}) : "—";
+}
+function fields(values) {
+  const list = element("dl", "", "evidence");
+  for (const [name, value] of values) {
+    if (value) list.append(element("dt", name), element("dd", value));
+  }
+  return list;
+}
+function detail(id, title, state, words, glance, values) {
+  const row = element("details", "");
+  row.dataset.check = id;
+  const marker = element("span", words, "badge");
+  marker.dataset.status = state;
+  const summary = element("summary", "");
+  summary.append(element("span", title, "label"), element("span", glance, "row-value"), marker);
+  row.append(summary, fields(values));
+  return row;
+}
+function renderChecks(target, ids) {
+  const list = byId(target);
+  const expanded = new Set(Array.from(list.querySelectorAll("details[open]"), item => item.dataset.check));
+  list.replaceChildren(...ids.map(id => {
+    const [name, source, expected] = labels[id];
+    const check = local.checks[id] || {status: "unknown"};
+    let evidence = label(check.value);
+    let glance = check.status === "not_run" ? "" : evidence;
+    let extra = check.pid ? [["进程", String(check.pid)]] : [];
+    if (id === "clash_rules" && check.mode) {
+      extra = [["当前模式", check.mode], ["规则位置", check.position ? String(check.position) : ""],
+        ["规则解析的链路", check.route.join(" → ")]];
+    }
+    if (id === "clash_connections" && typeof check.value === "number") {
+      evidence = glance = check.status === "unknown" ? "活跃连接数据不完整" :
+        check.value ? check.value + " 条连接" : "未观测到连接";
+      extra = [["已观测链路", check.routes.map(item => item.count + " 条 · " + item.route).join("；")]];
+    }
+    if (check.status === "not_run" && local.checks.vm.status === "stopped" && id !== "clash_connections") {
+      evidence = "VM 已停止";
+    }
+    const row = detail(id, name, check.status, badgeText[check.status], glance, [
+      ["实测", evidence], ["预期", expected], ...extra, ["来源", source], ["采样时间", time(local.checked_at)]
+    ]);
+    row.open = expanded.has(id);
+    return row;
+  }));
+}
+function card(id, state, title, subtitle) {
+  const node = byId(id);
+  node.dataset.status = state;
+  node.querySelector("strong").textContent = title;
+  node.querySelector("p").textContent = subtitle;
+}
+function routeContext(snapshot) {
+  const checks = snapshot.checks;
+  const ids = ["vm", "vm_agent", ...networkIds.filter(id => id !== "clash_connections")];
+  const active = checks.clash_connections;
+  return {
+    basis: JSON.stringify(ids.map(id => {
+      const {status, value, pid, fingerprint} = checks[id] || {};
+      return [status, value, pid, fingerprint];
+    })),
+    observed: active?.fingerprint,
+    known: checks.vm.status === "pass" && ["pass", "not_run"].includes(active?.status) &&
+      ids.every(id => checks[id] && checks[id].status !== "unknown")
+  };
+}
+function render() {
+  const notice = byId("notice");
+  notice.hidden = !(localError || probeError);
+  notice.textContent = localError ? label(localError) + (local ? "。下面保留上次读取的数据。" : "。") : label(probeError);
+  if (!local) {
+    byId("environment").textContent = localError ? "环境未读取" : "读取环境中";
+    byId("local-time").textContent = localError ? "本地状态未取得" : "正在读取本地状态…";
+    for (const id of ["runtime-checks", "network-checks"]) byId(id).toggleAttribute("data-unavailable", Boolean(localError));
+  }
+  refreshButton.disabled = Boolean(busy);
+  refreshButton.textContent = busy === "refresh" ? "正在刷新…" : "刷新状态";
+  probeButton.disabled = Boolean(busy || localError || local?.checks.vm.status !== "pass");
+  probeButton.textContent = busy === "probe" ? "正在采样…" : "检测公网出口";
+  if (local) {
+    const c = local.checks;
+    byId("environment").textContent = local.environment;
+    byId("local-time").textContent = (localError ? "上次刷新 " : "本地刷新 ") + time(local.checked_at);
+    const browser = byId("firefox");
+    browser.hidden = false;
+    browser.textContent = "· Firefox " + (c.browser.status === "not_run" ? "未启动" : label(c.browser.value));
+    const runtime = [c.vm, c.vm_agent, c.orca, c["orca-serve.service"], c.orca_usage].map(check => check.status);
+    const runtimeGood = runtime.every(state => state === "pass");
+    const stopped = c.vm.status === "stopped";
+    const runtimeState = localError ? "unknown" : stopped ? "stopped" : runtimeGood ? "pass" :
+      runtime.includes("fail") ? "fail" : "unknown";
+    const runtimeTitle = {pass: "可用", fail: "有异常", stopped: "VM 已停止", unknown: "待确认"};
+    card("runtime-card", runtimeState, runtimeTitle[runtimeState],
+      label(c.vm.value) + " · Orca " + label(c.orca.value));
+
+    const checked = networkIds.map(id => c[id].status);
+    const networkState = localError ? "unknown" : checked.includes("fail") ? "fail" :
+      checked.includes("unknown") ? "unknown" : stopped ? "not_run" : "pass";
+    const networkTitle = {pass: "规则符合", fail: "有异常", unknown: "待确认", not_run: "客机未检测"};
+    const traffic = c.clash_connections.value;
+    const firstFailure = networkIds.find(id => c[id].status === "fail");
+    const firstUnknown = networkIds.find(id => c[id].status === "unknown");
+    const networkDescription = firstFailure ? labels[firstFailure][0] + "未通过" :
+      firstUnknown ? labels[firstUnknown][0] + "待确认" :
+      traffic > 0 ? "已观测 " + traffic + " 条 VDS 连接" :
+      c.clash_connections.status === "not_run" ? "当前无 VDS 连接可供观测" : "链路待确认";
+    card("isolation-card", networkState, networkTitle[networkState], networkDescription);
+    renderChecks("runtime-checks", runtimeIds);
+    renderChecks("network-checks", networkIds);
+  }
+  const sample = byId("sample");
+  sample.hidden = !lastSample;
+  if (lastSample) {
+    const state = lastSample.stale ? "warn" : lastSample.status;
+    const title = {pass: "出口符合", fail: "出口不匹配", unknown: "采样失败", not_run: "未采样", warn: "待重测"};
+    const result = lastSample.reason === "matched" ? "IP 和时区符合预期" : label(lastSample.reason);
+    const summary = lastSample.stale ? "上次采样 " + time(lastSample.checked_at) :
+      lastSample.actual?.ip ? lastSample.actual.ip + " · " + lastSample.actual.timezone : result;
+    card("egress-card", state, title[state], summary);
+    const oldOpen = sample.querySelector("details")?.open;
+    const row = detail("egress", "公网出口采样", state, badgeText[state], "", [
+      ["结论", lastSample.stale ? "上次结果 · 待重测" : result],
+      ["实测 IP", lastSample.actual?.ip || "—"], ["预期 IP", lastSample.expected?.ip || "—"],
+      ["实测出口时区", lastSample.actual?.timezone || "—"], ["预期出口时区", lastSample.expected?.timezone || "—"],
+      ["来源", lastSample.status === "not_run" ? "Lima 运行状态" : "客机 reviewer · ipinfo.io"],
+      ["采样时间", time(lastSample.checked_at)]
+    ]);
+    row.open = oldOpen === undefined ? true : oldOpen;
+    sample.replaceChildren(row);
+  }
+}
+async function request(path) {
+  const response = await fetch(path, {method: "POST", headers: {"X-Panel-Nonce": nonce}});
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+async function refresh() {
+  if (busy) return;
+  busy = "refresh";
+  if (!local) localError = "";
+  probeError = "";
+  render();
+  try {
+    const next = await request("/api/status");
+    const current = routeContext(next);
+    if (lastSample) {
+      const previous = lastSample.context;
+      if (!current.known || current.basis !== previous.basis ||
+          (current.observed && previous.observed && current.observed !== previous.observed)) {
+        lastSample.stale = true;
+      } else if (current.observed) {
+        previous.observed = current.observed;
+      }
+    }
+    local = next;
+    localError = "";
+  } catch (error) {
+    localError = Object.hasOwn(text, error.message) ? error.message : "collector_unavailable";
+    if (lastSample) lastSample.stale = true;
+  } finally {
+    busy = "";
+    render();
+  }
+}
+async function probe() {
+  if (busy || localError || local?.checks.vm.status !== "pass") return;
+  busy = "probe";
+  probeError = "";
+  render();
+  try {
+    lastSample = await request("/api/egress");
+    lastSample.context = routeContext(local);
+  } catch (error) {
+    if (error.message === "busy") {
+      probeError = "busy";
+    } else {
+      lastSample = {status: "unknown", checked_at: new Date().toISOString(), context: routeContext(local),
+        reason: Object.hasOwn(text, error.message) ? error.message : "collector_unavailable"};
+    }
+  } finally {
+    busy = "";
+    render();
+  }
+}
+refreshButton.addEventListener("click", refresh);
+probeButton.addEventListener("click", probe);
+refresh();
+</script>
+</body>
+</html>

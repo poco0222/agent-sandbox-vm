@@ -18,6 +18,9 @@ HOST_PROXY_PORT="7897"
 VM_TUNNEL_PORT="17898"
 BROWSER_VNC_PORT="16081"
 
+# Optional absolute path to install the asvm command for this instance
+ASVM_COMMAND_PATH=""
+
 # Target egress identity (IP & timezone verified by browser/egress checks)
 EGRESS_IP="203.0.113.10"
 EGRESS_TZ="America/Los_Angeles"
