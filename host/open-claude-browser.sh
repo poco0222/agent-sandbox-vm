@@ -40,6 +40,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import signal
 import socket
 import subprocess
@@ -76,9 +77,22 @@ def vm_running():
     ).strip() == 'Running'
 
 
+def _clean_meta_str(val, limit):
+    if not isinstance(val, str):
+        return None
+    cleaned = ''.join(ch for ch in val if ch.isprintable()).strip()
+    return cleaned[:limit] if cleaned else None
+
+
 def egress_sample():
-    result = {'status': 'unknown', 'expected': {'ip': egress_ip, 'timezone': egress_tz},
-              'actual': {}, 'reason': 'invalid_response'}
+    result = {
+        'status': 'unknown',
+        'expected': {'ip': egress_ip, 'timezone': egress_tz},
+        'actual': {},
+        'reason': 'invalid_response',
+        'meta': {'country': None, 'region': None, 'city': None, 'org': None},
+        'purity': {'status': 'not_evaluated', 'reason': 'reputation_unconfigured'},
+    }
     try:
         response = guest('egress', capture_output=True, timeout=18)
         if response.returncode:
@@ -87,11 +101,19 @@ def egress_sample():
             }.get(response.returncode, 'probe_failed')
             return result
         data = json.loads(response.stdout)
-        if not isinstance(data['ip'], str) or not re.fullmatch(r'[A-Za-z0-9_+/-]{1,100}', data['timezone']):
+        if (not isinstance(data, dict) or not isinstance(data.get('ip'), str)
+                or not isinstance(data.get('timezone'), str)
+                or not re.fullmatch(r'[A-Za-z0-9_+/-]{1,100}', data['timezone'])):
             return result
         ipaddress.ip_address(data['ip'])
         actual = {'ip': data['ip'], 'timezone': data['timezone']}
         matched = actual == result['expected']
+        result['meta'] = {
+            'country': _clean_meta_str(data.get('country'), 16),
+            'region': _clean_meta_str(data.get('region'), 80),
+            'city': _clean_meta_str(data.get('city'), 80),
+            'org': _clean_meta_str(data.get('org'), 120),
+        }
         result.update(actual=actual, status='pass' if matched else 'fail',
                       reason='matched' if matched else 'mismatch')
     except subprocess.TimeoutExpired:
@@ -174,32 +196,57 @@ def main():
     modes.add_argument('--egress', action='store_true', help=argparse.SUPPRESS)
     modes.add_argument('--egress-json', action='store_true', help=argparse.SUPPRESS)
     modes.add_argument('--stop', action='store_true', help=argparse.SUPPRESS)
-    parser.add_argument('url', nargs='?', default='https://claude.ai')
+    parser.add_argument('url', nargs='?')
     args = parser.parse_args()
-    parsed = urlsplit(args.url)
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname or re.search(r'[\x00-\x20\x7f]', args.url):
-        parser.error('expected an HTTP or HTTPS URL')
+    if args.url is None:
+        args.url = 'about:home'
+    else:
+        parsed = urlsplit(args.url)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname or re.search(r'[\x00-\x20\x7f]', args.url):
+            parser.error('expected an HTTP or HTTPS URL')
 
     if args.status or args.status_record:
         status = 'unavailable'
+        inv_id = ''
         try:
             if vm_running():
-                result = guest('status', capture_output=True, timeout=10)
-                if result.returncode == 0 and result.stdout.strip() in ('active', 'inactive'):
-                    status = result.stdout.strip()
+                if args.status_record:
+                    q_user = shlex.quote(guest_user)
+                    q_script = shlex.quote(f'/home/{guest_user}/.local/bin/claude-browser-session.sh')
+                    cmd = (
+                        f'st=$(sudo -n -u {q_user} -H -- {q_script} status) || exit $?; '
+                        f'printf "%s\\n" "$st"; '
+                        f'if [ "$st" = active ]; then '
+                        f'uid=$(id -u {q_user}) && '
+                        f'sudo -n -u {q_user} -H -- env "XDG_RUNTIME_DIR=/run/user/$uid" '
+                        f'systemctl --user show -p InvocationID --value claude-browser.service 2>/dev/null || true; '
+                        f'fi'
+                    )
+                    result = subprocess.run([*ssh, ssh_host, cmd], capture_output=True, text=True, timeout=10)
+                    lines = [ln.strip() for ln in result.stdout.splitlines() if ln.strip()]
+                    if result.returncode == 0 and lines and lines[0] in ('active', 'inactive'):
+                        status = lines[0]
+                        if status == 'active' and len(lines) >= 2 and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', lines[1]):
+                            inv_id = lines[1]
+                else:
+                    result = guest('status', capture_output=True, timeout=10)
+                    if result.returncode == 0 and result.stdout.strip() in ('active', 'inactive'):
+                        status = result.stdout.strip()
             else:
                 status = 'inactive'
         except (OSError, subprocess.SubprocessError):
             pass
         if args.status_record:
             verdict = 'unknown' if status == 'unavailable' else 'info'
-            print(f'check\tbrowser\t{verdict}\t{status}\t')
+            print(f'check\tbrowser\t{verdict}\t{status}\t{inv_id}')
         else:
             print(f'VM browser session: {status}')
         return int(status == 'unavailable')
     running = vm_running()
     if args.egress_json:
-        print(json.dumps(egress_sample() if running else {'status': 'not_run', 'reason': 'vm_not_running'}))
+        fallback = {'status': 'not_run', 'reason': 'vm_not_running',
+                    'purity': {'status': 'not_evaluated', 'reason': 'reputation_unconfigured'}}
+        print(json.dumps(egress_sample() if running else fallback))
         return 0
     if args.egress:
         if not running:

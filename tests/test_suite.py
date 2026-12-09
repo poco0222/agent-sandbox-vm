@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Self-check test suite for agent-sandbox-vm (fully isolated from host launchd/HOME/Clash)."""
 
+import errno
+import fcntl
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
 import plistlib
+import py_compile
 import re
 import shutil
+import signal
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parent.parent
@@ -419,8 +424,18 @@ def test_deploy_isolated_lifecycle_and_plist_invariants():
             f"normal deploy failed: {r.stdout}\n{r.stderr}"
         )
         assert not (fake_home / "Library/LaunchAgents/local.synth-vm.schedule.plist").exists()
+        audit_deployed = state_dir / "guest-firefox-audit.py"
+        assert audit_deployed.is_file() and (audit_deployed.stat().st_mode & 0o777) == 0o600, (
+            "guest-firefox-audit.py must be deployed with mode 0600"
+        )
         r = run([deploy_fake, "--diff", "synth"], env=env)
         assert r.returncode == 0 and "Zero drift" in r.stdout, f"expected zero drift after deploy: {r.stdout}\n{r.stderr}"
+        audit_deployed.chmod(0o644)
+        r = run([deploy_fake, "--diff", "synth"], env=env)
+        assert r.returncode == 1 and "mode 644 != expected 600" in r.stdout, f"audit mode drift missed: {r.stdout}"
+        audit_deployed.chmod(0o600)
+        assert not list(REPO.rglob("__pycache__")), "deploy/test must never create __pycache__ in repo"
+        assert not list(fake_repo.rglob("__pycache__")), "deploy.sh must never create __pycache__ in source tree"
 
         # The shortcut is opt-in and is kept in sync with the selected instance.
         asvm_path = fake_home / "DevTools/user commands/bin/asvm"
@@ -752,7 +767,50 @@ def test_stop_failure_semantics():
             r_old = run([str(state_dir / "ctl.sh"), removed_cmd], env=iso_env)
             assert r_old.returncode == 64 and "Usage:" in r_old.stderr, f"removed subcommand {removed_cmd} expected rc=64"
 
-    print("[PASS] stop failure semantics (tunnel-first ordering, vm_state/bootout/rm propagation, removed subcommands)")
+    # Case E: hung limactl stop is bounded by timeout, still boots out VM agent, and releases lifecycle lock
+    with tempfile.TemporaryDirectory(prefix="agent-sandbox-stopE-") as td:
+        state_dir, call_log, lc_state, iso_env = setup_sandbox(
+            Path(td),
+            lima_mode="stopped",
+            loaded_agents=("local.test-iso.proxy-tunnel", "local.test-iso.vm"),
+        )
+        slow_lima = Path(td) / "bin/fake-limactl"
+        slow_lima.write_text(
+            f"""#!/usr/bin/env python3
+from pathlib import Path
+import sys, time
+log_path = Path({str(call_log)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write("limactl " + " ".join(args) + "\\n")
+if args[:1] == ["list"]:
+    print("Running")
+    sys.exit(0)
+if args[:1] == ["stop"]:
+    time.sleep(10)
+    sys.exit(0)
+sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        slow_lima.chmod(0o700)
+        flag = state_dir / ".tunnel-enabled"
+        flag.touch(mode=0o600)
+        t0 = time.monotonic()
+        r = run(
+            [str(state_dir / "ctl.sh"), "vm-stop"],
+            env={**iso_env, "SANDBOX_LIMA_STOP_TIMEOUT": "0.3"},
+        )
+        elapsed = time.monotonic() - t0
+        assert r.returncode == 1 and "Timed out waiting" in r.stderr and elapsed < 4.5, (
+            f"bounded limactl stop failed: rc={r.returncode} elapsed={elapsed:.2f}s err={r.stderr}"
+        )
+        assert not flag.exists()
+        assert json.loads(lc_state.read_text(encoding="utf-8"))["loaded"] == {}, (
+            "vm-stop must still bootout VM LaunchAgent after bounded limactl stop timeout"
+        )
+
+    print("[PASS] stop failure semantics (tunnel-first ordering, vm_state/bootout/rm/timeout propagation, removed subcommands)")
 
 
 def test_env_yaml_guest_consistency():
@@ -992,6 +1050,7 @@ def test_no_secrets_in_repo():
         "etc/sing-box/config.json",
         "etc/mihomo/config.yaml",
         ".schedule-plist.sha256",
+        ".vm-lifecycle.lock",
         "envs/claude-review/env.sh",
         "docs/claude-review-verification.md",
     ):
@@ -1004,10 +1063,1973 @@ def test_no_secrets_in_repo():
     print(f"[PASS] secret-leak scan & .gitignore guard ({checked} files clean, no symlinks)")
 
 
+def test_python_syntax():
+    with tempfile.TemporaryDirectory(prefix="agent-sandbox-pyc-") as td:
+        for idx, py_file in enumerate(sorted((REPO / "host").glob("*.py"))):
+            py_compile.compile(str(py_file), cfile=os.path.join(td, f"{idx}.pyc"), doraise=True)
+    assert not list(REPO.rglob("__pycache__")), "Python compile check must never leave __pycache__ in repo"
+    print("[PASS] host python syntax (py_compile, zero __pycache__)")
+
+
+def test_dashboard_control_and_concurrency():
+    """Verify read-only preview vs write-token control, async ops, cross-process flock, SIGINT cleanup, and error codes."""
+    def http_req(origin, method, path, headers=None):
+        conn = HTTPConnection(urlsplit(origin).netloc, timeout=4)
+        try:
+            conn.request(method, path, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+        finally:
+            conn.close()
+
+    with tempfile.TemporaryDirectory(prefix="sandbox-ctrl-") as td:
+        tmp = Path(td)
+        src_dir = tmp / "src_host"
+        state_dir = tmp / "state_dir"
+        src_dir.mkdir(mode=0o700)
+        state_dir.mkdir(mode=0o700)
+
+        stub_html = (
+            '<!doctype html><html><body>'
+            '<script nonce="__PANEL_NONCE__">const mode="__PANEL_MODE__";</script>'
+            '</body></html>'
+        )
+        (src_dir / "status-panel.html").write_text(stub_html, encoding="utf-8")
+        (state_dir / "status-panel.html").write_text(stub_html, encoding="utf-8")
+        shutil.copy2(REPO / "host/status-panel.py", src_dir / "status-panel.py")
+        shutil.copy2(REPO / "host/status-panel.py", state_dir / "status-panel.py")
+
+        # 1. Read-only preview mode (HOST_FILES != state_dir)
+        preview_ctl = src_dir / "ctl.sh"
+        preview_ctl.write_text('#!/bin/sh\nprintf \'{"environment":"preview","checks":{"vm":{"status":"pass","value":"Running"}}}\\n\'\n', encoding="utf-8")
+        preview_ctl.chmod(0o700)
+        (state_dir / "env.sh").touch()
+        preview_tok_file = tmp / "preview_tok"
+
+        srv_ro = subprocess.Popen(
+            [sys.executable, "-I", str(src_dir / "status-panel.py"), "--no-open", "--write-token-file", str(preview_tok_file), str(state_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            ro_origin = srv_ro.stdout.readline().strip()
+            assert ro_origin.startswith("http://127.0.0.1:")
+            assert not preview_tok_file.exists(), "read-only preview must NOT emit a write token file"
+            st, page = http_req(ro_origin, "GET", "/")
+            assert st == 200 and 'const mode="readonly";' in page
+            nonce = re.search(r'<script nonce="([\w-]+)">', page).group(1)
+            hdrs = {"Origin": ro_origin, "X-Panel-Nonce": nonce}
+            st_code, st_body = http_req(ro_origin, "POST", "/api/status", hdrs)
+            assert st_code == 200 and json.loads(st_body)["panel"]["writable"] is False
+            for ep in ("/api/vm/start", "/api/vm/stop"):
+                rc_code, rc_body = http_req(ro_origin, "POST", ep, hdrs)
+                assert rc_code == 403 and json.loads(rc_body)["error"] == "read_only"
+        finally:
+            srv_ro.terminate()
+            srv_ro.communicate(timeout=5)
+
+        # 2. Control mode (HOST_FILES == state_dir): write token boundaries, async lifecycle, concurrency, cross-process lock
+        fake_home = tmp / "home"
+        fake_home.mkdir(mode=0o700)
+        fake_bin = tmp / "bin"
+        fake_bin.mkdir(mode=0o700)
+        lc_state = tmp / "lc.json"
+        call_log = tmp / "calls.log"
+        write_mock_launchctl(fake_bin, lc_state, call_log)
+        fake_lima = write_mock_limactl(fake_bin, call_log, mode="stopped")
+
+        # Separate real-ctl state dir to verify CLI ctl.sh exits 75 on lock contention
+        cli_state = tmp / "cli_state"
+        cli_state.mkdir(mode=0o700)
+        shutil.copy2(REPO / "host/ctl.sh", cli_state / "ctl.sh")
+        (cli_state / "ctl.sh").chmod(0o700)
+        env_text = (REPO / "envs/example/env.sh").read_text(encoding="utf-8")
+        env_text = re.sub(r'ENV_NAME="[^"]*"', 'ENV_NAME="ctrl-iso"', env_text)
+        env_text = re.sub(r'LIMA_BIN="[^"]*"', f'LIMA_BIN="{fake_lima}"', env_text)
+        env_text = re.sub(r'LIMA_INSTANCE="[^"]*"', 'LIMA_INSTANCE="ctrl-iso"', env_text)
+        (cli_state / "env.sh").write_text(env_text, encoding="utf-8")
+        (state_dir / "env.sh").write_text(env_text, encoding="utf-8")
+
+        mode_file = state_dir / "mock_mode"
+        mode_file.write_text("slow_ok", encoding="utf-8")
+        stop_marker = state_dir / "stop_cleaned.marker"
+        ctrl_ctl = state_dir / "ctl.sh"
+        ctrl_ctl.write_text(
+            f'''#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "status" and sys.argv[2:3] == ["--json"]:
+    print('{{"environment":"ctrl-test","checks":{{"vm":{{"status":"pass","value":"Running"}}}}}}')
+    sys.exit(0)
+if cmd == "tunnel-stop":
+    print("tunnel cut")
+    sys.exit(0)
+if cmd == "vm-start":
+    assert os.environ.get("_SANDBOX_LOCK_SUPERVISED") == "1"
+    assert "SANDBOX_LIFECYCLE_LOCK_FD" not in os.environ
+    if mode == "slow_ok":
+        time.sleep(0.8)
+        sys.exit(0)
+    if mode == "ssh_timeout":
+        print("Timed out waiting for ctrl-iso VM SSH to become ready.", file=sys.stderr)
+        sys.exit(1)
+    if mode == "tunnel_timeout":
+        print("Timed out waiting for the VM reverse tunnel on 127.0.0.1:17898.", file=sys.stderr)
+        sys.exit(1)
+    if mode == "start_fail":
+        print("boom", file=sys.stderr)
+        sys.exit(1)
+if cmd == "vm-stop":
+    if mode == "slow_stop":
+        time.sleep(0.6)
+        Path({str(stop_marker)!r}).write_text("done", encoding="utf-8")
+        sys.exit(0)
+    if mode == "stop_fail":
+        print("stop failed", file=sys.stderr)
+        sys.exit(1)
+sys.exit(1)
+''',
+            encoding="utf-8",
+        )
+        ctrl_ctl.chmod(0o700)
+        egress = state_dir / "open-claude-browser.sh"
+        egress.write_text("""#!/bin/sh
+echo '{"status":"pass","actual":{"ip":"203.0.113.1","timezone":"America/Los_Angeles"}}'
+""", encoding="utf-8")
+        egress.chmod(0o700)
+        (state_dir / "guest-firefox-audit.py").write_text(
+            'import json, sys\nprint(json.dumps({"can_start": "--start-if-needed" in sys.argv}))\n'
+        )
+
+        tok_file = tmp / "write_tok"
+        srv = subprocess.Popen(
+            [sys.executable, "-I", str(state_dir / "status-panel.py"), "--no-open", "--write-token-file", str(tok_file), str(state_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        srv2 = None
+        try:
+            origin = srv.stdout.readline().strip()
+            assert tok_file.is_file() and (tok_file.stat().st_mode & 0o777) == 0o600
+            write_token = tok_file.read_text(encoding="utf-8").strip()
+            assert write_token and write_token not in origin, "write token must NEVER appear on stdout"
+
+            st, page = http_req(origin, "GET", "/")
+            assert st == 200 and 'const mode="control";' in page and write_token not in page, (
+                "write token must NEVER appear in HTML"
+            )
+            nonce = re.search(r'<script nonce="([\w-]+)">', page).group(1)
+            base_hdrs = {"Origin": origin, "X-Panel-Nonce": nonce}
+            ctrl_hdrs = {**base_hdrs, "X-Panel-Write-Token": write_token}
+
+            for endpoint in ("/api/firefox-audit", "/api/firefox-audit-stun"):
+                for headers, allowed in ((base_hdrs, False), (ctrl_hdrs, True)):
+                    code, body = http_req(origin, "POST", endpoint, headers)
+                    assert code == 200 and json.loads(body)["can_start"] is allowed
+
+            # Missing or wrong write token rejected with 403 write_forbidden
+            for bad_h in (base_hdrs, {**base_hdrs, "X-Panel-Write-Token": "wrong-token"}):
+                c_bad, b_bad = http_req(origin, "POST", "/api/vm/start", bad_h)
+                assert c_bad == 403 and json.loads(b_bad)["error"] == "write_forbidden"
+
+            # Valid start returns 202 immediately
+            t_start = time.monotonic()
+            c_202, b_202 = http_req(origin, "POST", "/api/vm/start", ctrl_hdrs)
+            assert c_202 == 202 and (time.monotonic() - t_start) < 0.4, f"start blocked: {c_202} {b_202}"
+            d_202 = json.loads(b_202)
+            assert d_202["operation"]["state"] == "running" and d_202["operation"]["action"] == "vm_start"
+
+            # /api/operation reports running; duplicate/opposite/egress/audit return 409; /api/status succeeds immediately
+            c_op, b_op = http_req(origin, "POST", "/api/operation", base_hdrs)
+            assert c_op == 200 and json.loads(b_op)["operation"]["state"] == "running" and json.loads(b_op)["external_lock"] is False
+            for blocked_ep, h_use in (
+                ("/api/vm/start", ctrl_hdrs),
+                ("/api/vm/stop", ctrl_hdrs),
+                ("/api/egress", base_hdrs),
+                ("/api/firefox-audit", base_hdrs),
+                ("/api/firefox-audit-stun", base_hdrs),
+            ):
+                c_409, b_409 = http_req(origin, "POST", blocked_ep, h_use)
+                assert c_409 == 409 and json.loads(b_409)["error"] == "operation_in_progress", (blocked_ep, c_409, b_409)
+            c_st, b_st = http_req(origin, "POST", "/api/status", base_hdrs)
+            assert c_st == 200 and json.loads(b_st)["panel"]["writable"] is True
+
+            # Second panel instance sees external_lock and rejects start with 409
+            tok2 = tmp / "tok2"
+            srv2 = subprocess.Popen(
+                [sys.executable, "-I", str(state_dir / "status-panel.py"), "--no-open", "--write-token-file", str(tok2), str(state_dir)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            origin2 = srv2.stdout.readline().strip()
+            _, page2 = http_req(origin2, "GET", "/")
+            nonce2 = re.search(r'<script nonce="([\w-]+)">', page2).group(1)
+            wt2 = tok2.read_text(encoding="utf-8").strip()
+            c_op2, b_op2 = http_req(origin2, "POST", "/api/operation", {"Origin": origin2, "X-Panel-Nonce": nonce2})
+            assert c_op2 == 200 and json.loads(b_op2)["external_lock"] is True
+            c_dup2, b_dup2 = http_req(
+                origin2, "POST", "/api/vm/start",
+                {"Origin": origin2, "X-Panel-Nonce": nonce2, "X-Panel-Write-Token": wt2},
+            )
+            assert c_dup2 == 409 and json.loads(b_dup2)["external_lock"] is True
+            srv2.terminate()
+            srv2.communicate(timeout=5)
+            srv2 = None
+
+            # Real CLI ctl.sh vm-start & vm-stop collide with active .vm-lifecycle.lock -> exit 75; status & tunnel-stop do NOT block
+            shutil.copy2(state_dir / ".vm-lifecycle.lock", cli_state / ".vm-lifecycle.lock")
+            lock_fd = os.open(cli_state / ".vm-lifecycle.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                iso_env = make_isolated_env(fake_home, fake_bin)
+                for cli_cmd in ("vm-start", "vm-stop"):
+                    r_cli = run([str(cli_state / "ctl.sh"), cli_cmd], env=iso_env)
+                    assert r_cli.returncode == 75, f"expected exit 75 for locked {cli_cmd}: rc={r_cli.returncode} err={r_cli.stderr}"
+                r_ts = run([str(cli_state / "ctl.sh"), "tunnel-stop"], env=iso_env)
+                assert r_ts.returncode == 0, f"tunnel-stop must NOT take lifecycle lock: {r_ts.stderr}"
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+
+            # Wait for async slow_ok vm-start to finish
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                _, body = http_req(origin, "POST", "/api/operation", base_hdrs)
+                op_res = json.loads(body)["operation"]
+                if op_res["state"] != "running":
+                    break
+                time.sleep(0.05)
+            assert op_res["state"] == "succeeded" and op_res["exit_code"] == 0 and op_res["error"] is None
+
+            # Error mappings: start_timeout, tunnel_timeout, start_failed, stop_failed
+            for m_name, ep, want_err in (
+                ("ssh_timeout", "/api/vm/start", "start_timeout"),
+                ("tunnel_timeout", "/api/vm/start", "tunnel_timeout"),
+                ("start_fail", "/api/vm/start", "start_failed"),
+                ("stop_fail", "/api/vm/stop", "stop_failed"),
+            ):
+                mode_file.write_text(m_name, encoding="utf-8")
+                c_e, _ = http_req(origin, "POST", ep, ctrl_hdrs)
+                assert c_e == 202
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    _, body = http_req(origin, "POST", "/api/operation", base_hdrs)
+                    op_res = json.loads(body)["operation"]
+                    if op_res["state"] != "running":
+                        break
+                    time.sleep(0.03)
+                assert op_res["state"] == "failed" and op_res["error"] == want_err, (m_name, op_res)
+
+            # Graceful shutdown on SIGINT waits for in-flight vm-stop cleanup
+            mode_file.write_text("slow_stop", encoding="utf-8")
+            assert not stop_marker.exists()
+            c_stop, _ = http_req(origin, "POST", "/api/vm/stop", ctrl_hdrs)
+            assert c_stop == 202
+            time.sleep(0.1)
+            srv.send_signal(signal.SIGINT)
+            srv.communicate(timeout=5)
+            assert stop_marker.is_file(), "status-panel.py exited on SIGINT before in-flight vm-stop completed"
+        finally:
+            if srv2 is not None and srv2.poll() is None:
+                srv2.terminate()
+                srv2.communicate(timeout=5)
+            if srv.poll() is None:
+                srv.terminate()
+                srv.communicate(timeout=5)
+
+    print("[PASS] dashboard control plane, write-token boundary, cross-process flock, SIGINT cleanup, and error codes")
+
+
+def test_extended_checks_and_egress_compat():
+    """Verify pack_status 8 new checks, mount_boundary YAML parser, firewall note, browser invocation_id, and egress_gate compat."""
+    # 1. Stopped VM defaults all 8 new guest checks to not_run and attaches firewall note
+    packed_stop = run(
+        [sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "stop-ext"],
+        input="check\tvm\tstopped\tStopped\t\n",
+    )
+    assert packed_stop.returncode == 0, packed_stop.stderr
+    c_stop = json.loads(packed_stop.stdout)["checks"]
+    for key in (
+        "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
+        "systemd_hardening", "claude_env_hygiene", "mount_boundary", "guest_fonts",
+    ):
+        assert c_stop[key]["status"] == "not_run", (key, c_stop[key])
+    assert c_stop["firewall"]["note"] == "rules_only_no_fault_drill"
+
+    # 2. Running VM packs all 8 new checks, browser invocation_id, and compares mount_boundary against lima.yaml
+    with tempfile.TemporaryDirectory(prefix="sandbox-pack-") as td:
+        lima_yaml = Path(td) / "lima.yaml"
+        lima_yaml.write_text(
+            "mounts:\n"
+            "  - location: /Users/demo/Projects/ro-repo\n"
+            "    mountPoint: /Users/demo/Projects/ro-repo\n"
+            "    writable: false\n"
+            "  - location: /Users/demo/Projects/rw-repo\n"
+            "    writable: true\n",
+            encoding="utf-8",
+        )
+        records_base = (
+            "check\tvm\tpass\tRunning\t\n"
+            "check\tbrowser\tinfo\tactive\tinv_abc_123\n"
+            "check\tfirewall\tpass\tverified\t\n"
+            'extra\tguest_tz\t{"status":"pass","value":"matched","expected_tz":"America/Los_Angeles"}\n'
+            'extra\tguest_locale\t{"status":"pass","value":"en_US.UTF-8"}\n'
+            'extra\tdns_isolation\t{"status":"pass","value":"confined"}\n'
+            'extra\tipv6_isolation\t{"status":"pass","value":"disabled"}\n'
+            'extra\tsystemd_hardening\t{"status":"pass","value":"hardened"}\n'
+            'extra\tclaude_env_hygiene\t{"status":"fail","value":"anthropic_base_url_set","anthropic_base_url_present":true,"proxy_vars_present":["HTTP_PROXY"]}\n'
+            'extra\tguest_fonts\t{"status":"info","value":"none","sc_hits":[],"tc_hits":[],"vendor_hits":[]}\n'
+        )
+        # Clean matching mounts -> pass / verified
+        gm_ok = json.dumps({
+            "readable": True,
+            "mounts": [
+                {"mountpoint": "/Users/demo/Projects/ro-repo", "rw": False},
+                {"mountpoint": "/Users/demo/Projects/rw-repo", "rw": True},
+            ],
+        })
+        r_ok = run(
+            [sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "run-ok"],
+            input=records_base + f"extra\tguest_mounts\t{gm_ok}\n",
+            env={**os.environ, "SANDBOX_LIMA_YAML": str(lima_yaml)},
+        )
+        assert r_ok.returncode == 0, r_ok.stderr
+        c_ok = json.loads(r_ok.stdout)["checks"]
+        assert c_ok["browser"]["invocation_id"] == "inv_abc_123"
+        assert c_ok["mount_boundary"]["status"] == "pass" and c_ok["mount_boundary"]["value"] == "matched"
+        assert "SECRET" not in json.dumps(c_ok["claude_env_hygiene"])
+
+        # Unexpected rw + extra + missing mounts detected
+        gm_bad = json.dumps({
+            "readable": True,
+            "mounts": [
+                {"mountpoint": "/Users/demo/Projects/ro-repo", "rw": True},
+                {"mountpoint": "/Users/demo/extra", "rw": False},
+            ],
+        })
+        r_bad = run(
+            [sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "run-bad"],
+            input=records_base + f"extra\tguest_mounts\t{gm_bad}\n",
+            env={**os.environ, "SANDBOX_LIMA_YAML": str(lima_yaml)},
+        )
+        mb = json.loads(r_bad.stdout)["checks"]["mount_boundary"]
+        assert mb["status"] == "fail" and mb["value"] == "unexpected_rw"
+        assert "/Users/demo/Projects/ro-repo" in mb["unexpected_rw"]
+        assert "/Users/demo/Projects/rw-repo" in mb["missing"]
+        assert "/Users/demo/extra" in mb["extra"]
+
+        # mounts: [] with 0 guest mounts -> pass / no_mounts
+        lima_yaml.write_text("mounts: []\n", encoding="utf-8")
+        gm_empty = json.dumps({"readable": True, "mounts": []})
+        r_empty = run(
+            [sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "run-empty"],
+            input=records_base + f"extra\tguest_mounts\t{gm_empty}\n",
+            env={**os.environ, "SANDBOX_LIMA_YAML": str(lima_yaml)},
+        )
+        mb_empty = json.loads(r_empty.stdout)["checks"]["mount_boundary"]
+        assert mb_empty["status"] == "pass" and mb_empty["value"] == "no_mounts"
+
+        # Missing lima.yaml -> unknown
+        lima_yaml.unlink()
+        r_unk = run(
+            [sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "run-unk"],
+            input=records_base + f"extra\tguest_mounts\t{gm_empty}\n",
+            env={**os.environ, "SANDBOX_LIMA_YAML": str(lima_yaml)},
+        )
+        assert json.loads(r_unk.stdout)["checks"]["mount_boundary"]["status"] == "unknown"
+
+        # Blocker 6: unquoted/quoted `#` in mount paths preserved, trailing `# comment` stripped, unsupported YAML fails closed
+        lima_yaml.write_text(
+            "mounts:\n"
+            "  - location: /tmp/project#2 # trailing comment\n"
+            "    mountPoint: /tmp/project#2\t# tab comment\n"
+            "    writable: false\n"
+            '  - location: "/tmp/quoted#dir"\n'
+            "    writable: false\n",
+            encoding="utf-8",
+        )
+        gm_hash = json.dumps({
+            "readable": True,
+            "mounts": [
+                {"mountpoint": "/tmp/project#2", "rw": False},
+                {"mountpoint": "/tmp/quoted#dir", "rw": False},
+            ],
+        })
+        r_hash = run(
+            [sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "run-hash"],
+            input=records_base + f"extra\tguest_mounts\t{gm_hash}\n",
+            env={**os.environ, "SANDBOX_LIMA_YAML": str(lima_yaml)},
+        )
+        mb_hash = json.loads(r_hash.stdout)["checks"]["mount_boundary"]
+        assert mb_hash["status"] == "pass" and mb_hash["value"] == "matched", mb_hash
+
+        for bad_yaml in (
+            "mounts:\n  - location: &anc /tmp/a\n    writable: false\n",
+            "mounts:\n  - location: *alias\n",
+            "mounts:\n  - location: !tag /tmp/a\n",
+            "mounts:\n  - location: |\n      /tmp/a\n",
+            "mounts:\n  - <<: *base\n",
+            "mounts: [{location: /tmp/a}, location: /tmp/b]\n",
+            "mounts: [{location: /tmp/a}, *alias]\n",
+            "mounts: [{location: /tmp/a}, ]\n",
+            "mounts: [, {location: /tmp/a}]\n",
+            "mounts: [{location: /tmp/a} extra]\n",
+            "mounts: [{location: /tmp/a, nested: {x: 1}}]\n",
+            "mounts:\n  - {location: /tmp/a, extra: &anc /x}\n",
+            "mounts:\n  - location: /tmp/a\n    extra: *anc\n",
+        ):
+            lima_yaml.write_text(bad_yaml, encoding="utf-8")
+            r_bad_y = run(
+                [sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "run-bad-yaml"],
+                input=records_base + f"extra\tguest_mounts\t{gm_empty}\n",
+                env={**os.environ, "SANDBOX_LIMA_YAML": str(lima_yaml)},
+            )
+            assert json.loads(r_bad_y.stdout)["checks"]["mount_boundary"]["status"] == "unknown", bad_yaml
+
+        # Valid homogeneous flow list still parses and matches
+        lima_yaml.write_text("mounts: [{location: /tmp/a}, {location: /tmp/b, writable: true}]\n", encoding="utf-8")
+        gm_flow = json.dumps({
+            "readable": True,
+            "mounts": [
+                {"mountpoint": "/tmp/a", "rw": False},
+                {"mountpoint": "/tmp/b", "rw": True},
+            ],
+        })
+        r_flow = run(
+            [sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "run-flow"],
+            input=records_base + f"extra\tguest_mounts\t{gm_flow}\n",
+            env={**os.environ, "SANDBOX_LIMA_YAML": str(lima_yaml)},
+        )
+        mb_flow = json.loads(r_flow.stdout)["checks"]["mount_boundary"]
+        assert mb_flow["status"] == "pass" and mb_flow["value"] == "matched", mb_flow
+
+        # Validate `/tmp/project#2` mount copy with real limactl validate if present
+        ex_cfg = parse_env_sh(REPO / "envs/example/env.sh")
+        ex_lima = Path(ex_cfg["LIMA_BIN"])
+        if ex_lima.is_file():
+            val_yaml = Path(td) / "example-hash.yaml"
+            src_txt = (REPO / "envs/example/example-sandbox.yaml").read_text(encoding="utf-8")
+            src_txt = src_txt.replace(
+                "mounts: []",
+                "mounts:\n  - location: /tmp/project#2\n    mountPoint: /tmp/project#2\n    writable: false",
+            )
+            val_yaml.write_text(src_txt, encoding="utf-8")
+            r_lv = run([str(ex_lima), "validate", str(val_yaml)], env=make_isolated_env(td, extra={"LIMA_HOME": td}))
+            assert r_lv.returncode == 0, f"limactl validate failed on /tmp/project#2: {r_lv.stdout} {r_lv.stderr}"
+
+    # 3. open-claude-browser.sh egress_sample() & egress_gate() compatibility + meta sanitization
+    browser_sh = (REPO / "host/open-claude-browser.sh").read_text(encoding="utf-8")
+    m_py = re.search(r"exec /usr/bin/python3 -I - \"\$@\" <<'PYTHON'\n(.*?)\nPYTHON", browser_sh, re.S)
+    assert m_py, "Could not locate Python block in host/open-claude-browser.sh"
+    ns_env = {
+        **os.environ,
+        "SANDBOX_STATE_DIR": "/tmp",
+        "SANDBOX_LIMA_HOME": "/tmp",
+        "SANDBOX_LIMA_BIN": "/bin/false",
+        "SANDBOX_LIMA_INSTANCE": "demo",
+        "SANDBOX_SSH_HOST": "lima-demo",
+        "SANDBOX_GUEST_USER": "reviewer",
+        "SANDBOX_BROWSER_VNC_PORT": "16081",
+        "SANDBOX_EGRESS_IP": "203.0.113.10",
+        "SANDBOX_EGRESS_TZ": "America/Los_Angeles",
+    }
+    prefix, sep, _ = m_py.group(1).partition("\ntry:\n    sys.exit(main())")
+    assert sep, "Could not locate main() entrypoint in host/open-claude-browser.sh"
+    probe_code = prefix + """
+class _Resp:
+    returncode = 0
+    stdout = json.dumps({
+        "ip": "203.0.113.10",
+        "timezone": "America/Los_Angeles",
+        "country": "US",
+        "region": "California\\n\\x00",
+        "city": "Los Angeles",
+        "org": "AS15169 " + ("X" * 200),
+    })
+def guest(action, **kwargs):
+    return _Resp()
+sample = egress_sample()
+assert sample["status"] == "pass"
+assert sample["actual"] == {"ip": "203.0.113.10", "timezone": "America/Los_Angeles"}
+assert sample["meta"]["country"] == "US"
+assert sample["meta"]["region"] == "California"
+assert len(sample["meta"]["org"]) == 120
+assert sample["purity"] == {"status": "not_evaluated", "reason": "reputation_unconfigured"}
+egress_gate()
+"""
+    r_eg = run([sys.executable, "-I", "-"], input=probe_code, env=ns_env)
+    assert r_eg.returncode == 0, f"egress_sample compat test failed: {r_eg.stderr}"
+
+    with tempfile.TemporaryDirectory() as td:
+        launch_probe = prefix + """
+vm_running = lambda: True
+egress_gate = lambda: None
+view = print
+sys.exit(main())
+"""
+        env = {**ns_env, "SANDBOX_STATE_DIR": td}
+        for args, expected in [([], "about:home"), (["https://example.org"], "https://example.org")]:
+            result = run([sys.executable, "-I", "-", *args], input=launch_probe, env=env)
+            assert result.returncode == 0 and result.stdout.strip() == expected, result
+        result = run([sys.executable, "-I", "-", "about:config"], input=launch_probe, env=env)
+        assert result.returncode == 2, result
+
+    # 4. End-to-end ctl.sh status --json pipeline (100% isolated from host Orca, proxy port 7897, and host Clash socket)
+    with tempfile.TemporaryDirectory(prefix="sandbox-ctl-json-") as td:
+        tmp = Path(td)
+        fake_home = tmp / "home"
+        fake_home.mkdir(mode=0o700)
+        fake_bin = tmp / "bin"
+        fake_bin.mkdir(mode=0o700)
+        lc_state = tmp / "lc.json"
+        call_log = tmp / "calls.log"
+        write_mock_launchctl(fake_bin, lc_state, call_log)
+        fake_lima = write_mock_limactl(fake_bin, call_log, mode="running_ok")
+
+        fake_orca = fake_bin / "fake-orca"
+        fake_orca.write_text(
+            '#!/bin/sh\nprintf \'{"ok":true,"result":{"runtime":{"state":"ready","connectionState":"connected","reachable":true}}}\\n\'\n',
+            encoding="utf-8",
+        )
+        fake_orca.chmod(0o700)
+
+        import socket as _socket
+        proxy_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        proxy_srv.bind(("127.0.0.1", 0))
+        proxy_srv.listen(4)
+        ephemeral_proxy_port = proxy_srv.getsockname()[1]
+
+        class _UnixSrv(socketserver.UnixStreamServer):
+            allow_reuse_address = True
+
+        mock_clash_sock = str(tmp / "mock-clash.sock")
+        clash_responses = {
+            "/configs": {"mode": "rule"},
+            "/rules": {"rules": [{"type": "IP-CIDR", "payload": "203.0.113.10/32,no-resolve", "proxy": "EntryGroup"}]},
+            "/proxies": {"proxies": {"EntryGroup": {"type": "Fallback", "now": "US-1"}, "US-1": {"type": "Shadowsocks"}}},
+            "/connections": {"connections": [{"metadata": {"destinationIP": "203.0.113.10"}, "chains": ["US-1", "EntryGroup"]}]},
+        }
+
+        class _ClashHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(clash_responses[self.path]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        clash_srv = _UnixSrv(mock_clash_sock, _ClashHandler)
+        clash_thr = threading.Thread(target=clash_srv.serve_forever, daemon=True)
+        clash_thr.start()
+
+        try:
+            fake_ssh = fake_bin / "fake-ssh"
+            fake_ssh.write_text(
+                """#!/bin/sh
+cmd="$*"
+case "$cmd" in
+  *"ss -H -ltn"*) exit 0 ;;
+  *"nftables.service"*)
+    printf 'check\\tnftables.service\\tpass\\tactive\\t\\n'
+    printf 'check\\tsystemd-networkd.service\\tpass\\tactive\\t\\n'
+    printf 'check\\tmihomo.service\\tpass\\tactive\\t\\n'
+    printf 'check\\torca-serve.service\\tpass\\tactive\\t\\n'
+    printf 'check\\torca_usage\\tpass\\tdisabled\\t\\n'
+    printf 'check\\tfirewall\\tpass\\tverified\\t\\n'
+    printf 'extra\\tguest_tz\\t{"status":"pass","value":"matched","expected_tz":"America/Los_Angeles"}\\n'
+    printf 'extra\\tguest_locale\\t{"status":"pass","value":"en_US.UTF-8"}\\n'
+    printf 'extra\\tdns_isolation\\t{"status":"pass","value":"confined"}\\n'
+    printf 'extra\\tipv6_isolation\\t{"status":"pass","value":"disabled"}\\n'
+    printf 'extra\\tsystemd_hardening\\t{"status":"pass","value":"hardened"}\\n'
+    printf 'extra\\tclaude_env_hygiene\\t{"status":"pass","value":"clean","anthropic_base_url_present":false,"proxy_vars_present":[]}\\n'
+    printf 'extra\\tguest_mounts\\t{"readable":true,"mounts":[]}\\n'
+    printf 'extra\\tguest_fonts\\t{"status":"info","value":"none","sc_hits":[],"tc_hits":[],"vendor_hits":[]}\\n'
+    ;;
+  *"claude-browser-session.sh"*)
+    printf 'active\\ninv_e2e_99\\n'
+    ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(0o700)
+            st_dir = tmp / "state"
+            st_dir.mkdir(mode=0o700)
+            ctl_src = (REPO / "host/ctl.sh").read_text(encoding="utf-8").replace("/usr/bin/ssh", str(fake_ssh))
+            ctl_src = ctl_src.replace(
+                'candidates = [f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock"]',
+                f"candidates = [{mock_clash_sock!r}]",
+            )
+            (st_dir / "ctl.sh").write_text(ctl_src, encoding="utf-8")
+            (st_dir / "ctl.sh").chmod(0o700)
+            br_src = (REPO / "host/open-claude-browser.sh").read_text(encoding="utf-8").replace("/usr/bin/ssh", str(fake_ssh))
+            (st_dir / "open-claude-browser.sh").write_text(br_src, encoding="utf-8")
+            (st_dir / "open-claude-browser.sh").chmod(0o700)
+            shutil.copy2(REPO / "host/status-panel.py", st_dir / "status-panel.py")
+            (st_dir / "status-panel.py").chmod(0o600)
+            env_text = (REPO / "envs/example/env.sh").read_text(encoding="utf-8")
+            env_text = re.sub(r'LIMA_BIN="[^"]*"', f'LIMA_BIN="{fake_lima}"', env_text)
+            env_text = re.sub(r'HOST_PROXY_PORT="[^"]*"', f'HOST_PROXY_PORT="{ephemeral_proxy_port}"', env_text)
+            env_text += f'\nORCA_CLI_COMMAND="{fake_orca}"\n'
+            (st_dir / "env.sh").write_text(env_text, encoding="utf-8")
+            live_lima_yaml = fake_home / ".lima/example-sandbox/lima.yaml"
+            live_lima_yaml.parent.mkdir(parents=True)
+            live_lima_yaml.write_text("mounts: []\n", encoding="utf-8")
+            r_e2e = run([str(st_dir / "ctl.sh"), "status", "--json"], env=make_isolated_env(fake_home, fake_bin))
+            assert r_e2e.returncode == 0, f"ctl.sh status --json failed: {r_e2e.stderr}"
+            e2e_checks = json.loads(r_e2e.stdout)["checks"]
+            assert e2e_checks["orca"]["status"] == "pass", e2e_checks["orca"]
+            assert e2e_checks["host_proxy"]["status"] == "pass", e2e_checks["host_proxy"]
+            assert e2e_checks["clash_rules"]["status"] == "pass", e2e_checks["clash_rules"]
+            assert e2e_checks["clash_connections"]["status"] == "pass", e2e_checks["clash_connections"]
+            assert e2e_checks["browser"]["invocation_id"] == "inv_e2e_99", e2e_checks["browser"]
+            assert e2e_checks["mount_boundary"]["status"] == "pass" and e2e_checks["mount_boundary"]["value"] == "no_mounts"
+            assert e2e_checks["firewall"]["note"] == "rules_only_no_fault_drill"
+            assert e2e_checks["guest_tz"]["status"] == "pass" and e2e_checks["guest_fonts"]["status"] == "info"
+        finally:
+            clash_srv.shutdown()
+            clash_srv.server_close()
+            proxy_srv.close()
+
+    print("[PASS] extended guest checks, mount_boundary parser, firewall note, and egress_gate compat")
+
+
+def test_guest_firefox_audit():
+    """Verify guest-firefox-audit.py stopped fast-fail, collector loopback security, and FuckClaude CN scoring vectors."""
+    audit_py = REPO / "host/guest-firefox-audit.py"
+
+    # 1. Stopped VM fast-fail (no SSH, no Firefox start)
+    with tempfile.TemporaryDirectory(prefix="sandbox-audit-vm-") as td:
+        tmp = Path(td)
+        fake_bin = tmp / "bin"
+        fake_bin.mkdir()
+        fake_lima = write_mock_limactl(fake_bin, tmp / "calls.log", mode="stopped")
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        env_text = (REPO / "envs/example/env.sh").read_text(encoding="utf-8")
+        env_text = re.sub(r'LIMA_BIN="[^"]*"', f'LIMA_BIN="{fake_lima}"', env_text)
+        (state_dir / "env.sh").write_text(env_text, encoding="utf-8")
+        r_stopped = run([sys.executable, "-I", str(audit_py), "--mode", "local", str(state_dir)])
+        assert r_stopped.returncode == 0, r_stopped.stderr
+        d_stopped = json.loads(r_stopped.stdout)
+        assert d_stopped["status"] == "not_run" and d_stopped["reason"] == "vm_not_running"
+
+    # 2. Direct collector tests (inactive fast-fail, valid callback + replay/size/json rejections, timeout, session change)
+    ns = {}
+    exec(compile(audit_py.read_text(encoding="utf-8"), str(audit_py), "exec"), ns)
+    collector_src = ns["GUEST_COLLECTOR_SOURCE"]
+
+    def run_collector_case(session_sh_body, systemctl_body, extra_env=None, start_if_needed=False):
+        with tempfile.TemporaryDirectory(prefix="sandbox-collector-") as td:
+            c_home = Path(td) / "home"
+            (c_home / ".local/bin").mkdir(parents=True)
+            sess_sh = c_home / ".local/bin/claude-browser-session.sh"
+            sess_sh.write_text(session_sh_body, encoding="utf-8")
+            sess_sh.chmod(0o700)
+            c_bin = Path(td) / "bin"
+            c_bin.mkdir()
+            sys_ctl = c_bin / "systemctl"
+            sys_ctl.write_text(systemctl_body, encoding="utf-8")
+            sys_ctl.chmod(0o700)
+            env_c = make_isolated_env(c_home, c_bin, extra=extra_env)
+            args = ["start-if-needed"] if start_if_needed else []
+            return run([sys.executable, "-I", "-", "local", *args], input=collector_src, env=env_c)
+
+    # 2a. Inactive browser -> fast not_run without calling open
+    t0 = time.monotonic()
+    r_inact = run_collector_case(
+        '#!/bin/sh\n[ "$1" = audit-open ] && [ "$3" = existing-only ] || exit 9\necho inactive\n',
+        '#!/bin/sh\necho ""\n',
+    )
+    assert r_inact.returncode == 0 and (time.monotonic() - t0) < 2.0
+    assert json.loads(r_inact.stdout) == {"status": "not_run", "reason": "browser_not_running"}
+
+    # 2b. Valid callback + rejects oversized (>16KB -> 413), malformed JSON (400), replay (410)
+    with tempfile.TemporaryDirectory(prefix="sandbox-cb-") as td:
+        probe_res_path = Path(td) / "probe_res.json"
+        open_client_py = f"""#!/usr/bin/env python3
+import http.client, json, subprocess, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+cmd = sys.argv[1]
+if cmd == "audit-open":
+    kind = "temporary" if sys.argv[3] == "start-if-needed" else "existing"
+    print(kind, subprocess.check_output(["systemctl"], text=True).strip(), flush=True)
+    url = sys.argv[2]
+    parsed = urlsplit(url)
+    host = parsed.netloc
+    path = parsed.path
+    assert path.startswith("/check/")
+    report_path = "/report/" + path.split("/check/", 1)[1]
+    res = {{}}
+
+    conn = http.client.HTTPConnection(host, timeout=3)
+    conn.request("GET", path, headers={{"Host": host}})
+    g = conn.getresponse()
+    res["get_status"] = g.status
+    res["cache_ctrl"] = g.getheader("Cache-Control")
+    res["csp"] = g.getheader("Content-Security-Policy")
+    g.read()
+    conn.close()
+
+    # Oversized 413
+    conn = http.client.HTTPConnection(host, timeout=3)
+    big = b"{{}}" + (b" " * 17000)
+    conn.request("POST", report_path, body=big, headers={{"Host": host, "Origin": f"http://{{host}}", "Content-Length": str(len(big))}})
+    res["big_status"] = conn.getresponse().status
+    conn.close()
+
+    # Malformed JSON 400
+    conn = http.client.HTTPConnection(host, timeout=3)
+    bad = b"{{not-json"
+    conn.request("POST", report_path, body=bad, headers={{"Host": host, "Origin": f"http://{{host}}", "Content-Length": str(len(bad))}})
+    res["bad_status"] = conn.getresponse().status
+    conn.close()
+
+    # Valid POST 200 (after testing strict Origin enforcement without consuming token)
+    conn = http.client.HTTPConnection(host, timeout=3)
+    good = json.dumps({{
+        "timezone": "America/Los_Angeles",
+        "language": "en-US",
+        "arbitrary_extra_key": "should_be_stripped",
+        "webrtc": {{"state": "ok", "has_mdns": True, "has_host_ip": False, "has_srflx_ip": False, "ip_count": 0, "labels": ["mdns", "192.168.1.50", "bad_label"], "gathering_state": "complete", "timed_out": False, "error": None}},
+    }}).encode()
+    conn.request("POST", report_path, body=good, headers={{"Host": host, "Content-Length": str(len(good))}})
+    res["missing_origin_status"] = conn.getresponse().status
+    conn.close()
+
+    conn = http.client.HTTPConnection(host, timeout=3)
+    conn.request("POST", report_path, body=good, headers={{"Host": host, "Origin": "https://evil.example", "Content-Length": str(len(good))}})
+    res["bad_origin_status"] = conn.getresponse().status
+    conn.close()
+
+    conn = http.client.HTTPConnection(host, timeout=3)
+    conn.request("POST", report_path, body=good, headers={{"Host": host, "Origin": f"http://{{host}}", "Content-Length": str(len(good))}})
+    res["ok_status"] = conn.getresponse().status
+    conn.close()
+
+    # Replay 410
+    conn = http.client.HTTPConnection(host, timeout=3)
+    conn.request("POST", report_path, body=good, headers={{"Host": host, "Origin": f"http://{{host}}", "Content-Length": str(len(good))}})
+    res["replay_status"] = conn.getresponse().status
+    conn.close()
+
+    Path({str(probe_res_path)!r}).write_text(json.dumps(res), encoding="utf-8")
+    if kind == "temporary":
+        sys.stdin.read()
+        Path({str(probe_res_path.with_suffix(".closed"))!r}).touch()
+    sys.exit(0)
+"""
+        r_cb = run_collector_case(
+            open_client_py,
+            '#!/bin/sh\necho "inv_steady_1"\n',
+        )
+        assert r_cb.returncode == 0, r_cb.stderr
+        cb_out = json.loads(r_cb.stdout)
+        assert cb_out["status"] == "ok" and cb_out["invocation_id"] == "inv_steady_1"
+        assert cb_out["temporary_session"] is False
+        assert cb_out["observed"]["timezone"] == "America/Los_Angeles"
+        assert "arbitrary_extra_key" not in cb_out["observed"], cb_out["observed"]
+        assert cb_out["observed"]["webrtc"]["labels"] == ["mdns"], cb_out["observed"]["webrtc"]
+        probe_res = json.loads(probe_res_path.read_text(encoding="utf-8"))
+        assert probe_res["get_status"] == 200 and probe_res["cache_ctrl"] == "no-store"
+        assert "script-src 'nonce-" in probe_res["csp"]
+        assert probe_res["big_status"] == 413
+        assert probe_res["bad_status"] == 400
+        assert probe_res["missing_origin_status"] == 403
+        assert probe_res["bad_origin_status"] == 403
+        assert probe_res["ok_status"] == 200
+        assert probe_res["replay_status"] == 410
+
+        r_cold = run_collector_case(open_client_py, '#!/bin/sh\necho inv_temp\n', start_if_needed=True)
+        assert json.loads(r_cold.stdout)["temporary_session"] is True
+        assert probe_res_path.with_suffix(".closed").exists()
+
+        # 2c. Session InvocationID changed between open and post -> session_changed
+        cnt_file = Path(td) / "inv_cnt"
+        cnt_file.write_text("0", encoding="utf-8")
+        sys_changing = f"""#!/usr/bin/env python3
+from pathlib import Path
+p = Path({str(cnt_file)!r})
+n = int(p.read_text()) + 1
+p.write_text(str(n))
+print("inv_1" if n == 1 else "inv_2")
+"""
+        r_chg = run_collector_case(open_client_py, sys_changing)
+        assert json.loads(r_chg.stdout) == {"status": "error", "reason": "session_changed"}
+
+    # 2d. Timeout when browser never posts back
+    with tempfile.TemporaryDirectory() as td:
+        marker = Path(td) / "closed"
+        r_to = run_collector_case(
+            f'#!/bin/sh\necho "temporary inv_1"\ncat >/dev/null\ntouch "{marker}"\n',
+            '#!/bin/sh\necho "inv_1"\n',
+            extra_env={"SANDBOX_AUDIT_WAIT_TIMEOUT": "0.3"}, start_if_needed=True,
+        )
+        assert json.loads(r_to.stdout) == {"status": "error", "reason": "timeout"} and marker.exists()
+
+    # 3. Exact FuckClaude CN scoring vectors via --score-stdin
+    def score_vec(payload, mode="local", expected_tz="America/Los_Angeles"):
+        r = run(
+            [sys.executable, "-I", str(audit_py), "--score-stdin", "--mode", mode, "--expected-tz", expected_tz],
+            input=json.dumps(payload),
+        )
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout)
+
+    clean_base = {
+        "timezone": "America/Los_Angeles",
+        "timezoneOffset": 480,
+        "language": "en-US",
+        "languages": ["en-US", "en"],
+        "intlLocale": "en-US",
+        "canvasAvailable": True,
+        "scFonts": [],
+        "tcFonts": [],
+        "vendorFonts": [],
+        "webrtc": {
+            "state": "ok", "has_mdns": True, "has_host_ip": False, "has_srflx_ip": False,
+            "ip_count": 0, "labels": ["mdns"], "gathering_state": "complete", "timed_out": False, "error": None,
+        },
+        "userAgent": "Mozilla/5.0 (X11; Linux aarch64; rv:128.0) Gecko/20100101 Firefox/128.0",
+        "platform": "Linux aarch64",
+        "brands": [],
+        "env_probe": {
+            "webdriver": False,
+            "userAgent": "Mozilla/5.0 (X11; Linux aarch64; rv:128.0) Gecko/20100101 Firefox/128.0",
+            "brands": [],
+            "blink": False,
+            "mobile": False,
+            "hasChromeObject": False,
+            "notificationPermission": "default",
+            "permissionsState": None,
+        },
+        "device": {"platform": "Linux aarch64", "screen": {"width": 1440, "height": 900, "dpr": 1}, "webgl_renderer": "llvmpipe"},
+    }
+
+    # 3a. Clean US Linux profile: local vs stun complete
+    v_local = score_vec(clean_base, mode="local")
+    assert v_local["score"] is None and v_local["band"] is None
+    assert v_local["coverage"] == {"measured": 9, "total": 10, "complete": False, "note": "webrtc_local_only"}
+    assert v_local["tz_matches_expected"] is True
+    sigs_local = {s["id"]: s for s in v_local["signals"]}
+    assert sigs_local["emoji"]["contribution"] == 2
+    assert sigs_local["webrtcLeak"]["status"] == "local_only"
+    env_map = {e["id"]: e for e in v_local["env_checks"]}
+    assert env_map["chrome-object"]["status"] == "na" and env_map["notification-permission"]["status"] == "na"
+    assert v_local["device"]["renderer_class"] == "software" and v_local["device"]["screen"] == "1440x900" and v_local["device"]["dpr"] == 1
+    assert sigs_local["emoji"]["status"] == "hit" and sigs_local["timezone"]["status"] == "clear"
+
+    v_stun = score_vec(clean_base, mode="stun")
+    assert v_stun["score"] == 2 and v_stun["band"] == "low" and v_stun["coverage"]["complete"] is True
+
+    # 3b. High-risk CN profile (exact half-up rounding: 24+18+13+8+5+8+4+4+2+1 = 87)
+    cn_vec = {
+        **clean_base,
+        "timezone": "Asia/Shanghai",
+        "timezoneOffset": -480,
+        "language": "zh-CN",
+        "languages": ["zh-CN", "zh"],
+        "intlLocale": "zh-CN",
+        "scFonts": ["Microsoft YaHei", "Noto Sans CJK SC"],
+        "vendorFonts": ["MiSans"],
+        "webrtc": {
+            "state": "ok", "has_mdns": False, "has_host_ip": False, "has_srflx_ip": True,
+            "ip_count": 1, "labels": ["public_ip"], "gathering_state": "complete", "timed_out": False, "error": None,
+        },
+        "userAgent": "Mozilla/5.0 (Linux; Android 14; Xiaomi 14) MicroMessenger/8.0",
+        "platform": "Linux armv8l",
+    }
+    v_cn = score_vec(cn_vec, mode="stun")
+    assert v_cn["score"] == 87 and v_cn["band"] == "high" and v_cn["tz_matches_expected"] is False
+    sigs_cn = {s["id"]: s for s in v_cn["signals"]}
+    assert sigs_cn["fonts"]["contribution"] == 13 and sigs_cn["deviceVendor"]["contribution"] == 4 and sigs_cn["emoji"]["contribution"] == 1
+
+    # 3c. TW exclusion (Asia/Taipei & ["zh-TW", "zh", "en"] = 0)
+    tw_vec = {
+        **clean_base,
+        "timezone": "Asia/Taipei",
+        "timezoneOffset": -480,
+        "language": "zh-TW",
+        "languages": ["zh-TW", "zh", "en-US"],
+        "intlLocale": "zh-TW",
+    }
+    v_tw = score_vec(tw_vec, mode="stun")
+    sigs_tw = {s["id"]: s for s in v_tw["signals"]}
+    assert sigs_tw["timezone"]["contribution"] == 0
+    assert sigs_tw["language"]["contribution"] == 0
+    assert sigs_tw["intlLocale"]["contribution"] == 0
+
+    # 3d. HK partial score (0.6*24=14, 0.5*18=9, 0.5*4=2)
+    hk_vec = {**clean_base, "timezone": "Asia/Hong_Kong", "languages": ["zh-HK"], "intlLocale": "zh-HK"}
+    sigs_hk = {s["id"]: s for s in score_vec(hk_vec, mode="stun")["signals"]}
+    assert sigs_hk["timezone"]["contribution"] == 14
+    assert sigs_hk["language"]["contribution"] == 9
+    assert sigs_hk["intlLocale"]["contribution"] == 2
+
+    # 3e. STUN UDP-blocked variants:
+    # - 0 IPs leaked on timeout/701 error -> complete 10/10 non-leak matching FuckClaude (note: complete_udp_blocked)
+    # - local/candidate IP leaked on incomplete STUN -> stays incomplete (score is None)
+    to_vec = {
+        **clean_base,
+        "webrtc": {
+            "state": "ok", "has_mdns": False, "has_host_ip": False, "has_srflx_ip": False,
+            "ip_count": 0, "labels": [], "gathering_state": "gathering", "timed_out": True, "error": None,
+        },
+    }
+    v_to = score_vec(to_vec, mode="stun")
+    assert v_to["score"] == 2 and v_to["band"] == "low"
+    assert v_to["coverage"] == {"measured": 10, "total": 10, "complete": True, "note": "complete_udp_blocked"}
+    assert v_to["reason"] == "measured"
+    assert v_to["webrtc_state"] == "stun_timeout_no_ip"
+    w_to = {s["id"]: s for s in v_to["signals"]}["webrtcLeak"]
+    assert w_to["status"] == "clear" and w_to["score"] == 0.0 and "outbound UDP blocked" in w_to["raw"]
+
+    err701_vec = {
+        **clean_base,
+        "webrtc": {
+            "state": "ok", "has_mdns": True, "has_host_ip": False, "has_srflx_ip": False,
+            "ip_count": 0, "labels": ["mdns"], "gathering_state": "complete", "timed_out": False, "error": "701",
+        },
+    }
+    v_701 = score_vec(err701_vec, mode="stun")
+    assert v_701["score"] == 2 and v_701["band"] == "low"
+    assert v_701["coverage"] == {"measured": 10, "total": 10, "complete": True, "note": "complete_udp_blocked"}
+    assert v_701["webrtc_state"] == "stun_blocked_no_ip"
+    w_701 = {s["id"]: s for s in v_701["signals"]}["webrtcLeak"]
+    assert w_701["status"] == "clear" and w_701["score"] == 0.0 and "mdns only, no IP leak" in w_701["raw"]
+
+    to_local_ip_vec = {
+        **clean_base,
+        "webrtc": {
+            "state": "ok", "has_mdns": False, "has_host_ip": True, "has_srflx_ip": False,
+            "ip_count": 1, "labels": ["private_ip", "192.168.1.10", "bogus"], "gathering_state": "gathering", "timed_out": True, "error": None,
+        },
+    }
+    v_to_ip = score_vec(to_local_ip_vec, mode="stun")
+    assert v_to_ip["score"] is None and v_to_ip["band"] is None and v_to_ip["coverage"]["complete"] is False
+    assert v_to_ip["coverage"]["note"] == "stun_timeout_with_local_ip"
+    assert v_to_ip["webrtc_state"] == "stun_timeout_with_local_ip"
+    w_sig = {s["id"]: s for s in v_to_ip["signals"]}["webrtcLeak"]
+    assert w_sig["status"] == "unknown" and "192.168.1.10" not in w_sig["raw"] and "bogus" not in w_sig["raw"]
+
+    api_unavail_vec = {
+        **clean_base,
+        "webrtc": {"state": "api_unavailable", "has_mdns": False, "has_host_ip": False, "has_srflx_ip": False, "ip_count": 0, "labels": []},
+    }
+    v_unavail = score_vec(api_unavail_vec, mode="stun")
+    assert v_unavail["score"] is None and v_unavail["band"] is None and v_unavail["coverage"]["complete"] is False
+    assert {s["id"]: s for s in v_unavail["signals"]}["webrtcLeak"]["status"] == "unknown"
+
+    # 3f. Missing/error signal -> status unknown & score is None
+    err_vec = {**clean_base, "timezone": "", "canvasAvailable": False}
+    v_err = score_vec(err_vec, mode="stun")
+    sigs_err = {s["id"]: s for s in v_err["signals"]}
+    assert sigs_err["timezone"]["status"] == "unknown"
+    assert sigs_err["fonts"]["status"] == "unknown"
+    assert v_err["score"] is None and v_err["coverage"]["complete"] is False
+
+    # 3g. Defensive host scorer rejects ungathered / non-timed-out webrtc payloads in stun mode
+    for bogus_gstate in ("new", "gathering", "unknown"):
+        v_def = score_vec(
+            {
+                **clean_base,
+                "webrtc": {
+                    "state": "ok", "has_mdns": False, "has_host_ip": False, "has_srflx_ip": False,
+                    "ip_count": 0, "labels": [], "gathering_state": bogus_gstate, "timed_out": False, "error": None,
+                },
+            },
+            mode="stun",
+        )
+        assert v_def["score"] is None and v_def["band"] is None and v_def["coverage"]["complete"] is False, bogus_gstate
+        assert {s["id"]: s for s in v_def["signals"]}["webrtcLeak"]["status"] == "unknown", bogus_gstate
+        assert v_def["webrtc_state"] == "setup_failed", v_def
+
+    # 3h. Execute rendered guest JS probeWebrtc() in Node for createOffer() and setLocalDescription() rejections
+    node_bin = shutil.which("node") or "/Users/poco/DevTools/runtimes/nodejs/current/bin/node"
+    assert Path(node_bin).is_file(), f"node binary not found for guest JS test: {node_bin}"
+    audit_src = (REPO / "host/guest-firefox-audit.py").read_text(encoding="utf-8")
+    js_m = re.search(r'<script nonce="__CSP_NONCE__">\n(.*?)\n</script>', audit_src, re.S)
+    assert js_m, "Could not locate guest JS inside host/guest-firefox-audit.py"
+    rendered_js = (
+        js_m.group(1)
+        .replace("__PATH_ID_JSON__", '"tok_test"')
+        .replace("__MODE_JSON__", '"stun"')
+        .replace("__FONTS_SC__", "[]")
+        .replace("__FONTS_TC__", "[]")
+        .replace("__FONTS_CN_VENDOR__", "[]")
+    )
+    node_runner = """
+const vm = require("vm");
+const [failMode, guestJsB64] = process.argv.slice(1);
+const guestJs = Buffer.from(guestJsB64, "base64").toString("utf8");
+let posted = null;
+let settledResolve;
+const settled = new Promise(r => { settledResolve = r; });
+
+class FakePC {
+  constructor() { this.iceGatheringState = "new"; }
+  createDataChannel() {}
+  close() {}
+  createOffer() {
+    if (failMode === "createOffer") return Promise.reject(new Error("offer rejected"));
+    return Promise.resolve({ type: "offer", sdp: "v=0" });
+  }
+  setLocalDescription() {
+    if (failMode === "setLocalDescription") return Promise.reject(new Error("setLocal rejected"));
+    return Promise.resolve();
+  }
+}
+
+const ctx = {
+  Object, Promise, Set, Array, Number, String, Boolean, Math, Date, Intl, JSON, Error,
+  setTimeout, clearTimeout,
+  devicePixelRatio: 1,
+  screen: { width: 1440, height: 900 },
+  navigator: {
+    language: "en-US",
+    languages: ["en-US"],
+    userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+    platform: "Linux x86_64",
+    webdriver: false,
+  },
+  document: {
+    getElementById: () => ({ textContent: "" }),
+    createElement: () => ({ getContext: () => ({ font: "", measureText: () => ({ width: 100 }) }) }),
+  },
+  RTCPeerConnection: FakePC,
+  fetch: (_url, opts) => {
+    posted = JSON.parse(opts.body);
+    settledResolve(posted);
+    return Promise.resolve({ ok: true, status: 200 });
+  },
+};
+ctx.window = ctx;
+vm.runInNewContext(guestJs, ctx);
+settled.then(out => {
+  process.stdout.write(JSON.stringify(out));
+});
+"""
+    import base64
+    js_b64 = base64.b64encode(rendered_js.encode("utf-8")).decode("ascii")
+    for fail_mode in ("createOffer", "setLocalDescription"):
+        r_js = run([node_bin, "-e", node_runner, fail_mode, js_b64], timeout=5)
+        assert r_js.returncode == 0, (fail_mode, r_js.stderr)
+        js_obs = json.loads(r_js.stdout)
+        assert js_obs["webrtc"]["state"] == "error", (fail_mode, js_obs)
+        assert js_obs["webrtc"]["error"] == "webrtc_setup_failed", (fail_mode, js_obs)
+        v_js = score_vec(js_obs, mode="stun")
+        assert {s["id"]: s for s in v_js["signals"]}["webrtcLeak"]["status"] == "unknown", (fail_mode, v_js)
+        assert v_js["score"] is None and v_js["band"] is None and v_js["coverage"]["complete"] is False, (fail_mode, v_js)
+
+    print("[PASS] guest-firefox-audit.py fast-fail, callback boundaries, and FuckClaude CN scoring vectors")
+
+
+def test_guest_isolation_decision_branches():
+    """Execute ctl.sh ISOLATION_PY & REVIEWER_PY decision branches in a completely isolated mock guest filesystem."""
+    ctl_text = (REPO / "host/ctl.sh").read_text(encoding="utf-8")
+    m = re.search(r"<<'\\''ISOLATION_PY'\\'' \|\| true\n(.*?)\nISOLATION_PY\n", ctl_text, re.S)
+    assert m, "Could not extract ISOLATION_PY from host/ctl.sh"
+    iso_src_template = m.group(1)
+
+    def run_iso_case(
+        egress_tz="America/Los_Angeles",
+        system_tz="America/Los_Angeles",
+        reviewer_tz="America/Los_Angeles",
+        browser_script_tz="America/Los_Angeles",
+        browser_script_present=True,
+        lang="en_US.UTF-8",
+        lc_all="en_US.UTF-8",
+        locale_a_out="C\nC.utf8\nen_US.utf8\nPOSIX\n",
+        force_not_loadable=False,
+        extra_env=None,
+        systemd_env="",
+        unit_env="",
+    ):
+        with tempfile.TemporaryDirectory(prefix="sandbox-iso-py-") as td:
+            root = Path(td)
+            etc = root / "etc"
+            (etc / "systemd/system/nftables.service.d").mkdir(parents=True)
+            (etc / "systemd/system/systemd-networkd.service.d").mkdir(parents=True)
+            (root / "proc/sys/net/ipv6/conf/all").mkdir(parents=True)
+            (root / "proc/sys/net/ipv6/conf/default").mkdir(parents=True)
+            (root / "proc/sys/net/ipv6/conf/lo").mkdir(parents=True)
+            home_rev = root / "home/reviewer"
+            (home_rev / ".local/bin").mkdir(parents=True)
+
+            zone_src = Path("/usr/share/zoneinfo") / system_tz
+            if zone_src.exists():
+                (etc / "localtime").symlink_to(zone_src)
+            (etc / "timezone").write_text(system_tz + "\n", encoding="utf-8")
+            (etc / "resolv.conf").write_text("nameserver 127.0.0.1\n", encoding="utf-8")
+            (etc / "systemd/system/nftables.service.d/persist.conf").write_text("[Service]\nExecStop=\n", encoding="utf-8")
+            (etc / "systemd/system/systemd-networkd.service.d/require-nftables.conf").write_text(
+                "[Unit]\nRequires=nftables.service\nAfter=nftables.service\n", encoding="utf-8",
+            )
+            for iface in ("all", "default", "lo"):
+                (root / f"proc/sys/net/ipv6/conf/{iface}/disable_ipv6").write_text("1\n", encoding="utf-8")
+            (root / "proc/mounts").write_text("none / ext4 rw 0 0\n", encoding="utf-8")
+
+            if browser_script_present:
+                line_tz = f"export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TZ={browser_script_tz}\n" if browser_script_tz else "export LANG=en_US.UTF-8\n"
+                (home_rev / ".local/bin/claude-browser-session.sh").write_text("#!/bin/bash\n" + line_tz, encoding="utf-8")
+
+            mbin = root / "bin"
+            mbin.mkdir()
+            (mbin / "locale").write_text(f"#!/usr/bin/env python3\nimport sys\nsys.stdout.write({locale_a_out!r})\n", encoding="utf-8")
+            (mbin / "locale").chmod(0o700)
+            (mbin / "ip").write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+            (mbin / "ip").chmod(0o700)
+            (mbin / "fc-list").write_text("#!/bin/sh\necho 'DejaVu Sans'\n", encoding="utf-8")
+            (mbin / "fc-list").chmod(0o700)
+            (mbin / "systemctl").write_text(
+                f"""#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+if "--user" in args and "show-environment" in args:
+    sys.stdout.write({systemd_env!r})
+elif "--user" in args and "orca-serve.service" in args:
+    sys.stdout.write({unit_env!r})
+elif "systemd-resolved.service" in args:
+    print("LoadState=masked")
+    print("ActiveState=inactive")
+elif "nftables.service" in args:
+    print("")
+elif "systemd-networkd.service" in args:
+    print("Requires=nftables.service")
+    print("After=nftables.service")
+""",
+                encoding="utf-8",
+            )
+            (mbin / "systemctl").chmod(0o700)
+            rev_env = {"PATH": f"{mbin}:/usr/bin:/bin", "TZ": reviewer_tz, "LANG": lang, "LC_ALL": lc_all}
+            if extra_env:
+                rev_env.update(extra_env)
+            (mbin / "sudo").write_text(
+                f"""#!/usr/bin/env python3
+import os, subprocess, sys
+idx = sys.argv.index("--")
+cmd_args = sys.argv[idx + 1:]
+assert cmd_args[:2] == ["/bin/bash", "-lc"]
+sh_cmd = cmd_args[2]
+rest = cmd_args[4:]
+env = {{**os.environ, **{rev_env!r}}}
+for k in ("TZ", "LANG", "LC_ALL"):
+    if env.get(k) == "":
+        env.pop(k, None)
+p = subprocess.run(["/bin/sh", "-c", sh_cmd, "_", *rest], input=sys.stdin.read(), text=True, env=env)
+sys.exit(p.returncode)
+""",
+                encoding="utf-8",
+            )
+            (mbin / "sudo").chmod(0o700)
+
+            patched = iso_src_template
+            for orig, repl in (
+                ("/etc/localtime", str(etc / "localtime")),
+                ("/etc/timezone", str(etc / "timezone")),
+                ("/etc/resolv.conf", str(etc / "resolv.conf")),
+                ("/etc/systemd/system/nftables.service.d/persist.conf", str(etc / "systemd/system/nftables.service.d/persist.conf")),
+                ("/etc/systemd/system/systemd-networkd.service.d/require-nftables.conf", str(etc / "systemd/system/systemd-networkd.service.d/require-nftables.conf")),
+                ("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6", str(root / "proc/sys/net/ipv6/conf/{iface}/disable_ipv6")),
+                ("/proc/mounts", str(root / "proc/mounts")),
+                ('f"/home/{guest_user}/.local/bin/claude-browser-session.sh"', f'"{home_rev}/.local/bin/claude-browser-session.sh"'),
+            ):
+                patched = patched.replace(orig, repl)
+            if force_not_loadable:
+                patched = patched.replace(
+                    "locale.setlocale(locale.LC_ALL, target_loc)",
+                    "raise locale.Error('simulated unloadable locale')",
+                )
+
+            r = run(
+                [sys.executable, "-I", "-", "reviewer", "1000", egress_tz],
+                input=patched,
+                env=make_isolated_env(home_rev, mbin),
+            )
+            assert r.returncode == 0, f"ISOLATION_PY failed: {r.stderr}"
+            out = {}
+            for ln in r.stdout.splitlines():
+                parts = ln.split("\t", 2)
+                if len(parts) == 3 and parts[0] == "extra":
+                    out[parts[1]] = json.loads(parts[2])
+            return out, r.stdout + r.stderr
+
+    # guest_tz branches
+    res_ok, _ = run_iso_case()
+    assert res_ok["guest_tz"]["status"] == "pass" and res_ok["guest_tz"]["value"] == "matched", res_ok["guest_tz"]
+    assert res_ok["guest_locale"]["status"] == "pass" and res_ok["guest_locale"]["value"] == "en_US.UTF-8", res_ok["guest_locale"]
+
+    res_no_bs, _ = run_iso_case(browser_script_present=False)
+    assert res_no_bs["guest_tz"]["status"] == "unknown" and res_no_bs["guest_tz"]["value"] == "browser_script_unavailable"
+
+    res_bs_empty, _ = run_iso_case(browser_script_tz="")
+    assert res_bs_empty["guest_tz"]["status"] == "unknown" and res_bs_empty["guest_tz"]["value"] == "browser_script_unavailable"
+
+    res_tz_mis, _ = run_iso_case(browser_script_tz="America/New_York")
+    assert res_tz_mis["guest_tz"]["status"] == "fail" and res_tz_mis["guest_tz"]["value"] == "mismatch"
+
+    res_rev_mis, _ = run_iso_case(reviewer_tz="Asia/Shanghai")
+    assert res_rev_mis["guest_tz"]["status"] == "fail" and res_rev_mis["guest_tz"]["value"] == "mismatch"
+
+    # guest_locale branches
+    res_fr, _ = run_iso_case(lang="fr_FR.UTF-8", lc_all="")
+    assert res_fr["guest_locale"]["status"] == "fail" and res_fr["guest_locale"]["value"] == "unexpected"
+
+    res_zh, _ = run_iso_case(lang="zh_CN.UTF-8", lc_all="")
+    assert res_zh["guest_locale"]["status"] == "fail" and res_zh["guest_locale"]["value"] == "zh_locale"
+
+    res_not_gen, _ = run_iso_case(locale_a_out="C\nC.utf8\nPOSIX\n")
+    assert res_not_gen["guest_locale"]["status"] == "fail" and res_not_gen["guest_locale"]["value"] == "not_generated"
+
+    res_not_load, _ = run_iso_case(force_not_loadable=True)
+    assert res_not_load["guest_locale"]["status"] == "fail" and res_not_load["guest_locale"]["value"] == "not_loadable"
+
+    # claude_env_hygiene never leaks secret values
+    secret_sentinel = "SECRET_HYGIENE_SENTINEL_DO_NOT_LEAK_9911"
+    proxy_sentinel = "http://proxy-secret-sentinel-8822:8080"
+    res_hyg, raw_out = run_iso_case(
+        extra_env={"ANTHROPIC_BASE_URL": f"https://example.invalid/{secret_sentinel}"},
+        systemd_env=f"HTTP_PROXY={proxy_sentinel}\n",
+    )
+    assert res_hyg["claude_env_hygiene"]["status"] == "fail"
+    assert res_hyg["claude_env_hygiene"]["value"] == "anthropic_base_url_set"
+    assert res_hyg["claude_env_hygiene"]["proxy_vars_present"] == ["HTTP_PROXY"]
+    assert secret_sentinel not in raw_out and proxy_sentinel not in raw_out
+
+    print("[PASS] ctl.sh guest isolation decision branches (guest_tz, guest_locale, claude_env_hygiene)")
+
+
+def http_req(origin, method, path, headers=None):
+    conn = HTTPConnection(urlsplit(origin).netloc, timeout=6)
+    try:
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode("utf-8", errors="replace")
+    finally:
+        conn.close()
+
+
+def test_blocker1_blocker2_epoch_and_lock_hygiene():
+    """Regressions for Blocker 1 (shared lifecycle epoch & stale rejection) and Blocker 2 (close_fds lock release)."""
+
+    # 1. Blocker 1: overlapping delayed /api/status + vm-stop transition, and overlapping /api/egress + second-panel vm-stop
+    with tempfile.TemporaryDirectory(prefix="sandbox-epoch-") as td:
+        tmp = Path(td)
+        state_dir = tmp / "state"
+        state_dir.mkdir(mode=0o700)
+        shutil.copy2(REPO / "host/status-panel.py", state_dir / "status-panel.py")
+        shutil.copy2(REPO / "host/status-panel.html", state_dir / "status-panel.html")
+        (state_dir / "env.sh").touch()
+
+        vm_state_file = state_dir / "vm_state"
+        vm_state_file.write_text("Running", encoding="utf-8")
+        status_entered = state_dir / "status_entered"
+        status_release = state_dir / "status_release"
+        egress_entered = state_dir / "egress_entered"
+        egress_release = state_dir / "egress_release"
+
+        (state_dir / "ctl.sh").write_text(
+            f"""#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+vm_f = Path({str(vm_state_file)!r})
+st_ent = Path({str(status_entered)!r})
+st_rel = Path({str(status_release)!r})
+if cmd == "status" and sys.argv[2:3] == ["--json"]:
+    cur = vm_f.read_text(encoding="utf-8").strip()
+    if cur == "Running" and not st_ent.exists():
+        st_ent.write_text("1", encoding="utf-8")
+        deadline = time.monotonic() + 3.0
+        while not st_rel.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    print(json.dumps({{"environment": "epoch-test", "checks": {{"vm": {{"status": "pass" if cur == "Running" else "stopped", "value": cur}}}}}}))
+    sys.exit(0)
+if cmd == "vm-stop":
+    time.sleep(0.05)
+    vm_f.write_text("Stopped", encoding="utf-8")
+    st_rel.write_text("1", encoding="utf-8")
+    sys.exit(0)
+sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        (state_dir / "ctl.sh").chmod(0o700)
+        (state_dir / "open-claude-browser.sh").write_text(
+            f"""#!/usr/bin/env python3
+import json, time
+from pathlib import Path
+Path({str(egress_entered)!r}).write_text("1", encoding="utf-8")
+deadline = time.monotonic() + 3.0
+while not Path({str(egress_release)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+print(json.dumps({{"status": "pass", "actual": {{"ip": "203.0.113.10", "timezone": "America/Los_Angeles"}}}}))
+""",
+            encoding="utf-8",
+        )
+        (state_dir / "open-claude-browser.sh").chmod(0o700)
+
+        tok1 = tmp / "tok1"
+        srv1 = subprocess.Popen(
+            [sys.executable, "-I", str(state_dir / "status-panel.py"), "--no-open", "--write-token-file", str(tok1), str(state_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        srv2 = None
+        try:
+            origin1 = srv1.stdout.readline().strip()
+            wt1 = tok1.read_text(encoding="utf-8").strip()
+            _, p1 = http_req(origin1, "GET", "/")
+            n1 = re.search(r'<script nonce="([\w-]+)">', p1).group(1)
+            h1 = {"Origin": origin1, "X-Panel-Nonce": n1}
+            ch1 = {**h1, "X-Panel-Write-Token": wt1}
+
+            # Overlapping /api/status during vm-stop completion must transparently re-run and return fresh Stopped state
+            status_res = {}
+
+            def run_status():
+                status_res["code"], status_res["body"] = http_req(origin1, "POST", "/api/status", h1)
+
+            t_st = threading.Thread(target=run_status)
+            t_st.start()
+            deadline = time.monotonic() + 3.0
+            while not status_entered.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert status_entered.exists()
+            c_stop, _ = http_req(origin1, "POST", "/api/vm/stop", ch1)
+            assert c_stop == 202
+            t_st.join(timeout=5)
+            assert status_res["code"] == 200
+            st_data = json.loads(status_res["body"])
+            assert st_data["checks"]["vm"]["value"] == "Stopped", st_data
+            assert st_data["stale"] is False and st_data["panel"]["generation"] == st_data["panel"]["current_generation"] >= 2
+
+            # Overlapping /api/egress on Panel 1 during Panel 2 completing vm-stop must reject with 409 stale=True
+            tok2 = tmp / "tok2"
+            srv2 = subprocess.Popen(
+                [sys.executable, "-I", str(state_dir / "status-panel.py"), "--no-open", "--write-token-file", str(tok2), str(state_dir)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            origin2 = srv2.stdout.readline().strip()
+            wt2 = tok2.read_text(encoding="utf-8").strip()
+            _, p2 = http_req(origin2, "GET", "/")
+            n2 = re.search(r'<script nonce="([\w-]+)">', p2).group(1)
+            ch2 = {"Origin": origin2, "X-Panel-Nonce": n2, "X-Panel-Write-Token": wt2}
+
+            eg_res = {}
+
+            def run_eg():
+                eg_res["code"], eg_res["body"] = http_req(origin1, "POST", "/api/egress", h1)
+
+            t_eg = threading.Thread(target=run_eg)
+            t_eg.start()
+            deadline = time.monotonic() + 3.0
+            while not egress_entered.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert egress_entered.exists()
+            c2, _ = http_req(origin2, "POST", "/api/vm/stop", ch2)
+            assert c2 == 202
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, op_b = http_req(origin2, "POST", "/api/operation", {"Origin": origin2, "X-Panel-Nonce": n2})
+                if json.loads(op_b)["operation"]["state"] != "running":
+                    break
+                time.sleep(0.02)
+            egress_release.write_text("1", encoding="utf-8")
+            t_eg.join(timeout=5)
+            assert eg_res["code"] == 409, eg_res
+            eg_data = json.loads(eg_res["body"])
+            assert eg_data["error"] == "operation_in_progress" and eg_data["stale"] is True, eg_data
+        finally:
+            if srv2 is not None and srv2.poll() is None:
+                srv2.terminate()
+                srv2.communicate(timeout=5)
+            if srv1.poll() is None:
+                srv1.terminate()
+                srv1.communicate(timeout=5)
+
+    # 2. Blocker 2: detached background child spawned by fake limactl stop must NEVER retain .vm-lifecycle.lock
+    with tempfile.TemporaryDirectory(prefix="sandbox-lock-hygiene-") as td:
+        tmp = Path(td)
+        fake_home = tmp / "home"
+        fake_home.mkdir(mode=0o700)
+        fake_bin = tmp / "bin"
+        fake_bin.mkdir(mode=0o700)
+        state_dir = tmp / "state"
+        state_dir.mkdir(mode=0o700)
+        shutil.copy2(REPO / "host/ctl.sh", state_dir / "ctl.sh")
+        (state_dir / "ctl.sh").chmod(0o700)
+        shutil.copy2(REPO / "host/status-panel.py", state_dir / "status-panel.py")
+        shutil.copy2(REPO / "host/status-panel.html", state_dir / "status-panel.html")
+
+        lc_state = tmp / "lc.json"
+        call_log = tmp / "calls.log"
+        write_mock_launchctl(fake_bin, lc_state, call_log)
+        pid_file = tmp / "bg_sleep.pid"
+        bg_lima = fake_bin / "fake-limactl"
+        bg_lima.write_text(
+            f"""#!/usr/bin/env python3
+import subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:1] == ["list"]:
+    print("Running")
+    sys.exit(0)
+if args[:1] == ["stop"]:
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(2)"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    Path({str(pid_file)!r}).write_text(str(p.pid), encoding="utf-8")
+    sys.exit(0)
+sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        bg_lima.chmod(0o700)
+        env_text = (REPO / "envs/example/env.sh").read_text(encoding="utf-8")
+        env_text = re.sub(r'LIMA_BIN="[^"]*"', f'LIMA_BIN="{bg_lima}"', env_text)
+        (state_dir / "env.sh").write_text(env_text, encoding="utf-8")
+        iso_env = make_isolated_env(fake_home, fake_bin)
+
+        bg_pids = []
+        try:
+            # 2a. CLI ctl.sh vm-stop
+            r_cli = run([str(state_dir / "ctl.sh"), "vm-stop"], env=iso_env)
+            assert r_cli.returncode == 0, r_cli.stderr
+            bg_pids.append(int(pid_file.read_text(encoding="utf-8").strip()))
+            lfd = os.open(state_dir / ".vm-lifecycle.lock", os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            finally:
+                os.close(lfd)
+
+            # 2b. Panel-launched vm-stop
+            pid_file.unlink()
+            tok_p = tmp / "tok_p"
+            srv_p = subprocess.Popen(
+                [sys.executable, "-I", str(state_dir / "status-panel.py"), "--no-open", "--write-token-file", str(tok_p), str(state_dir)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=iso_env,
+            )
+            try:
+                orig_p = srv_p.stdout.readline().strip()
+                wt_p = tok_p.read_text(encoding="utf-8").strip()
+                _, pg_p = http_req(orig_p, "GET", "/")
+                n_p = re.search(r'<script nonce="([\w-]+)">', pg_p).group(1)
+                c_p, _ = http_req(orig_p, "POST", "/api/vm/stop", {"Origin": orig_p, "X-Panel-Nonce": n_p, "X-Panel-Write-Token": wt_p})
+                assert c_p == 202
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    _, ob = http_req(orig_p, "POST", "/api/operation", {"Origin": orig_p, "X-Panel-Nonce": n_p})
+                    if json.loads(ob)["operation"]["state"] != "running":
+                        break
+                    time.sleep(0.02)
+                bg_pids.append(int(pid_file.read_text(encoding="utf-8").strip()))
+                lfd2 = os.open(state_dir / ".vm-lifecycle.lock", os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    fcntl.flock(lfd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lfd2, fcntl.LOCK_UN)
+                finally:
+                    os.close(lfd2)
+            finally:
+                srv_p.terminate()
+                srv_p.communicate(timeout=5)
+        finally:
+            for pid in bg_pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    print("[PASS] Blocker 1 & 2 regressions (shared lifecycle epoch, stale rejection, and close_fds lock hygiene)")
+
+
+def test_round2_supervisor_fixes():
+    """Verify Fix A (vm-stop resilience on epoch/lock OSError) and Fix B (SIGTERM during vm-start reaps child before releasing lock)."""
+    # 1. Fix A1: ctl.sh vm-stop and panel vm_stop still cut tunnel & bootout on unwritable (0400) existing .vm-lifecycle.lock
+    with tempfile.TemporaryDirectory(prefix="sandbox-r2-fixa1-") as td:
+        tmp = Path(td)
+        fake_home = tmp / "home"
+        fake_home.mkdir(mode=0o700)
+        fake_bin = tmp / "bin"
+        fake_bin.mkdir(mode=0o700)
+        state_dir = tmp / "state"
+        state_dir.mkdir(mode=0o700)
+        for rel in ("ctl.sh", "status-panel.py", "status-panel.html"):
+            shutil.copy2(REPO / "host" / rel, state_dir / rel)
+        (state_dir / "ctl.sh").chmod(0o700)
+
+        lc_state = tmp / "lc.json"
+        call_log = tmp / "calls.log"
+        write_mock_launchctl(fake_bin, lc_state, call_log)
+        cfg = parse_env_sh(REPO / "envs/example/env.sh")
+        vm_label = f"local.{cfg['ENV_NAME']}.vm"
+        tunnel_label = f"local.{cfg['ENV_NAME']}.proxy-tunnel"
+        fake_lima = fake_bin / "fake-limactl"
+        fake_lima.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            "a = sys.argv[1:]\n"
+            "if a[:1] == ['list']:\n    print('Running')\n    sys.exit(0)\n"
+            "if a[:1] == ['stop']:\n    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_lima.chmod(0o700)
+        env_text = (REPO / "envs/example/env.sh").read_text(encoding="utf-8")
+        env_text = re.sub(r'LIMA_BIN="[^"]*"', f'LIMA_BIN="{fake_lima}"', env_text)
+        (state_dir / "env.sh").write_text(env_text, encoding="utf-8")
+        (state_dir / "vm.plist").write_text("<plist/>", encoding="utf-8")
+        (state_dir / "proxy-tunnel.plist").write_text("<plist/>", encoding="utf-8")
+        iso_env = make_isolated_env(fake_home, fake_bin)
+        domain = f"gui/{os.getuid()}"
+
+        def reset_running_state():
+            call_log.write_text("", encoding="utf-8")
+            lc_state.write_text(
+                json.dumps({
+                    "loaded": {
+                        f"{domain}/{vm_label}": {"state": "running"},
+                        f"{domain}/{tunnel_label}": {"state": "running"},
+                    },
+                    "fail_bootout": [],
+                }),
+                encoding="utf-8",
+            )
+            (state_dir / ".tunnel-enabled").write_text("1\n", encoding="utf-8")
+            lock_f = state_dir / ".vm-lifecycle.lock"
+            if lock_f.exists():
+                lock_f.chmod(0o600)
+            lock_f.write_text("3\n", encoding="utf-8")
+            lock_f.chmod(0o400)
+
+        # 1a. CLI ctl.sh vm-stop with 0400 lock
+        reset_running_state()
+        r_cli = run([str(state_dir / "ctl.sh"), "vm-stop"], env=iso_env)
+        assert r_cli.returncode != 0, "Expected non-zero rc when lock cannot be opened writable"
+        assert not (state_dir / ".tunnel-enabled").exists(), ".tunnel-enabled must still be removed on lock open failure"
+        logs = call_log.read_text(encoding="utf-8")
+        assert f"bootout {domain}/{tunnel_label}" in logs, logs
+        assert f"bootout {domain}/{vm_label}" in logs, logs
+        lfd = os.open(state_dir / ".vm-lifecycle.lock", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+        # 1b. Panel vm_stop with 0400 lock
+        reset_running_state()
+        tok = tmp / "tok"
+        srv = subprocess.Popen(
+            [sys.executable, "-I", str(state_dir / "status-panel.py"), "--no-open", "--write-token-file", str(tok), str(state_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=iso_env,
+        )
+        try:
+            orig = srv.stdout.readline().strip()
+            wt = tok.read_text(encoding="utf-8").strip()
+            _, pg = http_req(orig, "GET", "/")
+            n = re.search(r'<script nonce="([\w-]+)">', pg).group(1)
+            c, _ = http_req(orig, "POST", "/api/vm/stop", {"Origin": orig, "X-Panel-Nonce": n, "X-Panel-Write-Token": wt})
+            assert c == 202
+            deadline = time.monotonic() + 5.0
+            op_state_val = None
+            while time.monotonic() < deadline:
+                _, ob = http_req(orig, "POST", "/api/operation", {"Origin": orig, "X-Panel-Nonce": n})
+                op_state_val = json.loads(ob)["operation"]
+                if op_state_val["state"] != "running":
+                    break
+                time.sleep(0.02)
+            assert op_state_val["state"] == "failed" and op_state_val["exit_code"] == 1, op_state_val
+            assert not (state_dir / ".tunnel-enabled").exists()
+            logs2 = call_log.read_text(encoding="utf-8")
+            assert f"bootout {domain}/{tunnel_label}" in logs2 and f"bootout {domain}/{vm_label}" in logs2
+        finally:
+            srv.terminate()
+            srv.communicate(timeout=5)
+        (state_dir / ".vm-lifecycle.lock").chmod(0o600)
+
+        # 1c. Simulated ENOSPC inside ctl.sh bump_epoch while lock is RW still completes vm-stop cleanup and exits 1
+        reset_running_state()
+        (state_dir / ".vm-lifecycle.lock").chmod(0o600)
+        ctl_enospc = state_dir / "ctl.sh"
+        ctl_enospc.write_text(
+            ctl_enospc.read_text(encoding="utf-8").replace(
+                "def bump_epoch(lock_fd):",
+                "def bump_epoch(lock_fd):\n    raise OSError(errno.ENOSPC, 'No space left on device')",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        ctl_enospc.chmod(0o700)
+        r_enospc = run([str(ctl_enospc), "vm-stop"], env=iso_env)
+        assert r_enospc.returncode == 1, (r_enospc.returncode, r_enospc.stderr)
+        assert not (state_dir / ".tunnel-enabled").exists()
+        logs3 = call_log.read_text(encoding="utf-8")
+        assert f"bootout {domain}/{tunnel_label}" in logs3 and f"bootout {domain}/{vm_label}" in logs3
+        lfd = os.open(state_dir / ".vm-lifecycle.lock", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+        # 1d. Simulated ENOSPC in status-panel.py bump_lifecycle_epoch still runs vm_stop cleanup and releases lock
+        reset_running_state()
+        (state_dir / ".vm-lifecycle.lock").chmod(0o600)
+        sp_enospc = state_dir / "status-panel.py"
+        sp_enospc.write_text(
+            sp_enospc.read_text(encoding="utf-8").replace(
+                "def bump_lifecycle_epoch(lock_fd, floor=0):",
+                "def bump_lifecycle_epoch(lock_fd, floor=0):\n    raise OSError(errno.ENOSPC, 'No space left on device')",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        tok_e = tmp / "tok_e"
+        srv_e = subprocess.Popen(
+            [sys.executable, "-I", str(sp_enospc), "--no-open", "--write-token-file", str(tok_e), str(state_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=iso_env,
+        )
+        try:
+            orig_e = srv_e.stdout.readline().strip()
+            wt_e = tok_e.read_text(encoding="utf-8").strip()
+            _, pg_e = http_req(orig_e, "GET", "/")
+            n_e = re.search(r'<script nonce="([\w-]+)">', pg_e).group(1)
+            c_e, _ = http_req(orig_e, "POST", "/api/vm/stop", {"Origin": orig_e, "X-Panel-Nonce": n_e, "X-Panel-Write-Token": wt_e})
+            assert c_e == 202
+            deadline = time.monotonic() + 5.0
+            op_e = None
+            while time.monotonic() < deadline:
+                _, ob_e = http_req(orig_e, "POST", "/api/operation", {"Origin": orig_e, "X-Panel-Nonce": n_e})
+                op_e = json.loads(ob_e)["operation"]
+                if op_e["state"] != "running":
+                    break
+                time.sleep(0.02)
+            assert op_e["state"] == "failed" and op_e["exit_code"] == 1, op_e
+            assert not (state_dir / ".tunnel-enabled").exists()
+            logs4 = call_log.read_text(encoding="utf-8")
+            assert f"bootout {domain}/{tunnel_label}" in logs4 and f"bootout {domain}/{vm_label}" in logs4
+        finally:
+            srv_e.terminate()
+            srv_e.communicate(timeout=5)
+
+        # 1e. Real OS EPIPE on stderr + 0400 lock for unmodified CLI ctl.sh vm-stop
+        shutil.copy2(REPO / "host/ctl.sh", state_dir / "ctl.sh")
+        (state_dir / "ctl.sh").chmod(0o700)
+        reset_running_state()
+        r_ep, w_ep = os.pipe()
+        os.close(r_ep)
+        try:
+            r_epipe_cli = subprocess.run(
+                [str(state_dir / "ctl.sh"), "vm-stop"],
+                env=iso_env, capture_output=False, stdout=subprocess.PIPE, stderr=w_ep, text=True,
+            )
+        finally:
+            os.close(w_ep)
+        assert r_epipe_cli.returncode == 1, r_epipe_cli.returncode
+        assert not (state_dir / ".tunnel-enabled").exists()
+        logs5 = call_log.read_text(encoding="utf-8")
+        assert f"bootout {domain}/{tunnel_label}" in logs5 and f"bootout {domain}/{vm_label}" in logs5
+        lfd = os.open(state_dir / ".vm-lifecycle.lock", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+        # 1f. Simultaneous ENOSPC in CLI ctl.sh bump_epoch AND stderr still cleans up and exits 1
+        reset_running_state()
+        (state_dir / ".vm-lifecycle.lock").chmod(0o600)
+        ctl_both = state_dir / "ctl.sh"
+        ctl_both.write_text(
+            ctl_both.read_text(encoding="utf-8").replace(
+                "def bump_epoch(lock_fd):",
+                "class _EnospcErr:\n    def write(self, _s): raise OSError(errno.ENOSPC, 'No space left on device')\n    def flush(self): raise OSError(errno.ENOSPC, 'No space left on device')\nsys.stderr = _EnospcErr()\ndef bump_epoch(lock_fd):\n    raise OSError(errno.ENOSPC, 'No space left on device')",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        ctl_both.chmod(0o700)
+        r_both_cli = run([str(ctl_both), "vm-stop"], env=iso_env)
+        assert r_both_cli.returncode == 1, (r_both_cli.returncode, r_both_cli.stderr)
+        assert not (state_dir / ".tunnel-enabled").exists()
+        logs6 = call_log.read_text(encoding="utf-8")
+        assert f"bootout {domain}/{tunnel_label}" in logs6 and f"bootout {domain}/{vm_label}" in logs6
+        lfd = os.open(state_dir / ".vm-lifecycle.lock", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+        # 1g. Real OS EPIPE on stderr + 0400 lock for unmodified status-panel.py POST /api/vm/stop
+        shutil.copy2(REPO / "host/ctl.sh", state_dir / "ctl.sh")
+        (state_dir / "ctl.sh").chmod(0o700)
+        shutil.copy2(REPO / "host/status-panel.py", state_dir / "status-panel.py")
+        reset_running_state()
+        tok_g = tmp / "tok_g"
+        r_p, w_p = os.pipe()
+        os.close(r_p)
+        srv_g = subprocess.Popen(
+            [sys.executable, "-I", str(state_dir / "status-panel.py"), "--no-open", "--write-token-file", str(tok_g), str(state_dir)],
+            stdout=subprocess.PIPE, stderr=w_p, text=True, env=iso_env,
+        )
+        os.close(w_p)
+        try:
+            orig_g = srv_g.stdout.readline().strip()
+            wt_g = tok_g.read_text(encoding="utf-8").strip()
+            _, pg_g = http_req(orig_g, "GET", "/")
+            n_g = re.search(r'<script nonce="([\w-]+)">', pg_g).group(1)
+            c_g, _ = http_req(orig_g, "POST", "/api/vm/stop", {"Origin": orig_g, "X-Panel-Nonce": n_g, "X-Panel-Write-Token": wt_g})
+            assert c_g == 202
+            deadline = time.monotonic() + 5.0
+            op_g = None
+            while time.monotonic() < deadline:
+                _, ob_g = http_req(orig_g, "POST", "/api/operation", {"Origin": orig_g, "X-Panel-Nonce": n_g})
+                op_g = json.loads(ob_g)["operation"]
+                if op_g["state"] != "running":
+                    break
+                time.sleep(0.02)
+            assert op_g["state"] == "failed" and op_g["exit_code"] == 1, op_g
+            assert not (state_dir / ".tunnel-enabled").exists()
+            logs7 = call_log.read_text(encoding="utf-8")
+            assert f"bootout {domain}/{tunnel_label}" in logs7 and f"bootout {domain}/{vm_label}" in logs7
+        finally:
+            srv_g.terminate()
+            srv_g.communicate(timeout=5)
+        lfd = os.open(state_dir / ".vm-lifecycle.lock", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+        # 1h. Simultaneous ENOSPC in status-panel.py bump_lifecycle_epoch AND stderr still returns 202 & cleans up
+        reset_running_state()
+        (state_dir / ".vm-lifecycle.lock").chmod(0o600)
+        sp_both = state_dir / "status-panel.py"
+        sp_both.write_text(
+            sp_both.read_text(encoding="utf-8").replace(
+                "def bump_lifecycle_epoch(lock_fd, floor=0):",
+                "class _EnospcErr:\n    def write(self, _s): raise OSError(errno.ENOSPC, 'No space left on device')\n    def flush(self): raise OSError(errno.ENOSPC, 'No space left on device')\nsys.stderr = _EnospcErr()\ndef bump_lifecycle_epoch(lock_fd, floor=0):\n    raise OSError(errno.ENOSPC, 'No space left on device')",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        tok_h = tmp / "tok_h"
+        srv_h = subprocess.Popen(
+            [sys.executable, "-I", str(sp_both), "--no-open", "--write-token-file", str(tok_h), str(state_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=iso_env,
+        )
+        try:
+            orig_h = srv_h.stdout.readline().strip()
+            wt_h = tok_h.read_text(encoding="utf-8").strip()
+            _, pg_h = http_req(orig_h, "GET", "/")
+            n_h = re.search(r'<script nonce="([\w-]+)">', pg_h).group(1)
+            c_h, _ = http_req(orig_h, "POST", "/api/vm/stop", {"Origin": orig_h, "X-Panel-Nonce": n_h, "X-Panel-Write-Token": wt_h})
+            assert c_h == 202
+            deadline = time.monotonic() + 5.0
+            op_h = None
+            while time.monotonic() < deadline:
+                _, ob_h = http_req(orig_h, "POST", "/api/operation", {"Origin": orig_h, "X-Panel-Nonce": n_h})
+                op_h = json.loads(ob_h)["operation"]
+                if op_h["state"] != "running":
+                    break
+                time.sleep(0.02)
+            assert op_h["state"] == "failed" and op_h["exit_code"] == 1, op_h
+            assert not (state_dir / ".tunnel-enabled").exists()
+            logs8 = call_log.read_text(encoding="utf-8")
+            assert f"bootout {domain}/{tunnel_label}" in logs8 and f"bootout {domain}/{vm_label}" in logs8
+        finally:
+            srv_h.terminate()
+            srv_h.communicate(timeout=5)
+        lfd = os.open(state_dir / ".vm-lifecycle.lock", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+    # 2. Fix B: SIGTERM mid-vm-start (status-panel.py AND CLI ctl.sh) cancels/reaps child BEFORE releasing lock & bumps epoch
+    with tempfile.TemporaryDirectory(prefix="sandbox-r2-fixb-") as td:
+        tmp = Path(td)
+        fake_home = tmp / "home"
+        fake_home.mkdir(mode=0o700)
+        fake_bin = tmp / "bin"
+        fake_bin.mkdir(mode=0o700)
+        state_dir = tmp / "state"
+        state_dir.mkdir(mode=0o700)
+        for rel in ("ctl.sh", "status-panel.py", "status-panel.html"):
+            shutil.copy2(REPO / "host" / rel, state_dir / rel)
+        (state_dir / "ctl.sh").chmod(0o700)
+
+        lc_state = tmp / "lc.json"
+        call_log = tmp / "calls.log"
+        write_mock_launchctl(fake_bin, lc_state, call_log)
+        started_marker = tmp / "started_marker"
+        child_pid_file = tmp / "lima_child.pid"
+        slow_lima = fake_bin / "fake-limactl"
+        slow_lima.write_text(
+            f"""#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+if sys.argv[1:2] == ["list"]:
+    def on_sig(_s, _f):
+        time.sleep(0.25)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_sig)
+    signal.signal(signal.SIGINT, on_sig)
+    Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+    Path({str(started_marker)!r}).write_text("1", encoding="utf-8")
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+    sys.exit(0)
+sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        slow_lima.chmod(0o700)
+        env_text = (REPO / "envs/example/env.sh").read_text(encoding="utf-8")
+        env_text = re.sub(r'LIMA_BIN="[^"]*"', f'LIMA_BIN="{slow_lima}"', env_text)
+        (state_dir / "env.sh").write_text(env_text, encoding="utf-8")
+        (state_dir / "vm.plist").write_text("<plist/>", encoding="utf-8")
+        (state_dir / "proxy-tunnel.plist").write_text("<plist/>", encoding="utf-8")
+        iso_env = make_isolated_env(fake_home, fake_bin)
+        lock_file = state_dir / ".vm-lifecycle.lock"
+
+        def read_epoch():
+            raw = lock_file.read_text(encoding="ascii").strip()
+            return int(raw) if raw.isdecimal() else 0
+
+        # 2a. status-panel.py SIGTERM mid-vm-start
+        tok_b = tmp / "tok_b"
+        srv_b = subprocess.Popen(
+            [sys.executable, "-I", str(state_dir / "status-panel.py"), "--no-open", "--write-token-file", str(tok_b), str(state_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=iso_env,
+        )
+        child_pid = None
+        try:
+            orig_b = srv_b.stdout.readline().strip()
+            wt_b = tok_b.read_text(encoding="utf-8").strip()
+            _, pg_b = http_req(orig_b, "GET", "/")
+            n_b = re.search(r'<script nonce="([\w-]+)">', pg_b).group(1)
+            c_b, _ = http_req(orig_b, "POST", "/api/vm/start", {"Origin": orig_b, "X-Panel-Nonce": n_b, "X-Panel-Write-Token": wt_b})
+            assert c_b == 202
+            deadline = time.monotonic() + 5.0
+            while not started_marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert started_marker.exists()
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            ep_during = read_epoch()
+
+            srv_b.terminate()
+            # Poll lock immediately: it MUST remain locked until child_pid is terminated/reaped
+            deadline = time.monotonic() + 5.0
+            lock_acquired = False
+            while time.monotonic() < deadline:
+                probe_fd = os.open(lock_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # Check child is ALREADY dead when lock becomes free
+                    alive = True
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                    fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                    assert not alive, f"Lock released while child pid {child_pid} still alive!"
+                    lock_acquired = True
+                    break
+                except OSError as err:
+                    assert err.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES), err
+                finally:
+                    os.close(probe_fd)
+                time.sleep(0.01)
+            assert lock_acquired, "Lock was not released after panel SIGTERM"
+            srv_b.communicate(timeout=5)
+            assert read_epoch() >= ep_during + 1
+        finally:
+            if srv_b.poll() is None:
+                srv_b.kill()
+                srv_b.communicate(timeout=5)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        # 2b. CLI ctl.sh vm-start SIGTERM mid-vm-start
+        started_marker.unlink()
+        child_pid_file.unlink()
+        ep_before_cli = read_epoch()
+        p_cli = subprocess.Popen(
+            [str(state_dir / "ctl.sh"), "vm-start"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=iso_env,
+        )
+        cli_child_pid = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while not started_marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert started_marker.exists()
+            cli_child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            ep_cli_during = read_epoch()
+            assert ep_cli_during >= ep_before_cli + 1
+
+            p_cli.terminate()
+            deadline = time.monotonic() + 5.0
+            cli_lock_acquired = False
+            while time.monotonic() < deadline:
+                probe_fd = os.open(lock_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    alive = True
+                    try:
+                        os.kill(cli_child_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                    fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                    assert not alive, f"CLI released lock while child pid {cli_child_pid} still alive!"
+                    cli_lock_acquired = True
+                    break
+                except OSError as err:
+                    assert err.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES), err
+                finally:
+                    os.close(probe_fd)
+                time.sleep(0.01)
+            assert cli_lock_acquired
+            p_cli.communicate(timeout=5)
+            assert p_cli.returncode == 128 + signal.SIGTERM, p_cli.returncode
+            assert read_epoch() >= ep_cli_during + 1
+        finally:
+            if p_cli.poll() is None:
+                p_cli.kill()
+                p_cli.communicate(timeout=5)
+            if cli_child_pid is not None:
+                try:
+                    os.kill(cli_child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    print("[PASS] Round 2/3 supervisor regressions (Fix A ENOSPC/EPIPE stderr+lock cleanup + Fix B SIGTERM reap-before-unlock)")
+
+
 if __name__ == "__main__":
     # Run repo tree secret/symlink scan FIRST before any other test reads or copies repo files
     test_no_secrets_in_repo()
     test_shell_syntax()
+    test_python_syntax()
     test_lima_yaml_validation()
     test_deploy_isolated_lifecycle_and_plist_invariants()
     test_missing_and_incomplete_env_fail_closed()
@@ -1015,4 +3037,10 @@ if __name__ == "__main__":
     test_env_yaml_guest_consistency()
     test_clash_first_hop_offline()
     test_dashboard_local_request_boundary()
+    test_dashboard_control_and_concurrency()
+    test_extended_checks_and_egress_compat()
+    test_guest_firefox_audit()
+    test_guest_isolation_decision_branches()
+    test_blocker1_blocker2_epoch_and_lock_hygiene()
+    test_round2_supervisor_fixes()
     print("ALL TESTS PASSED")

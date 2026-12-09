@@ -22,8 +22,8 @@ read_url() {
   if [[ -z "$url" && ! -t 0 ]]; then
     IFS= read -r url || true
   fi
-  url=${url:-https://claude.ai}
-  [[ "$url" == https://?* || "$url" == http://?* ]] || die 'Expected an HTTP or HTTPS URL.'
+  url=${url:-about:home}
+  [[ "$url" == about:home || "$url" == https://?* || "$url" == http://?* ]] || die 'Expected an HTTP or HTTPS URL.'
 }
 
 open_tab() {
@@ -31,12 +31,7 @@ open_tab() {
     timeout 10s /usr/bin/firefox --profile "$profile" --new-tab "$url" >/dev/null 2>&1
 }
 
-start_session() {
-  flock 8
-  if ready; then
-    open_tab
-    return
-  fi
+launch_session() {
   request=$(mktemp "$XDG_RUNTIME_DIR/claude-browser-url.XXXXXXXX")
   printf '%s\n' "$url" >"$request"
   if ! systemd-run --user --quiet --collect --unit="$unit" \
@@ -56,7 +51,29 @@ start_session() {
   stop_unit
   rm -f -- "$request"
   die 'Graphical session did not start. Check the reviewer service journal.'
+}
+
+start_session() {
+  flock 8
+  if ready; then open_tab; else launch_session; fi
 } 8<"$profile"
+
+audit_open() (
+  flock -w 3 8 || { echo busy; exit 0; }
+  if ready; then
+    session_id=$(invocation)
+    open_tab
+    printf 'existing %s\n' "$session_id"
+  elif [[ $1 == start-if-needed ]]; then
+    launch_session
+    # Keep the profile lock until this session is closed, even if the collector disconnects.
+    trap 'stop_unit || exit 1' EXIT
+    printf 'temporary %s\n' "$(invocation)"
+    IFS= read -r -t 30 _ || true
+  else
+    echo inactive
+  fi
+) 8<"$profile"
 
 firefox_windows() {
   wmctrl -lx 2>/dev/null | awk 'tolower($3) ~ /^(navigator|firefox)[.]firefox$/ {print $1}'
@@ -158,6 +175,10 @@ case "${1:-start}" in
   open)
     read_url "${2:-}"
     open_session
+    ;;
+  audit-open)
+    read_url "${2:?missing diagnostic URL}"
+    audit_open "${3:-existing-only}"
     ;;
   attach)
     exec 9<"${profile%/*}"

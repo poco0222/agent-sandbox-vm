@@ -63,6 +63,7 @@ sing-box*.yml
 .schedule.lock
 .schedule-plist.sha256
 .browser.lock
+.vm-lifecycle.lock
 .drain-notified-date
 local.*.plist
 *.log

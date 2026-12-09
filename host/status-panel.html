@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="panel-mode" content="__PANEL_MODE__">
 <title>Sandbox VM · 状态面板</title>
 <style nonce="__PANEL_NONCE__">
   :root {
@@ -21,6 +22,8 @@
     --selection: #dbeafe;
     --pass: #166534;
     --pass-dot: #16a34a;
+    --pass-bg: #f3faf5;
+    --pass-line: #bfe3c9;
     --fail: #b91c1c;
     --fail-dot: #dc2626;
     --fail-bg: #fef5f5;
@@ -50,12 +53,12 @@
   button { font: inherit; }
   button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 4px; }
-  h1, h2, p { margin: 0; }
+  h1, h2, h3, p { margin: 0; }
 
   .page {
     width: min(920px, calc(100% - 48px));
     margin-inline: auto;
-    padding-block: 24px 32px;
+    padding-block: 24px 36px;
   }
 
   .head {
@@ -67,7 +70,7 @@
     border-bottom: 1px solid var(--line);
   }
   .head-main { min-width: 0; }
-  .head-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .head-title { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; }
   h1 { font-size: 1.25rem; font-weight: 600; line-height: 1.3; letter-spacing: -.02em; }
   .env {
     font: 500 0.75rem/1.4 var(--font-mono);
@@ -76,6 +79,21 @@
     padding: 2px 7px;
     border-radius: 4px;
     overflow-wrap: anywhere;
+  }
+  .mode-badge {
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.4;
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--muted);
+  }
+  .mode-badge[data-tone="warn"] {
+    border-color: var(--warn-line);
+    background: var(--warn-bg);
+    color: var(--warn);
   }
   .meta {
     margin-top: 6px;
@@ -104,10 +122,15 @@
   .button:hover:enabled { background: var(--surface); border-color: #b8b8b1; }
   .button:active:enabled { background: #ecece8; }
   .button:disabled { color: #5e5e59; background: #f2f2ef; border-color: var(--line); cursor: not-allowed; }
-  .button.primary {
+  .button.compact,
+  .button.primary,
+  .button.danger,
+  .button.danger-outline {
     min-height: 30px;
     padding: 0 11px;
     font-size: 0.75rem;
+  }
+  .button.primary {
     color: #ffffff;
     background: var(--ink);
     border-color: var(--ink);
@@ -115,6 +138,31 @@
   .button.primary:hover:enabled { background: #30302d; border-color: #30302d; }
   .button.primary:active:enabled { background: #000000; border-color: #000000; }
   .button.primary:disabled { color: #5e5e59; background: #eaeae6; border-color: #dcdcd6; }
+  .button.danger-outline {
+    color: var(--fail);
+    background: var(--bg);
+    border-color: var(--fail-line);
+  }
+  .button.danger-outline:hover:enabled { background: var(--fail-bg); border-color: #e29c9c; }
+  .button.danger-outline:active:enabled { background: #fce6e6; }
+  .button.danger-outline:disabled { color: #8c6a6a; background: #f6f2f2; border-color: #e6d6d6; }
+  .button.danger {
+    color: #ffffff;
+    background: var(--fail);
+    border-color: var(--fail);
+  }
+  .button.danger:hover:enabled { background: #991b1b; border-color: #991b1b; }
+  .button.danger:active:enabled { background: #7f1d1d; border-color: #7f1d1d; }
+  .button.danger:disabled { color: #8c6a6a; background: #f2e8e8; border-color: #e6d6d6; }
+  .button.link-quiet {
+    min-height: 24px;
+    padding: 0 8px;
+    font-size: 0.75rem;
+    border-color: transparent;
+    background: transparent;
+    color: var(--fail-sub);
+  }
+  .button.link-quiet:hover:enabled { background: rgba(185, 28, 28, 0.08); border-color: transparent; }
 
   .notice {
     margin-top: 16px;
@@ -125,6 +173,29 @@
     color: var(--warn);
     font-size: 0.8125rem;
     line-height: 1.5;
+  }
+  .op-notice {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--fail-line);
+    background: var(--fail-bg);
+    color: var(--fail);
+    font-size: 0.8125rem;
+    line-height: 1.5;
+  }
+  .op-notice-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .op-notice-title { font-weight: 600; }
+  .op-notice-sub {
+    margin-top: 3px;
+    font-size: 0.75rem;
+    color: var(--fail-sub);
+    font-variant-numeric: tabular-nums;
   }
 
   .summary {
@@ -160,6 +231,7 @@
     background: transparent;
     flex: none;
   }
+  .card-row,
   .egress-row {
     display: flex;
     align-items: center;
@@ -169,6 +241,7 @@
     margin-top: 6px;
     min-height: 30px;
   }
+  .card-row strong,
   .egress-row strong { margin-top: 0; min-height: 0; }
   .summary-item p {
     margin-top: 6px;
@@ -179,6 +252,16 @@
     font-variant-numeric: tabular-nums;
   }
   .summary-item p:empty { display: none; }
+  .summary-item .helper-note {
+    margin-top: 4px;
+    font-size: 0.75rem;
+    line-height: 1.45;
+    color: var(--quiet);
+  }
+  .summary-item .helper-note[data-active="true"] {
+    color: var(--unknown);
+    font-weight: 500;
+  }
 
   .summary-item[data-status="pass"] strong { color: var(--pass); }
   .summary-item[data-status="pass"] strong::before { border-color: var(--pass-dot); background: var(--pass-dot); }
@@ -202,6 +285,32 @@
     border-radius: 1.5px;
     border-color: var(--stopped-dot);
     background: var(--stopped-dot);
+  }
+
+  .confirm-bar {
+    margin-top: 12px;
+    padding: 11px 14px;
+    border: 1px solid var(--fail-line);
+    border-radius: 8px;
+    background: var(--fail-bg);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    flex-wrap: wrap;
+  }
+  .confirm-bar p {
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1.5;
+    color: var(--fail);
+    min-width: 0;
+  }
+  .confirm-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .groups { margin-top: 24px; }
@@ -303,6 +412,8 @@
   .badge[data-status="not_run"]::before { background: transparent; border: 1.5px solid #9e9e97; }
   .badge[data-status="stopped"] { color: var(--stopped); }
   .badge[data-status="stopped"]::before { border-radius: 1px; background: var(--stopped-dot); }
+  .badge[data-status="info"] { color: var(--muted); }
+  .badge[data-status="info"]::before { background: #6b7280; }
 
   details:has(> summary > .badge[data-status="fail"]) > summary { background: var(--fail-bg); }
   details:has(> summary > .badge[data-status="fail"]) > summary:hover { background: #fce9e9; }
@@ -353,12 +464,266 @@
     row-gap: 7px;
   }
   .sample .evidence dt { padding-left: 0; }
-  .sample .evidence dd:first-of-type { grid-column: 2 / -1; font-weight: 500; }
-  .sample .evidence dd:nth-of-type(even) { padding-inline-end: 24px; }
-  .sample .evidence dd:nth-of-type(2),
-  .sample .evidence dd:nth-of-type(3),
-  .sample .evidence dd:nth-of-type(4),
-  .sample .evidence dd:nth-of-type(5) { font-family: var(--font-mono); font-size: 0.75rem; }
+  .sample .evidence dd.span-all { grid-column: 2 / -1; }
+  .sample .evidence dd.lead { font-weight: 500; }
+  .sample .evidence dd.pair-left { padding-inline-end: 24px; }
+  .mono { font-family: var(--font-mono); font-size: 0.75rem; }
+
+  .audit-card {
+    margin-top: 24px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--bg);
+  }
+  .audit-card > summary {
+    grid-template-columns: max-content minmax(0, 1fr) auto 16px;
+    padding: 10px 14px;
+  }
+  .audit-card > summary .label { font-weight: 600; }
+  .audit-body {
+    padding: 14px 16px 16px;
+    border-top: 1px solid var(--line-soft);
+    background: var(--bg);
+  }
+  .audit-note {
+    font-size: 0.8125rem;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+  .audit-actions {
+    margin-top: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    flex-wrap: wrap;
+  }
+  .audit-action-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .audit-hint {
+    font-size: 0.75rem;
+    color: var(--quiet);
+  }
+  .audit-subhint {
+    margin-top: 6px;
+    font-size: 0.75rem;
+    line-height: 1.45;
+    color: var(--quiet);
+  }
+  .audit-results {
+    margin-top: 14px;
+    display: grid;
+    gap: 14px;
+  }
+  .audit-banner {
+    padding: 9px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 0.8125rem;
+    line-height: 1.5;
+  }
+  .audit-banner[data-tone="warn"] {
+    border-color: var(--warn-line);
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  .audit-banner[data-tone="unknown"] {
+    border-color: var(--unknown-line);
+    background: var(--unknown-bg);
+    color: var(--unknown);
+  }
+  .audit-overview {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 16px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+  }
+  .audit-score-block {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .audit-score {
+    font-size: 1.25rem;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+  }
+  .audit-score-muted {
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .audit-meta-tags {
+    display: flex;
+    align-items: center;
+    gap: 6px 8px;
+    flex-wrap: wrap;
+    font-size: 0.75rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    color: var(--muted);
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.35;
+    white-space: nowrap;
+  }
+  .pill[data-tone="pass"] {
+    border-color: var(--pass-line);
+    background: var(--pass-bg);
+    color: var(--pass);
+  }
+  .pill[data-tone="warn"] {
+    border-color: var(--warn-line);
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  .pill[data-tone="fail"] {
+    border-color: var(--fail-line);
+    background: var(--fail-bg);
+    color: var(--fail);
+  }
+  .pill[data-tone="unknown"] {
+    border-color: var(--unknown-line);
+    background: var(--unknown-bg);
+    color: var(--unknown);
+  }
+  .pill[data-tone="local"] {
+    border-color: var(--line);
+    background: var(--surface);
+    color: var(--quiet);
+  }
+  .audit-section-title {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--ink);
+    margin-bottom: 6px;
+  }
+  .audit-signals {
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+  .signal-row {
+    display: grid;
+    grid-template-columns: minmax(150px, 196px) auto minmax(0, 1fr) 48px auto;
+    align-items: center;
+    column-gap: 12px;
+    padding: 7px 6px;
+    font-size: 0.8125rem;
+    line-height: 1.4;
+  }
+  .signal-row + .signal-row { border-top: 1px solid var(--line-soft); }
+  .signal-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-weight: 500;
+    color: var(--ink);
+    min-width: 0;
+  }
+  .tag-claude {
+    font-size: 0.6875rem;
+    font-weight: 500;
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid var(--unknown-line);
+    background: var(--unknown-bg);
+    color: var(--unknown);
+    white-space: nowrap;
+  }
+  .signal-weight {
+    font-size: 0.75rem;
+    color: var(--quiet);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .signal-raw {
+    color: var(--muted);
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+  }
+  .signal-contrib {
+    text-align: right;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .audit-env-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .audit-env-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--line-soft);
+    font-size: 0.8125rem;
+  }
+  .audit-env-item:nth-child(odd) { border-right: 1px solid var(--line-soft); }
+  .audit-env-item:nth-last-child(-n+2) { border-bottom: 0; }
+  .audit-env-meta { min-width: 0; }
+  .audit-env-name { font-weight: 500; color: var(--ink); }
+  .audit-env-detail {
+    margin-top: 2px;
+    font-size: 0.75rem;
+    color: var(--quiet);
+    font-family: var(--font-mono);
+    overflow-wrap: anywhere;
+  }
+  .audit-device-dl {
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--surface);
+    display: grid;
+    grid-template-columns: 120px minmax(0, 1fr);
+    column-gap: 14px;
+    row-gap: 6px;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+  }
+  .audit-device-dl dt { color: var(--quiet); font-size: 0.75rem; font-weight: 500; }
+  .audit-device-dl dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .audit-footer {
+    margin-top: 12px;
+    font-size: 0.75rem;
+    line-height: 1.5;
+    color: var(--quiet);
+  }
 
   footer {
     margin-top: 22px;
@@ -379,13 +744,13 @@
     h1 { font-size: 1.125rem; }
     .groups { margin-top: 20px; }
     .group + .group { margin-top: 20px; }
-    summary, .sample summary {
+    summary, .sample summary, .audit-card > summary {
       grid-template-columns: minmax(0, 1fr) auto 14px;
       column-gap: 10px;
       row-gap: 2px;
       padding: 10px 8px;
     }
-    .sample summary { padding: 10px 12px; }
+    .sample summary, .audit-card > summary { padding: 10px 12px; }
     .label { grid-column: 1; grid-row: 1; }
     .badge { grid-column: 2; grid-row: 1; }
     summary::after { grid-column: 3; grid-row: 1; }
@@ -399,8 +764,25 @@
     }
     .sample .evidence { padding: 10px 12px 12px; }
     .evidence dt { padding-left: 0; }
-    .sample .evidence dd:first-of-type { grid-column: auto; }
-    .sample .evidence dd:nth-of-type(even) { padding-inline-end: 0; }
+    .sample .evidence dd.span-all { grid-column: auto; }
+    .sample .evidence dd.pair-left { padding-inline-end: 0; }
+    .audit-body { padding: 12px; }
+    .signal-row {
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      row-gap: 4px;
+      column-gap: 8px;
+      padding: 8px 4px;
+    }
+    .signal-name { grid-column: 1; grid-row: 1; }
+    .signal-contrib { grid-column: 2; grid-row: 1; }
+    .signal-row > .pill { grid-column: 3; grid-row: 1; }
+    .signal-weight { grid-column: 1; grid-row: 2; }
+    .signal-raw { grid-column: 1 / -1; grid-row: 3; }
+    .audit-env-grid { grid-template-columns: 1fr; }
+    .audit-env-item:nth-child(odd) { border-right: 0; }
+    .audit-env-item:nth-last-child(-n+2) { border-bottom: 1px solid var(--line-soft); }
+    .audit-env-item:last-child { border-bottom: 0; }
+    .audit-device-dl { grid-template-columns: 96px minmax(0, 1fr); }
   }
   @media (prefers-reduced-motion: reduce) {
     .button, summary, summary::after { transition: none; }
@@ -408,23 +790,29 @@
 </style>
 </head>
 <body>
-<main class="page">
+<main class="page" data-mode="__PANEL_MODE__">
   <header class="head">
     <div class="head-main">
       <div class="head-title">
         <h1>状态面板</h1>
         <span class="env" id="environment">读取环境中</span>
+        <span class="mode-badge" id="mode-badge" hidden></span>
       </div>
       <p class="meta">Sandbox VM · 仅本机 · <span id="local-time">正在读取本地状态…</span> <span id="firefox" hidden></span></p>
     </div>
     <button type="button" class="button" id="refresh">刷新状态</button>
   </header>
   <p class="notice" id="notice" role="status" hidden></p>
+  <div class="op-notice" id="op-notice" role="status" hidden></div>
   <section class="summary" aria-label="状态概览">
     <article class="summary-item" id="runtime-card">
       <h2>VM / Orca</h2>
-      <strong>待检查</strong>
-      <p></p>
+      <div class="card-row">
+        <strong>待检查</strong>
+        <button type="button" class="button primary" id="vm-action" hidden disabled></button>
+      </div>
+      <p id="runtime-subtitle"></p>
+      <p class="helper-note" id="vm-helper" hidden></p>
     </article>
     <article class="summary-item" id="isolation-card">
       <h2>隔离与首跳</h2>
@@ -440,6 +828,13 @@
       <p>按需由客机发起请求</p>
     </article>
   </section>
+  <section class="confirm-bar" id="stop-confirm" hidden aria-labelledby="stop-confirm-text">
+    <p id="stop-confirm-text"></p>
+    <div class="confirm-actions">
+      <button type="button" class="button danger" id="confirm-stop">确认停止</button>
+      <button type="button" class="button" id="cancel-stop">取消</button>
+    </div>
+  </section>
   <section class="sample" id="sample" hidden aria-label="出口采样详情"></section>
   <div class="groups">
     <section class="group" aria-labelledby="runtime-heading">
@@ -450,33 +845,137 @@
       <h2 id="network-heading">网络与隔离</h2>
       <div class="checks" id="network-checks"></div>
     </section>
+    <section class="group" aria-labelledby="guest-heading">
+      <h2 id="guest-heading">客机环境与边界</h2>
+      <div class="checks" id="guest-checks"></div>
+    </section>
   </div>
-  <footer>刷新状态只查询本机与客机。公网出口由客机 reviewer 采样，反映采样当时的结果。Firefox 会话状态单独显示。</footer>
+  <details class="audit-card" id="firefox-audit-section">
+    <summary>
+      <span class="label">客机 Firefox 环境（FuckClaude 参考）</span>
+      <span class="row-value" id="firefox-audit-glance">未采样</span>
+      <span class="badge" id="firefox-audit-badge" data-status="not_run">未采样</span>
+    </summary>
+    <div class="audit-body" id="firefox-audit-body">
+      <p class="audit-note">检测会在客机 Firefox 内打开一次性本地页面。结果仅作第三方启发式参考，不代表 Anthropic 官方判定，也不影响上方隔离结论。</p>
+      <div class="audit-actions">
+        <div class="audit-action-group">
+          <button type="button" class="button primary" id="firefox-audit-local" disabled>检测客机 Firefox（仅本地）</button>
+          <button type="button" class="button" id="firefox-audit-stun" disabled title="会由客机向 Google STUN 发探测以检验 WebRTC 泄漏并计算完整 0–100 分">含公网 STUN 完整采样</button>
+        </div>
+        <p class="audit-hint" id="firefox-audit-hint">等待 VM 状态就绪</p>
+      </div>
+      <p class="audit-subhint">“含公网 STUN 完整采样”会由客机向 Google STUN 发探测以检验 WebRTC 泄漏并计算完整 0–100 分。</p>
+      <div class="audit-results" id="firefox-audit-results" hidden></div>
+      <p class="audit-footer">信号权重与检查逻辑参考 <span class="mono">LinXiaoTao/FuckClaude</span>（MIT 协议）；仅供本地环境一致性自查，不代表平台风控结论。</p>
+    </div>
+  </details>
+  <footer>刷新状态只查询本机与客机，不产生公网流量。公网出口与客机 Firefox 采样仅在点击对应按钮后按需触发。</footer>
 </main>
 <script nonce="__PANEL_NONCE__">
 "use strict";
 const nonce = document.currentScript.nonce;
+const panelModeMeta = document.querySelector('meta[name="panel-mode"]')?.getAttribute("content") || "readonly";
+const WRITE_STORAGE_KEY = "sandbox_panel_write_token";
+let writeCredential = "";
+(() => {
+  const rawHash = location.hash.startsWith("#") ? location.hash.slice(1) : "";
+  if (rawHash) {
+    const params = new URLSearchParams(rawHash);
+    const fromHash = params.get("write") || "";
+    if (fromHash) {
+      writeCredential = fromHash;
+      try { sessionStorage.setItem(WRITE_STORAGE_KEY, fromHash); } catch {}
+      try { history.replaceState(null, "", location.pathname + location.search); } catch {}
+      return;
+    }
+  }
+  try {
+    writeCredential = sessionStorage.getItem(WRITE_STORAGE_KEY) || "";
+  } catch {
+    writeCredential = "";
+  }
+})();
+
 const byId = id => document.getElementById(id);
 const refreshButton = byId("refresh");
 const probeButton = byId("probe");
-const badgeText = { pass: "通过", fail: "未通过", unknown: "未知", not_run: "未检测",
-  info: "状态", stopped: "已停止", warn: "待重测" };
+const vmActionButton = byId("vm-action");
+const stopConfirmBar = byId("stop-confirm");
+const confirmStopButton = byId("confirm-stop");
+const cancelStopButton = byId("cancel-stop");
+const firefoxLocalButton = byId("firefox-audit-local");
+const firefoxStunButton = byId("firefox-audit-stun");
+
+const badgeText = {
+  pass: "通过", fail: "未通过", unknown: "未知", not_run: "未检测",
+  info: "状态", stopped: "已停止", warn: "待重测"
+};
 const text = {
   Running: "运行中", Stopped: "已停止", Broken: "异常", running: "运行中", unloaded: "未加载", "not running": "未运行",
   unavailable: "数据不可用", reachable: "端口可达", unreachable: "端口不可达",
   listening: "正在监听", not_listening: "未监听", active: "运行中", inactive: "未启动",
   failed: "服务失败", activating: "启动中", deactivating: "停止中", reloading: "重新加载中",
-  disabled: "已关闭", unexpected: "设置与预期不符", missing: "配置项缺失",
+  disabled: "已关闭", masked: "已屏蔽", static: "静态", loaded: "已加载", "not-found": "未安装", not_found: "未安装",
+  unexpected: "设置与预期不符", missing: "配置项缺失", not_run: "未检测",
+  confined: "已限制仅走本地隧道 DNS", unconfined: "存在非本地 DNS 配置", resolved_active: "systemd-resolved 仍在运行",
+  zh_locale: "检测到中文 Locale", not_utf8: "非 UTF-8 编码",
+  not_generated: "en_US.UTF-8 未生成", not_loadable: "Locale 无法加载",
+  anthropic_base_url_set: "已设置 ANTHROPIC_BASE_URL", proxy_env_present: "检测到代理环境变量",
+  hardened: "持久化与启动顺序已加固", unhardened: "启动依赖加固缺失",
+  clean: "无污染环境变量", enabled: "存在未隔离 IPv6",
   verified: "内核规则与配置一致", differs: "内核规则与配置不一致",
   missing_rules: "内核缺少所需规则", missing_or_unavailable: "无法读取内核规则",
+  rules_only_no_fault_drill: "规则已核对（未做断代理演练）",
   matched: "命中目标规则", no_match: "未命中目标规则", invalid_rules: "无法确认规则顺序",
   preempted: "目标规则被更早的规则覆盖", invalid_route: "代理组或节点异常",
   wrong_mode: "Clash 未处于规则模式", no_socket: "找不到 Clash 控制接口",
   controller_unavailable: "Clash 控制接口不可用", vm_not_running: "VM 已停止或无法确认正在运行",
+  browser_not_running: "客机 Firefox 会话未启动", session_changed: "检测期间客机 Firefox 会话已切换或关闭",
+  browser_open_failed: "无法打开 Firefox 检测页", browser_session_failed: "Firefox 检测会话未能正常启动或结束",
+  browser_egress_failed: "启动前的公网出口校验未通过，未启动 Firefox",
+  invalid_report: "客机诊断页回传的报告无效", audit_failed: "客机 Firefox 环境采样失败",
   mismatch: "与预期 IP 或时区不一致", dns_failed: "DNS 解析失败", connect_failed: "连接失败",
   http_error: "检测服务返回 HTTP 错误", timeout: "检测超时", ssh_failed: "无法连接客机",
   probe_failed: "客机检测失败", invalid_response: "检测服务返回的数据不完整",
-  collector_unavailable: "无法获取状态，请确认诊断进程和实例配置", busy: "已有检测正在进行"
+  collector_unavailable: "无法获取状态，请确认诊断进程和实例配置", busy: "已有检测正在进行，请稍候",
+  read_only: "当前面板为只读模式，不允许启停 VM",
+  write_forbidden: "控制凭证无效或已过期，请从启动面板时打开的链接重新进入",
+  forbidden: "请求未通过安全校验",
+  invalid_request: "请求格式无效",
+  operation_in_progress: "已有 VM 启停操作正在进行",
+  lock_unavailable: "无法获取 VM 生命周期锁",
+  start_timeout: "启动超时：等待 VM SSH 就绪超时",
+  tunnel_timeout: "隧道超时：反向隧道未在预期时间内就绪",
+  start_failed: "启动失败：VM 或启动脚本返回错误",
+  stop_failed: "停止失败：切断隧道或停止 VM 过程中出错",
+  op_poll_lost: "操作进度轮询中断，请点击「刷新状态」确认实际状态",
+  not_evaluated: "未评估（未配置信誉源）",
+  reputation_unconfigured: "未配置信誉源",
+  webrtc_local_only: "仅本地模式未测公网 STUN",
+  webrtc_stun_timeout: "WebRTC STUN 超时（可能已被防火墙阻断 UDP）",
+  webrtc_stun_error: "WebRTC STUN 探测出错（可能已被防火墙阻断 UDP）",
+  stun_timeout: "WebRTC STUN 超时（可能已被防火墙阻断 UDP）",
+  stun_timeout_with_local_ip: "WebRTC STUN 超时（已观测到本地 IP，公网 STUN 未完成）",
+  complete_udp_blocked: "出站 UDP 已阻断（STUN 无回包，未观测到 IP 暴露）",
+  browser_script_unavailable: "无法读取浏览器脚本时区（证据不完整）",
+  stale_due_to_lifecycle: "采样期间 VM 状态已变化，结果已丢弃",
+  stale_snapshot: "状态采样期间发生 VM 启停，尚未取得最新状态，请点击「刷新状态」",
+  partial: "部分项目未能采样",
+  incomplete: "部分项目未能采样",
+  incomplete_signals: "部分项目未能采样",
+  browser_open_failed: "无法在客机 Firefox 中打开检测标签页",
+  shutting_down: "面板正在关闭",
+  no_mounts: "未配置共享挂载",
+  extra_mount: "存在未配置挂载",
+  missing_mount: "存在缺失挂载",
+  unobserved: "未观测",
+  "virtual-gpu": "虚拟 GPU",
+  "driver-reported": "驱动报告的渲染器",
+  software: "软件渲染",
+  llvmpipe: "软件渲染 (llvmpipe)",
+  swiftshader: "软件渲染 (SwiftShader)",
+  hardware: "硬件加速"
 };
 const labels = {
   vm: ["Lima 虚拟机", "Lima", "VM 处于 Running"],
@@ -493,33 +992,297 @@ const labels = {
   "systemd-networkd.service": ["客机网络服务", "客机 systemd", "服务运行"],
   "mihomo.service": ["客机 Mihomo", "客机 systemd", "服务运行"],
   clash_rules: ["Clash 首跳规则", "宿主 Clash 运行态", "规则模式，目标出口命中专用规则"],
-  clash_connections: ["Clash 活跃链路", "宿主 Clash 已建立的 VDS 连接", "实际链路走预期代理组"]
+  clash_connections: ["Clash 活跃链路", "宿主 Clash 已建立的 VDS 连接", "实际链路走预期代理组"],
+  guest_tz: ["客机时区对齐", "客机系统 /etc/localtime 与会话脚本", "系统、reviewer 与浏览器脚本时区及 UTC 偏移一致"],
+  guest_locale: ["客机 Locale", "客机 /etc/default/locale 与 locale -a", "en_US.UTF-8 已生成且可加载"],
+  dns_isolation: ["DNS 隔离", "客机 /etc/resolv.conf 与 systemd-resolved", "仅走内部隧道 DNS，不直接请求公网 DNS"],
+  ipv6_isolation: ["IPv6 隔离", "客机 sysctl 与路由表", "已禁用 IPv6 且无全局地址或默认路由"],
+  systemd_hardening: ["systemd 启动顺序加固", "客机 systemd drop-in", "nftables 持久化且 networkd 依赖 nftables"],
+  claude_env_hygiene: ["环境变量卫生", "客机默认 shell 与进程环境", "未设置 ANTHROPIC_BASE_URL 与代理环境变量"],
+  mount_boundary: ["共享目录挂载边界", "Lima 配置与客机 virtiofs 挂载", "挂载集合与只读边界完全一致"],
+  guest_fonts: ["客机字体观察", "客机 fc-list 字体枚举", "系统级观察，不参与隔离通过判定"]
 };
+const signalLabels = {
+  timezone: "系统时区",
+  tz: "系统时区",
+  "system-timezone": "系统时区",
+  system_timezone: "系统时区",
+  "timezone-offset": "UTC 时区偏移",
+  timezone_offset: "UTC 时区偏移",
+  timezoneOffset: "UTC 时区偏移",
+  offset: "UTC 时区偏移",
+  language: "浏览器语言",
+  languages: "浏览器语言列表",
+  intl: "Intl 区域格式化",
+  "intl-locale": "Intl 区域与日历",
+  intl_locale: "Intl 区域与日历",
+  intlLocale: "Intl 区域格式化",
+  locale: "区域与格式",
+  "date-format": "日期时间格式",
+  date_format: "日期时间格式",
+  "number-format": "数字与货币格式",
+  number_format: "数字与货币格式",
+  currency: "货币与区域格式",
+  fonts: "中文字体指纹",
+  "cn-fonts": "中文字体指纹",
+  cn_fonts: "中文字体指纹",
+  "cjk-fonts": "CJK 字体指纹",
+  cjk_fonts: "CJK 字体指纹",
+  "vendor-fonts": "国产厂商字体",
+  vendor_fonts: "国产厂商字体",
+  vendorFonts: "国产厂商字体",
+  webrtc: "WebRTC IP / 候选地址",
+  "webrtc-ip": "WebRTC IP / 候选地址",
+  webrtc_ip: "WebRTC IP / 候选地址",
+  "webrtc-leak": "WebRTC 泄漏探测",
+  webrtc_leak: "WebRTC 泄漏探测",
+  webrtcLeak: "WebRTC 泄漏探测",
+  cnBrowser: "国产浏览器特征",
+  deviceVendor: "国产设备厂商",
+  speech: "语音合成声音列表",
+  voices: "语音合成声音列表",
+  "speech-voices": "语音合成声音列表",
+  speech_voices: "语音合成声音列表",
+  canvas: "Canvas / Emoji 渲染",
+  emoji: "Emoji 渲染特征",
+  webgl: "WebGL 图形渲染特征",
+  audio: "AudioContext 音频指纹",
+  screen: "屏幕与分辨率特征",
+  connection: "网络下行连接特征",
+  "client-hints": "User-Agent 客户端提示",
+  client_hints: "User-Agent 客户端提示"
+};
+const envCheckMeta = [
+  ["webdriver", "WebDriver 标记"],
+  ["headless-ua", "无头浏览器标记"],
+  ["chrome-object", "window.chrome 对象"],
+  ["notification-permission", "通知权限一致性"]
+];
 const runtimeIds = ["vm", "vm_agent", "orca", "orca-serve.service", "orca_usage", "browser"];
-const networkIds = ["host_proxy", "tunnel_agent", "tunnel_listener", "firewall", "nftables.service",
-  "systemd-networkd.service", "mihomo.service", "clash_rules", "clash_connections"];
+const networkIds = [
+  "host_proxy", "tunnel_agent", "tunnel_listener", "firewall",
+  "nftables.service", "systemd-networkd.service", "mihomo.service",
+  "clash_rules", "clash_connections"
+];
+const guestIds = [
+  "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
+  "systemd_hardening", "claude_env_hygiene", "mount_boundary", "guest_fonts"
+];
+const isolationIds = [
+  ...networkIds,
+  "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
+  "systemd_hardening", "claude_env_hygiene", "mount_boundary"
+];
+
 let local = null;
 let lastSample = null;
+let firefoxAudit = null;
 let busy = "";
 let localError = "";
 let probeError = "";
+let panelGeneration = null;
+let activeOperation = null;
+let externalLock = false;
+let externalLockSeenAt = 0;
+let opSubmitting = false;
+let confirmingStop = false;
+let opError = null;
+let opPollTimer = null;
+let opTickTimer = null;
+let opPollFailures = 0;
+let opFloorElapsed = 0;
+let pendingRefreshAfterOp = false;
+let pendingPreserveProbeError = false;
 
 function element(tag, value, className) {
   const node = document.createElement(tag);
-  node.textContent = value;
+  if (value !== undefined && value !== null) node.textContent = String(value);
   if (className) node.className = className;
   return node;
 }
 function label(value) {
-  return Object.hasOwn(text, value) ? text[value] : (value || "—");
+  if (value === undefined || value === null || value === "") return "—";
+  return Object.hasOwn(text, value) ? text[value] : String(value);
 }
 function time(value) {
-  return value ? new Date(value).toLocaleString("zh-CN", {hour12: false}) : "—";
+  if (!value) return "—";
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toLocaleString("zh-CN", {hour12: false});
 }
+function isServerWritable() {
+  if (local?.panel && typeof local.panel.writable === "boolean") {
+    return local.panel.writable;
+  }
+  return panelModeMeta === "control";
+}
+function canControlVm() {
+  return isServerWritable() && Boolean(writeCredential);
+}
+function isOpRunning() {
+  return Boolean(activeOperation?.state === "running" || externalLock);
+}
+function safeStr(value) {
+  if (value === undefined || value === null || value === "") return "";
+  return String(value);
+}
+function formatListOrStr(value, emptyLabel) {
+  if (value === undefined || value === null) return "";
+  if (Array.isArray(value)) {
+    return value.length ? value.map(item => String(item)).join("，") : emptyLabel;
+  }
+  const str = String(value).trim();
+  if (!str) return emptyLabel;
+  return label(str);
+}
+function formatBoolFlag(value, trueText, falseText) {
+  if (typeof value === "boolean") return value ? trueText : falseText;
+  if (value === undefined || value === null || value === "") return "";
+  return label(String(value));
+}
+function formatCountOrList(value, unit) {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "number") return value + " " + unit;
+  if (Array.isArray(value)) {
+    return value.length ? value.length + " " + unit + "（" + value.join("，") + "）" : "0 " + unit;
+  }
+  return String(value);
+}
+function countHits(value) {
+  if (typeof value === "number") return value;
+  if (Array.isArray(value)) return value.length;
+  return 0;
+}
+function formatFontHits(value) {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "number") return value > 0 ? "命中 " + value + " 项" : "未命中（0 项）";
+  if (Array.isArray(value)) return value.length ? "命中 " + value.length + " 项（" + value.join("，") + "）" : "未命中（0 项）";
+  if (typeof value === "boolean") return value ? "命中" : "未命中";
+  return label(String(value));
+}
+function formatMountField(value) {
+  if (value === undefined || value === null) return "";
+  if (Array.isArray(value)) return value.length ? value.join("；") : "无";
+  if (typeof value === "number") return value > 0 ? value + " 处" : "无";
+  if (typeof value === "boolean") return value ? "存在异常" : "无";
+  const str = String(value).trim();
+  return str ? str : "无";
+}
+function formatMissingExtra(missing, extra) {
+  const hasMissing = missing !== undefined && missing !== null;
+  const hasExtra = extra !== undefined && extra !== null;
+  if (!hasMissing && !hasExtra) return "";
+  const parts = [];
+  if (Array.isArray(missing) && missing.length) parts.push("缺失：" + missing.join("，"));
+  else if (typeof missing === "number" && missing > 0) parts.push("缺失 " + missing + " 项");
+  else if (typeof missing === "string" && missing.trim()) parts.push("缺失：" + missing.trim());
+  if (Array.isArray(extra) && extra.length) parts.push("额外：" + extra.join("，"));
+  else if (typeof extra === "number" && extra > 0) parts.push("额外 " + extra + " 项");
+  else if (typeof extra === "string" && extra.trim()) parts.push("额外：" + extra.trim());
+  return parts.length ? parts.join("；") : "无";
+}
+function formatVarNamesOnly(value) {
+  if (value === undefined || value === null) return "";
+  if (Array.isArray(value)) {
+    const names = value.map(item => String(item).split("=")[0].trim()).filter(Boolean);
+    return names.length ? names.join("，") : "未设置";
+  }
+  if (typeof value === "boolean") return value ? "存在代理变量" : "未设置";
+  const raw = String(value).trim();
+  if (!raw || raw === "none" || raw === "false") return "未设置";
+  const names = raw.split(/[,\s]+/).map(item => item.split("=")[0].trim()).filter(Boolean);
+  return names.length ? names.join("，") : "未设置";
+}
+function formatTzSystem(sysTz, target) {
+  if (!sysTz && !target) return "";
+  if (sysTz && target && !String(target).endsWith("/" + sysTz)) {
+    return sysTz + "（" + target + "）";
+  }
+  if (sysTz && target) return sysTz + "（" + target + "）";
+  return String(sysTz || target);
+}
+function formatSlashState(value) {
+  if (value === undefined || value === null || value === "") return "";
+  const str = String(value);
+  if (!str.includes("/")) return label(str);
+  return str.split("/").map(part => label(part.trim())).join(" / ");
+}
+function formatOffsetCompare(check) {
+  const parts = [];
+  if (check.expected_offset !== undefined && check.expected_offset !== null && check.expected_offset !== "") {
+    parts.push("预期 " + check.expected_offset);
+  }
+  if (check.system_offset !== undefined && check.system_offset !== null && check.system_offset !== "") {
+    parts.push("系统 " + check.system_offset);
+  }
+  if (check.reviewer_offset !== undefined && check.reviewer_offset !== null && check.reviewer_offset !== "") {
+    parts.push("reviewer " + check.reviewer_offset);
+  }
+  return parts.join(" · ");
+}
+
+function checkValueText(id, check) {
+  const raw = check.value;
+  if (raw === undefined || raw === null || raw === "") {
+    if (check.status === "not_run") return "未检测";
+    if (check.status === "unknown") return "数据不可用";
+    return "—";
+  }
+  if (id === "guest_tz") {
+    if (raw === "matched" || raw === "aligned" || raw === "consistent" || raw === "ok") return "时区与偏移一致";
+    if (raw === "browser_script_unavailable") return "无法读取浏览器脚本时区";
+    if (raw === "mismatch" || raw === "tz_mismatch") return "时区与预期不一致";
+    if (raw === "offset_mismatch") return "UTC 偏移与预期不一致";
+  } else if (id === "guest_locale") {
+    if (raw === "matched" || raw === "ok" || raw === "valid") return check.lang || "Locale 已就绪";
+    if (raw === "unexpected") return "Locale 非 en_US.UTF-8";
+    if (raw === "zh_locale") return "检测到中文 Locale";
+    if (raw === "not_utf8") return "非 UTF-8 编码";
+    if (raw === "not_generated") return "en_US.UTF-8 未生成";
+    if (raw === "not_loadable") return "Locale 无法加载";
+    if (raw === "mismatch") return "Locale 与预期不一致";
+  } else if (id === "dns_isolation") {
+    if (raw === "confined" || raw === "isolated" || raw === "ok" || raw === "matched" || raw === "clean") return "已限制仅走本地隧道 DNS";
+    if (raw === "resolved_active") return "systemd-resolved 仍在运行";
+    if (raw === "unconfined" || raw === "exposed" || raw === "leaked" || raw === "mismatch") return "存在 DNS 泄漏风险";
+  } else if (id === "ipv6_isolation") {
+    if (raw === "disabled" || raw === "isolated" || raw === "ok" || raw === "matched" || raw === "clean") return "IPv6 已禁用且无路由";
+    if (raw === "enabled" || raw === "exposed" || raw === "leaked") return "存在未隔离 IPv6";
+  } else if (id === "systemd_hardening") {
+    if (raw === "hardened" || raw === "configured" || raw === "ok" || raw === "matched") return "持久化与启动顺序已加固";
+    if (raw === "unhardened" || raw === "missing" || raw === "mismatch") return "启动依赖加固缺失";
+  } else if (id === "claude_env_hygiene") {
+    if (raw === "clean" || raw === "ok" || raw === "matched") return "无污染环境变量";
+    if (raw === "anthropic_base_url_set") return "已设置 ANTHROPIC_BASE_URL";
+    if (raw === "proxy_env_present") return "检测到代理环境变量";
+    if (raw === "dirty" || raw === "exposed" || raw === "present") return "检测到代理或 Base URL 变量";
+  } else if (id === "mount_boundary") {
+    if (raw === "matched" || raw === "ok" || raw === "clean") return "挂载边界与配置一致";
+    if (raw === "no_mounts") return "未配置共享挂载";
+    if (raw === "extra_mount") return "存在未配置挂载";
+    if (raw === "missing_mount") return "存在缺失挂载";
+    if (raw === "mismatch" || raw === "unexpected_rw") return "挂载边界存在异常";
+  } else if (id === "guest_fonts") {
+    if (raw === "none") return "未命中常见中文字体";
+    if (check.status === "info" || raw === "observed" || raw === "ok" || raw === "clean" || /^sc=\d+,tc=\d+,vendor=\d+$/.test(String(raw))) {
+      const sc = countHits(check.sc_hits);
+      const vendor = countHits(check.vendor_hits);
+      const tc = countHits(check.tc_hits);
+      const total = sc + vendor + tc;
+      if (total > 0) return "命中 简中 " + sc + " · 厂商 " + vendor + " · 繁中 " + tc;
+      return "未命中常见中文字体";
+    }
+  }
+  return label(raw);
+}
+
 function fields(values) {
   const list = element("dl", "", "evidence");
-  for (const [name, value] of values) {
-    if (value) list.append(element("dt", name), element("dd", value));
+  for (const item of values) {
+    const [name, value, cls] = item;
+    if (value) {
+      const dd = element("dd", value, cls);
+      list.append(element("dt", name), dd);
+    }
   }
   return list;
 }
@@ -538,23 +1301,99 @@ function renderChecks(target, ids) {
   const expanded = new Set(Array.from(list.querySelectorAll("details[open]"), item => item.dataset.check));
   list.replaceChildren(...ids.map(id => {
     const [name, source, expected] = labels[id];
-    const check = local.checks[id] || {status: "unknown"};
-    let evidence = label(check.value);
+    const check = local.checks?.[id] || {status: "unknown"};
+    let evidence = checkValueText(id, check);
     let glance = check.status === "not_run" ? "" : evidence;
     let extra = check.pid ? [["进程", String(check.pid)]] : [];
+    if (id === "browser" && check.invocation_id) {
+      extra.push(["会话 Invocation", String(check.invocation_id)]);
+    }
+    if (id === "firewall") {
+      const noteText = check.note ? label(check.note) : (check.status === "pass" ? "规则已核对（未做断代理演练）" : "");
+      if (noteText) extra.push(["核查说明", noteText]);
+    }
     if (id === "clash_rules" && check.mode) {
-      extra = [["当前模式", check.mode], ["规则位置", check.position ? String(check.position) : ""],
-        ["规则解析的链路", check.route.join(" → ")]];
+      extra = [
+        ["当前模式", check.mode],
+        ["规则位置", check.position ? String(check.position) : ""],
+        ["规则解析的链路", Array.isArray(check.route) ? check.route.join(" → ") : ""]
+      ];
     }
     if (id === "clash_connections" && typeof check.value === "number") {
       evidence = glance = check.status === "unknown" ? "活跃连接数据不完整" :
         check.value ? check.value + " 条连接" : "未观测到连接";
-      extra = [["已观测链路", check.routes.map(item => item.count + " 条 · " + item.route).join("；")]];
+      const routes = Array.isArray(check.routes) ? check.routes : [];
+      extra = [["已观测链路", routes.map(item => item.count + " 条 · " + item.route).join("；")]];
     }
-    if (check.status === "not_run" && local.checks.vm.status === "stopped" && id !== "clash_connections") {
+    if (id === "guest_tz") {
+      if (check.status === "pass" && check.system_tz) {
+        glance = check.system_tz + (check.system_offset ? " (" + check.system_offset + ")" : "");
+      }
+      extra = [
+        ["预期时区", safeStr(check.expected_tz)],
+        ["系统时区 (/etc/localtime)", formatTzSystem(check.system_tz, check.localtime_target)],
+        ["reviewer TZ", safeStr(check.reviewer_tz)],
+        ["浏览器脚本 TZ", safeStr(check.browser_script_tz)],
+        ["UTC 偏移比对", formatOffsetCompare(check)]
+      ];
+    }
+    if (id === "guest_locale") {
+      if (check.status === "pass" && check.lang) glance = check.lang;
+      extra = [
+        ["LANG", safeStr(check.lang)],
+        ["LC_ALL", safeStr(check.lc_all)],
+        ["已生成 (locale -a)", formatBoolFlag(check.generated, "是", "否")],
+        ["可加载", formatBoolFlag(check.loadable, "是", "否")]
+      ];
+    }
+    if (id === "dns_isolation") {
+      extra = [
+        ["/etc/resolv.conf", formatListOrStr(check.nameservers, "无 nameserver")],
+        ["systemd-resolved 状态", formatSlashState(check.resolved_state)]
+      ];
+    }
+    if (id === "ipv6_isolation") {
+      extra = [
+        ["sysctl 禁用", formatBoolFlag(check.sysctl_disabled, "已全部禁用", "未完全禁用")],
+        ["全局 IPv6 地址数", formatCountOrList(check.global_addrs, "个")],
+        ["IPv6 默认路由数", formatCountOrList(check.default_routes, "条")]
+      ];
+    }
+    if (id === "systemd_hardening") {
+      extra = [
+        ["nftables 持久化 drop-in", formatBoolFlag(check.nftables_persist, "已配置", "未配置")],
+        ["networkd 依赖 nftables", formatBoolFlag(check.networkd_requires_nftables, "已配置", "未配置")]
+      ];
+    }
+    if (id === "claude_env_hygiene") {
+      extra = [
+        ["ANTHROPIC_BASE_URL", formatBoolFlag(check.anthropic_base_url_present, "已设置", "未设置")],
+        ["代理环境变量", formatVarNamesOnly(check.proxy_vars_present)]
+      ];
+    }
+    if (id === "mount_boundary") {
+      if (check.status === "pass" && typeof check.mounted_count === "number") {
+        glance = evidence + "（" + check.mounted_count + " 处）";
+      }
+      extra = [
+        ["配置挂载数", check.configured_count !== undefined && check.configured_count !== null ? String(check.configured_count) : ""],
+        ["客机 virtiofs 挂载数", check.mounted_count !== undefined && check.mounted_count !== null ? String(check.mounted_count) : ""],
+        ["异常可写挂载", formatMountField(check.unexpected_rw)],
+        ["缺失/额外挂载", formatMissingExtra(check.missing, check.extra)]
+      ];
+    }
+    if (id === "guest_fonts") {
+      extra = [
+        ["系统观察说明", check.status === "not_run" ? "" : "系统观察（fc-list，不代替浏览器 Canvas 得分）"],
+        ["简体中文字体命中", formatFontHits(check.sc_hits)],
+        ["国产厂商字体命中", formatFontHits(check.vendor_hits)],
+        ["繁体字体命中", formatFontHits(check.tc_hits)]
+      ];
+    }
+    if (check.status === "not_run" && local.checks?.vm?.status === "stopped" && id !== "clash_connections") {
       evidence = "VM 已停止";
     }
-    const row = detail(id, name, check.status, badgeText[check.status], glance, [
+    const row = detail(id, name, check.status, badgeText[check.status] || "未知", glance, [
       ["实测", evidence], ["预期", expected], ...extra, ["来源", source], ["采样时间", time(local.checked_at)]
     ]);
     row.open = expanded.has(id);
@@ -565,11 +1404,12 @@ function card(id, state, title, subtitle) {
   const node = byId(id);
   node.dataset.status = state;
   node.querySelector("strong").textContent = title;
-  node.querySelector("p").textContent = subtitle;
+  const sub = node.querySelector("p:not(.helper-note)") || node.querySelector("p");
+  if (sub) sub.textContent = subtitle;
 }
 function routeContext(snapshot) {
-  const checks = snapshot.checks;
-  const ids = ["vm", "vm_agent", ...networkIds.filter(id => id !== "clash_connections")];
+  const checks = snapshot.checks || {};
+  const ids = ["vm", "vm_agent", ...networkIds.filter(id => id !== "clash_connections"), "dns_isolation", "ipv6_isolation"];
   const active = checks.clash_connections;
   return {
     basis: JSON.stringify(ids.map(id => {
@@ -577,54 +1417,532 @@ function routeContext(snapshot) {
       return [status, value, pid, fingerprint];
     })),
     observed: active?.fingerprint,
-    known: checks.vm.status === "pass" && ["pass", "not_run"].includes(active?.status) &&
-      ids.every(id => checks[id] && checks[id].status !== "unknown")
+    known: checks.vm?.status === "pass" && ["pass", "not_run"].includes(active?.status) &&
+      networkIds.filter(id => id !== "clash_connections").every(id => checks[id] && checks[id].status !== "unknown")
   };
 }
-function render() {
-  const notice = byId("notice");
-  notice.hidden = !(localError || probeError);
-  notice.textContent = localError ? label(localError) + (local ? "。下面保留上次读取的数据。" : "。") : label(probeError);
-  if (!local) {
-    byId("environment").textContent = localError ? "环境未读取" : "读取环境中";
-    byId("local-time").textContent = localError ? "本地状态未取得" : "正在读取本地状态…";
-    for (const id of ["runtime-checks", "network-checks"]) byId(id).toggleAttribute("data-unavailable", Boolean(localError));
+function currentOpElapsed() {
+  if (activeOperation) {
+    const startedMs = activeOperation.started_at ? Date.parse(activeOperation.started_at) : NaN;
+    const wall = Number.isFinite(startedMs) ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000)) : 0;
+    const server = typeof activeOperation.elapsed_sec === "number" ? Math.max(0, Math.floor(activeOperation.elapsed_sec)) : 0;
+    opFloorElapsed = Math.max(opFloorElapsed, server);
+    return Math.max(opFloorElapsed, wall);
   }
-  refreshButton.disabled = Boolean(busy);
-  refreshButton.textContent = busy === "refresh" ? "正在刷新…" : "刷新状态";
-  probeButton.disabled = Boolean(busy || localError || local?.checks.vm.status !== "pass");
-  probeButton.textContent = busy === "probe" ? "正在采样…" : "检测公网出口";
-  if (local) {
+  if (externalLock) {
+    if (!externalLockSeenAt) externalLockSeenAt = Date.now();
+    return Math.max(0, Math.floor((Date.now() - externalLockSeenAt) / 1000));
+  }
+  return 0;
+}
+function formatEgressRegion(meta) {
+  if (!meta || typeof meta !== "object") return "";
+  return [meta.country, meta.region, meta.city].filter(v => typeof v === "string" && v.trim()).join(" · ");
+}
+function computeTriTimezoneStatus(sample) {
+  const expectedTz = sample.expected?.timezone;
+  const actualTz = sample.actual?.timezone;
+  const guestCheck = local?.checks?.guest_tz;
+  const guestTz = guestCheck?.system_tz;
+  if (!actualTz || !expectedTz) return "缺少出口或预期时区，无法比对";
+  if (!guestTz) {
+    return expectedTz === actualTz
+      ? "预期与出口一致（" + expectedTz + "），客机时区暂未取得"
+      : "预期（" + expectedTz + "）与出口（" + actualTz + "）不一致";
+  }
+  const allNamesEqual = expectedTz === guestTz && expectedTz === actualTz;
+  if (allNamesEqual && guestCheck?.status === "pass") {
+    return "一致（" + expectedTz + "）";
+  }
+  if (allNamesEqual) {
+    return "三方 IANA 时区均为 " + expectedTz + "，但客机内部时区检查存在偏差";
+  }
+  return "不一致（预期 " + expectedTz + " / 客机 " + guestTz + " / 出口 " + actualTz + "）";
+}
+
+function normalizeSignalStatus(sig) {
+  const raw = sig?.status;
+  if (raw === true || raw === "hit" || raw === "matched" || raw === "flagged" || raw === "detected" || raw === "fail") return "hit";
+  if (raw === false || raw === "clear" || raw === "miss" || raw === "none" || raw === "ok" || raw === "pass") return "clear";
+  if (raw === "local_only" || raw === "skipped_local" || raw === "not_sampled_local" || raw === "skipped") return "local_only";
+  return "unknown";
+}
+function signalBadgeInfo(status) {
+  if (status === "hit") return ["命中", "warn"];
+  if (status === "clear") return ["未命中", "pass"];
+  if (status === "local_only") return ["仅本地", "local"];
+  return ["未能采样", "unknown"];
+}
+function normalizeEnvStatus(item) {
+  const raw = typeof item === "string" ? item : (item?.status ?? item?.state ?? item?.result);
+  if (raw === "clear" || raw === "pass" || raw === "ok" || raw === false) return "clear";
+  if (raw === "hit" || raw === "detected" || raw === "fail" || raw === true) return "hit";
+  if (raw === "na" || raw === "not_applicable") return "na";
+  return "unknown";
+}
+function envBadgeInfo(status) {
+  if (status === "clear") return ["正常", "pass"];
+  if (status === "hit") return ["命中", "warn"];
+  if (status === "na") return ["不适用", "local"];
+  return ["未能采样", "unknown"];
+}
+function formatRawSignalValue(sig) {
+  const raw = sig?.raw !== undefined ? sig.raw : sig?.value;
+  if (raw === undefined || raw === null || raw === "") return "—";
+  if (Array.isArray(raw)) return raw.length ? raw.join(", ") : "空列表";
+  if (typeof raw === "object") {
+    try { return JSON.stringify(raw); } catch { return String(raw); }
+  }
+  return String(raw);
+}
+function extractAuditSignals(audit) {
+  if (Array.isArray(audit?.signals)) {
+    return audit.signals.map(s => ({ ...(s || {}), id: s?.id || s?.key || s?.name || "" }));
+  }
+  if (audit?.signals && typeof audit.signals === "object") {
+    return Object.entries(audit.signals).map(([id, s]) => ({ id, ...(s || {}) }));
+  }
+  return [];
+}
+function extractEnvChecksMap(audit) {
+  const raw = audit?.env_checks;
+  const map = new Map();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && (item.id || item.key || item.name)) {
+        map.set(item.id || item.key || item.name, item);
+      }
+    }
+  } else if (raw && typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw)) {
+      map.set(k, v);
+    }
+  }
+  return map;
+}
+function bandLabel(score, band) {
+  if (band === "low" || band === "low_risk" || (typeof score === "number" && score <= 30)) {
+    return ["低风险 0–30", "pass"];
+  }
+  if (band === "medium" || band === "medium_risk" || (typeof score === "number" && score <= 60)) {
+    return ["中风险 31–60", "warn"];
+  }
+  return ["高风险 61–100", "fail"];
+}
+function incompleteReasonText(audit) {
+  const note = audit?.coverage?.note;
+  if (note && Object.hasOwn(text, note)) return text[note];
+  if (audit?.mode === "local") return "仅本地模式未测公网 STUN";
+  return note ? String(note) : "部分项目未能采样";
+}
+
+function renderFirefoxAudit() {
+  const glanceNode = byId("firefox-audit-glance");
+  const badgeNode = byId("firefox-audit-badge");
+  const hintNode = byId("firefox-audit-hint");
+  const resultsNode = byId("firefox-audit-results");
+
+  const vmRunning = !localError && local?.checks?.vm?.status === "pass";
+  const browserActive = local?.checks?.browser?.value === "active";
+  const auditBusy = busy === "firefox-local" || busy === "firefox-stun";
+  const disabled = Boolean(busy || isOpRunning() || !vmRunning);
+
+  firefoxLocalButton.disabled = disabled;
+  firefoxStunButton.disabled = disabled;
+  firefoxLocalButton.textContent = busy === "firefox-local" ? "正在采样（仅本地）…" : "检测客机 Firefox（仅本地）";
+  firefoxStunButton.textContent = busy === "firefox-stun" ? "正在采样（含 STUN）…" : "含公网 STUN 完整采样";
+
+  if (!vmRunning) {
+    hintNode.textContent = local?.checks?.vm?.status === "stopped" ? "请先启动 VM" : "等待 VM 状态就绪";
+  } else if (!browserActive) {
+    hintNode.textContent = canControlVm()
+      ? "点击检测后会先校验公网出口，再在后台启动 Firefox。检测结束后自动关闭。"
+      : "只读面板可检测已打开的 Firefox。从 asvm --dashboard 进入可自动启动。";
+  } else {
+    hintNode.textContent = "客机 Firefox 会话运行中，点击后将在其内部打开一次性检测页";
+  }
+
+  if (auditBusy && !firefoxAudit) {
+    glanceNode.textContent = busy === "firefox-stun" ? "正在进行含公网 STUN 采样…" : "正在进行本地采样…";
+    badgeNode.dataset.status = "unknown";
+    badgeNode.textContent = "采样中";
+    resultsNode.hidden = true;
+    return;
+  }
+
+  if (!firefoxAudit) {
+    glanceNode.textContent = "未采样";
+    badgeNode.dataset.status = "not_run";
+    badgeNode.textContent = "未采样";
+    resultsNode.hidden = true;
+    resultsNode.replaceChildren();
+    return;
+  }
+
+  const audit = firefoxAudit;
+  const isErrorLike = audit.status === "not_run" || audit.status === "error" || (audit.status === "unknown" && !extractAuditSignals(audit).length);
+  if (isErrorLike) {
+    const reason = label(audit.reason || audit.error || "audit_failed");
+    glanceNode.textContent = reason + (audit.checked_at ? " · " + time(audit.checked_at) : "");
+    badgeNode.dataset.status = audit.status === "not_run" ? "not_run" : "unknown";
+    badgeNode.textContent = audit.status === "not_run" ? "未检测" : "未完成";
+    const banner = element("div", reason + (audit.checked_at ? "（" + time(audit.checked_at) + "）" : ""), "audit-banner");
+    banner.dataset.tone = audit.status === "not_run" ? "neutral" : "unknown";
+    resultsNode.hidden = false;
+    resultsNode.replaceChildren(banner);
+    return;
+  }
+
+  const cov = audit.coverage || {};
+  const signals = extractAuditSignals(audit);
+  const measured = typeof cov.measured === "number" ? cov.measured : signals.filter(s => {
+    const st = normalizeSignalStatus(s);
+    return st === "hit" || st === "clear";
+  }).length;
+  const total = typeof cov.total === "number" ? cov.total : (signals.length || 10);
+  const complete = cov.complete === true && typeof audit.score === "number";
+
+  if (audit.stale) {
+    glanceNode.textContent = "已过期 · 待重测 · 上次采样 " + time(audit.checked_at);
+    badgeNode.dataset.status = "warn";
+    badgeNode.textContent = "待重测";
+  } else if (complete) {
+    const [bText] = bandLabel(audit.score, audit.band);
+    const shortBand = bText.split(" ")[0];
+    glanceNode.textContent = measured + "/" + total + " 完成 · 参考分 " + audit.score + "/100（" + shortBand + "） · " + time(audit.checked_at);
+    badgeNode.dataset.status = "info";
+    badgeNode.textContent = "已采样";
+  } else {
+    const shortMode = audit.mode === "local" ? "WebRTC 仅本地" : incompleteReasonText(audit);
+    glanceNode.textContent = measured + "/" + total + " 完成 · " + shortMode + " · " + time(audit.checked_at);
+    badgeNode.dataset.status = "info";
+    badgeNode.textContent = "已采样";
+  }
+
+  const children = [];
+  if (audit.stale) {
+    const staleBanner = element("div", "客机运行状态或 Firefox 会话已变化，以下为上次采样结果（已过期 · 待重测）。", "audit-banner");
+    staleBanner.dataset.tone = "warn";
+    children.push(staleBanner);
+  }
+
+  const overview = element("div", "", "audit-overview");
+  const scoreBlock = element("div", "", "audit-score-block");
+  if (complete) {
+    scoreBlock.append(element("span", audit.score + " / 100", "audit-score"));
+    const [bLabel, bTone] = bandLabel(audit.score, audit.band);
+    const bandPill = element("span", bLabel, "pill");
+    bandPill.dataset.tone = bTone;
+    scoreBlock.append(bandPill);
+  } else {
+    scoreBlock.append(element("span", "未计算完整总分", "audit-score-muted"));
+    const reasonPill = element("span", incompleteReasonText(audit), "pill");
+    reasonPill.dataset.tone = audit.mode === "local" ? "local" : "warn";
+    scoreBlock.append(reasonPill);
+  }
+
+  const metaTags = element("div", "", "audit-meta-tags");
+  metaTags.append(
+    element("span", measured + "/" + total + " 完成", "pill"),
+    element("span", audit.mode === "stun" ? "含公网 STUN" : "仅本地模式", "pill")
+  );
+  if (complete && cov.note === "complete_udp_blocked") {
+    const udpPill = element("span", "UDP 已阻断 · 无 IP 暴露", "pill");
+    udpPill.dataset.tone = "pass";
+    udpPill.title = label("complete_udp_blocked");
+    metaTags.append(udpPill);
+  }
+  const expectedTz = audit.expected_tz || local?.checks?.guest_tz?.expected_tz;
+  const tzSignal = signals.find(s => ["timezone", "tz", "system-timezone", "system_timezone"].includes(s.id));
+  const browserTz = audit.browser_tz || (typeof tzSignal?.raw === "string" ? tzSignal.raw : "");
+  const hasTzBool = typeof audit.tz_matches_expected === "boolean";
+  if (hasTzBool || (expectedTz && browserTz)) {
+    const tzMatched = hasTzBool ? audit.tz_matches_expected : (browserTz === expectedTz);
+    const tzText = tzMatched
+      ? "浏览器时区一致" + (browserTz ? " (" + browserTz + ")" : expectedTz ? " (" + expectedTz + ")" : "")
+      : "浏览器时区不符" + (browserTz && expectedTz ? " (" + browserTz + " != " + expectedTz + ")" : browserTz ? " (" + browserTz + ")" : "");
+    const tzTag = element("span", tzText, "pill");
+    tzTag.dataset.tone = tzMatched ? "pass" : "warn";
+    metaTags.append(tzTag);
+  }
+  if (audit.checked_at) {
+    metaTags.append(element("span", "采样 " + time(audit.checked_at), ""));
+  }
+  overview.append(scoreBlock, metaTags);
+  children.push(overview);
+
+  if (signals.length) {
+    const sigSection = element("div", "");
+    sigSection.append(element("h3", "加权环境信号（" + signals.length + " 项）", "audit-section-title"));
+    const sigList = element("div", "", "audit-signals");
+    for (const sig of signals) {
+      const row = element("div", "", "signal-row");
+      const nameWrap = element("div", "", "signal-name");
+      const title = sig.label_zh || sig.label || signalLabels[sig.id] || sig.name || sig.id || "信号";
+      nameWrap.append(element("span", title, ""));
+      if (["timezone", "tz", "system-timezone", "system_timezone"].includes(sig.id)) {
+        nameWrap.append(element("span", "Claude 实测", "tag-claude"));
+      }
+      const weightVal = typeof sig.weight === "number" ? "权重 " + sig.weight : "权重 —";
+      const weightNode = element("span", weightVal, "signal-weight");
+      const rawNode = element("span", formatRawSignalValue(sig), "signal-raw");
+      const st = normalizeSignalStatus(sig);
+      const contribVal = sig.contribution !== undefined ? sig.contribution : sig.points;
+      let contribText = "—";
+      if ((st === "hit" || st === "clear") && typeof contribVal === "number") {
+        contribText = contribVal > 0 ? "+" + contribVal : "0";
+      }
+      const contribNode = element("span", contribText, "signal-contrib");
+      const [pillText, pillTone] = signalBadgeInfo(st);
+      const pill = element("span", pillText, "pill");
+      pill.dataset.tone = pillTone;
+      row.append(nameWrap, weightNode, rawNode, contribNode, pill);
+      sigList.append(row);
+    }
+    sigSection.append(sigList);
+    children.push(sigSection);
+  }
+
+  const envMap = extractEnvChecksMap(audit);
+  const envSection = element("div", "");
+  envSection.append(element("h3", "自动化特征检查（不计入总分）", "audit-section-title"));
+  const envGrid = element("div", "", "audit-env-grid");
+  for (const [key, title] of envCheckMeta) {
+    const item = envMap.get(key);
+    const st = normalizeEnvStatus(item);
+    const [pillText, pillTone] = envBadgeInfo(st);
+    const cell = element("div", "", "audit-env-item");
+    const metaBox = element("div", "", "audit-env-meta");
+    metaBox.append(element("div", title, "audit-env-name"));
+    const detailVal = item && typeof item === "object" ? (item.raw ?? item.detail ?? item.value ?? "") : "";
+    if (detailVal !== "" && detailVal !== null && detailVal !== undefined) {
+      metaBox.append(element("div", String(detailVal), "audit-env-detail"));
+    }
+    const pill = element("span", pillText, "pill");
+    pill.dataset.tone = pillTone;
+    cell.append(metaBox, pill);
+    envGrid.append(cell);
+  }
+  envSection.append(envGrid);
+  children.push(envSection);
+
+  const dev = audit.device || {};
+  const screenStr = [dev.screen, dev.dpr !== undefined && dev.dpr !== null ? "DPR " + dev.dpr : ""].filter(Boolean).join(" · ");
+  const rendererParts = [];
+  if (dev.renderer_class) rendererParts.push(label(dev.renderer_class));
+  if (dev.webgl_renderer) rendererParts.push(dev.webgl_renderer);
+  const devSection = element("div", "");
+  devSection.append(element("h3", "浏览器与图形设备观察", "audit-section-title"));
+  const devDl = element("dl", "", "audit-device-dl");
+  devDl.append(
+    element("dt", "平台"), element("dd", dev.platform || "—", "mono"),
+    element("dt", "屏幕与像素比"), element("dd", screenStr || "—", "mono"),
+    element("dt", "图形渲染器"), element("dd", rendererParts.join(" · ") || "—", "mono")
+  );
+  devSection.append(devDl);
+  children.push(devSection);
+
+  resultsNode.hidden = false;
+  resultsNode.replaceChildren(...children);
+}
+
+function renderModeBadge() {
+  const modeBadge = byId("mode-badge");
+  const serverWritable = isServerWritable();
+  if (!serverWritable) {
+    modeBadge.hidden = false;
+    modeBadge.textContent = "源码预览 · 只读";
+    modeBadge.dataset.tone = "neutral";
+  } else if (!writeCredential) {
+    modeBadge.hidden = false;
+    modeBadge.textContent = "只读视图（缺少控制凭证）";
+    modeBadge.dataset.tone = "warn";
+  } else {
+    modeBadge.hidden = true;
+    modeBadge.textContent = "";
+    delete modeBadge.dataset.tone;
+  }
+}
+
+function renderOpNotice() {
+  const box = byId("op-notice");
+  if (!opError) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const actionLabel = opError.action === "vm_stop" ? "停止 VM" : "启动 VM";
+  const reasonLabel = label(opError.code || "collector_unavailable");
+  const head = element("div", "", "op-notice-head");
+  head.append(element("span", actionLabel + " 操作报错：" + reasonLabel, "op-notice-title"));
+  const closeBtn = element("button", "关闭", "button link-quiet");
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", () => {
+    opError = null;
+    renderOpNotice();
+  });
+  head.append(closeBtn);
+
+  const nodes = [head];
+  if (localError) {
+    nodes.push(element("p", "复查状态失败（" + label(localError) + "），下方保留的可能是操作前状态。", "op-notice-sub"));
+  } else if (local?.checks) {
     const c = local.checks;
-    byId("environment").textContent = local.environment;
-    byId("local-time").textContent = (localError ? "上次刷新 " : "本地刷新 ") + time(local.checked_at);
-    const browser = byId("firefox");
-    browser.hidden = false;
-    browser.textContent = "· Firefox " + (c.browser.status === "not_run" ? "未启动" : label(c.browser.value));
-    const runtime = [c.vm, c.vm_agent, c.orca, c["orca-serve.service"], c.orca_usage].map(check => check.status);
+    const summaryLine = [
+      "Lima 虚拟机 " + label(c.vm?.value),
+      "VM LaunchAgent " + label(c.vm_agent?.value),
+      "反向隧道进程 " + label(c.tunnel_agent?.value),
+      "客机隧道端口 " + label(c.tunnel_listener?.value)
+    ].join(" · ");
+    nodes.push(element("p", "下方为复查后的实际状态：" + summaryLine, "op-notice-sub"));
+  } else {
+    nodes.push(element("p", "操作报错，请检查下方复查后的实际状态。", "op-notice-sub"));
+  }
+  box.hidden = false;
+  box.replaceChildren(...nodes);
+}
+
+function renderRuntimeCard() {
+  const runningOp = isOpRunning();
+  const controlAllowed = canControlVm();
+  const helper = byId("vm-helper");
+  const vmStopped = !localError && local?.checks?.vm?.status === "stopped";
+  const canShowButton = controlAllowed && (Boolean(local) || Boolean(localError) || runningOp);
+
+  if (canShowButton) {
+    vmActionButton.hidden = false;
+    if (vmStopped && !runningOp) {
+      vmActionButton.className = "button primary";
+      vmActionButton.textContent = opSubmitting ? "正在提交…" : "启动 VM";
+    } else {
+      vmActionButton.className = "button danger-outline";
+      vmActionButton.textContent = opSubmitting ? "正在提交…" : "停止 VM";
+    }
+    vmActionButton.disabled = Boolean(opSubmitting || runningOp || busy);
+  } else {
+    vmActionButton.hidden = true;
+    vmActionButton.disabled = true;
+  }
+
+  if (runningOp) {
+    const elapsed = currentOpElapsed();
+    const action = activeOperation?.action;
+    let progressText;
+    if (action === "vm_start") {
+      progressText = elapsed > 95
+        ? "耗时较长，仍在等待完成… 已用 " + elapsed + "s"
+        : "正在启动 VM 与隧道… 已用 " + elapsed + "s";
+    } else if (action === "vm_stop") {
+      progressText = elapsed > 40
+        ? "耗时较长，仍在等待完成… 已用 " + elapsed + "s"
+        : "正在切断隧道并停止 VM… 已用 " + elapsed + "s";
+    } else {
+      progressText = "外部进程正在启停 VM… 已用 " + elapsed + "s";
+    }
+    helper.hidden = false;
+    helper.dataset.active = "true";
+    helper.textContent = progressText;
+  } else if (controlAllowed && vmStopped) {
+    helper.hidden = false;
+    delete helper.dataset.active;
+    helper.textContent = "会一并启动反向隧道";
+  } else {
+    helper.hidden = true;
+    delete helper.dataset.active;
+    helper.textContent = "";
+  }
+
+  if (runningOp) {
+    const opTitle = activeOperation?.action === "vm_start"
+      ? "正在启动"
+      : activeOperation?.action === "vm_stop"
+        ? "正在停止"
+        : "操作进行中";
+    const prevSub = local?.checks
+      ? label(local.checks.vm?.value) + " · Orca " + label(local.checks.orca?.value)
+      : "正在等待操作完成";
+    card("runtime-card", "unknown", opTitle, prevSub);
+  } else if (local) {
+    const c = local.checks || {};
+    const runtime = [c.vm, c.vm_agent, c.orca, c["orca-serve.service"], c.orca_usage].map(item => item?.status || "unknown");
     const runtimeGood = runtime.every(state => state === "pass");
-    const stopped = c.vm.status === "stopped";
+    const stopped = c.vm?.status === "stopped";
     const runtimeState = localError ? "unknown" : stopped ? "stopped" : runtimeGood ? "pass" :
       runtime.includes("fail") ? "fail" : "unknown";
     const runtimeTitle = {pass: "可用", fail: "有异常", stopped: "VM 已停止", unknown: "待确认"};
     card("runtime-card", runtimeState, runtimeTitle[runtimeState],
-      label(c.vm.value) + " · Orca " + label(c.orca.value));
+      label(c.vm?.value) + " · Orca " + label(c.orca?.value));
+  } else if (localError) {
+    card("runtime-card", "unknown", "待确认", "本地状态未取得，可尝试紧急停止 VM");
+  }
 
-    const checked = networkIds.map(id => c[id].status);
+  if (confirmingStop && controlAllowed && !runningOp && !vmStopped) {
+    const envLabel = local?.environment || "当前环境";
+    byId("stop-confirm-text").textContent =
+      "将先切断反向隧道，并中断当前 VM（" + envLabel + "）内的 Orca 与 Firefox 会话。";
+    stopConfirmBar.hidden = false;
+    confirmStopButton.disabled = Boolean(opSubmitting);
+    cancelStopButton.disabled = Boolean(opSubmitting);
+  } else {
+    stopConfirmBar.hidden = true;
+  }
+}
+
+function render() {
+  renderModeBadge();
+  const notice = byId("notice");
+  notice.hidden = !(localError || probeError);
+  notice.textContent = localError
+    ? label(localError) + (local ? "。下面保留上次读取的数据。" : "。")
+    : label(probeError);
+  renderOpNotice();
+
+  if (!local) {
+    byId("environment").textContent = localError ? "环境未读取" : "读取环境中";
+    byId("local-time").textContent = localError ? "本地状态未取得" : "正在读取本地状态…";
+    if (localError) {
+      card("isolation-card", "unknown", "待确认", "本地状态未取得");
+    }
+    for (const id of ["runtime-checks", "network-checks", "guest-checks"]) {
+      byId(id).toggleAttribute("data-unavailable", Boolean(localError));
+    }
+  }
+
+  const opRunning = isOpRunning();
+  refreshButton.disabled = Boolean(busy);
+  refreshButton.textContent = busy === "refresh" ? "正在刷新…" : "刷新状态";
+  probeButton.disabled = Boolean(busy || opRunning || localError || local?.checks?.vm?.status !== "pass");
+  probeButton.textContent = busy === "probe" ? "正在采样…" : "检测公网出口";
+
+  renderRuntimeCard();
+
+  if (local) {
+    const c = local.checks || {};
+    byId("environment").textContent = local.environment || "未知环境";
+    byId("local-time").textContent = (localError ? "上次刷新 " : "本地刷新 ") + time(local.checked_at);
+    const browser = byId("firefox");
+    browser.hidden = false;
+    const browserCheck = c.browser || {status: "unknown"};
+    browser.textContent = "· Firefox " + (browserCheck.status === "not_run" ? "未启动" : label(browserCheck.value));
+
+    const stopped = c.vm?.status === "stopped";
+    const checked = isolationIds.map(id => c[id]?.status || "unknown");
     const networkState = localError ? "unknown" : checked.includes("fail") ? "fail" :
       checked.includes("unknown") ? "unknown" : stopped ? "not_run" : "pass";
     const networkTitle = {pass: "规则符合", fail: "有异常", unknown: "待确认", not_run: "客机未检测"};
-    const traffic = c.clash_connections.value;
-    const firstFailure = networkIds.find(id => c[id].status === "fail");
-    const firstUnknown = networkIds.find(id => c[id].status === "unknown");
+    const traffic = c.clash_connections?.value;
+    const firstFailure = isolationIds.find(id => c[id]?.status === "fail");
+    const firstUnknown = isolationIds.find(id => c[id]?.status === "unknown");
     const networkDescription = firstFailure ? labels[firstFailure][0] + "未通过" :
       firstUnknown ? labels[firstUnknown][0] + "待确认" :
       traffic > 0 ? "已观测 " + traffic + " 条 VDS 连接" :
-      c.clash_connections.status === "not_run" ? "当前无 VDS 连接可供观测" : "链路待确认";
+      c.clash_connections?.status === "not_run" ? "当前无 VDS 连接可供观测" : "链路待确认";
     card("isolation-card", networkState, networkTitle[networkState], networkDescription);
     renderChecks("runtime-checks", runtimeIds);
     renderChecks("network-checks", networkIds);
+    renderChecks("guest-checks", guestIds);
   }
+
   const sample = byId("sample");
   sample.hidden = !lastSample;
   if (lastSample) {
@@ -632,76 +1950,462 @@ function render() {
     const title = {pass: "出口符合", fail: "出口不匹配", unknown: "采样失败", not_run: "未采样", warn: "待重测"};
     const result = lastSample.reason === "matched" ? "IP 和时区符合预期" : label(lastSample.reason);
     const summary = lastSample.stale ? "上次采样 " + time(lastSample.checked_at) :
-      lastSample.actual?.ip ? lastSample.actual.ip + " · " + lastSample.actual.timezone : result;
-    card("egress-card", state, title[state], summary);
+      lastSample.actual?.ip ? lastSample.actual.ip + " · " + (lastSample.actual.timezone || "—") : result;
+    card("egress-card", state, title[state] || "待确认", summary);
+
+    const regionText = formatEgressRegion(lastSample.meta);
+    const orgText = typeof lastSample.meta?.org === "string" ? lastSample.meta.org.trim() : "";
+    const purityText = lastSample.purity?.status === "not_evaluated" || !lastSample.purity?.status
+      ? "未评估（未配置信誉源）"
+      : label(lastSample.purity.status);
+    const triTzText = computeTriTimezoneStatus(lastSample);
+
+    const sampleFields = [
+      ["结论", lastSample.stale ? "上次结果 · 待重测" : result, "span-all lead"],
+      ["实测 IP", lastSample.actual?.ip || "—", "mono pair-left"],
+      ["预期 IP", lastSample.expected?.ip || "—", "mono"],
+      ["实测出口时区", lastSample.actual?.timezone || "—", "mono pair-left"],
+      ["预期出口时区", lastSample.expected?.timezone || "—", "mono"]
+    ];
+    if (regionText && orgText) {
+      sampleFields.push(["地区", regionText, "pair-left"], ["网络归属 (ASN/Org)", orgText, "mono"]);
+    } else if (regionText) {
+      sampleFields.push(["地区", regionText, "span-all"]);
+    } else if (orgText) {
+      sampleFields.push(["网络归属 (ASN/Org)", orgText, "span-all mono"]);
+    }
+    sampleFields.push(
+      ["三方时区一致", triTzText, "span-all"],
+      ["IP 纯净度", purityText, "span-all"],
+      ["来源", lastSample.status === "not_run" ? "Lima 运行状态" : "客机 reviewer · ipinfo.io", "span-all"],
+      ["采样时间", time(lastSample.checked_at), "span-all"]
+    );
+
     const oldOpen = sample.querySelector("details")?.open;
-    const row = detail("egress", "公网出口采样", state, badgeText[state], "", [
-      ["结论", lastSample.stale ? "上次结果 · 待重测" : result],
-      ["实测 IP", lastSample.actual?.ip || "—"], ["预期 IP", lastSample.expected?.ip || "—"],
-      ["实测出口时区", lastSample.actual?.timezone || "—"], ["预期出口时区", lastSample.expected?.timezone || "—"],
-      ["来源", lastSample.status === "not_run" ? "Lima 运行状态" : "客机 reviewer · ipinfo.io"],
-      ["采样时间", time(lastSample.checked_at)]
-    ]);
+    const row = detail("egress", "公网出口采样", state, badgeText[state] || "未知", "", sampleFields);
     row.open = oldOpen === undefined ? true : oldOpen;
     sample.replaceChildren(row);
   }
+
+  renderFirefoxAudit();
 }
-async function request(path) {
-  const response = await fetch(path, {method: "POST", headers: {"X-Panel-Nonce": nonce}});
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error);
+
+async function request(path, extraHeaders = {}) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {"X-Panel-Nonce": nonce, ...extraHeaders}
+  });
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    throw Object.assign(new Error("collector_unavailable"), {status: response.status, payload: null});
+  }
+  if (!response.ok) {
+    throw Object.assign(new Error(data?.error || "collector_unavailable"), {status: response.status, payload: data});
+  }
   return data;
 }
-async function refresh() {
-  if (busy) return;
-  busy = "refresh";
-  if (!local) localError = "";
-  probeError = "";
-  render();
-  try {
-    const next = await request("/api/status");
-    const current = routeContext(next);
-    if (lastSample) {
-      const previous = lastSample.context;
-      if (!current.known || current.basis !== previous.basis ||
-          (current.observed && previous.observed && current.observed !== previous.observed)) {
-        lastSample.stale = true;
-      } else if (current.observed) {
-        previous.observed = current.observed;
-      }
-    }
-    local = next;
-    localError = "";
-  } catch (error) {
-    localError = Object.hasOwn(text, error.message) ? error.message : "collector_unavailable";
+
+function updateGeneration(nextGen) {
+  if (typeof nextGen !== "number" || !Number.isFinite(nextGen)) return false;
+  if (panelGeneration === null) {
+    panelGeneration = nextGen;
+    return false;
+  }
+  if (nextGen <= panelGeneration) return false;
+  panelGeneration = nextGen;
+  if (lastSample) lastSample.stale = true;
+  if (firefoxAudit) firefoxAudit.stale = true;
+  return true;
+}
+
+function handleOperationInProgress(payload) {
+  updateGeneration(payload?.generation);
+  if (payload?.stale === true) {
     if (lastSample) lastSample.stale = true;
-  } finally {
-    busy = "";
+    if (firefoxAudit) firefoxAudit.stale = true;
+  }
+  const opRunningNow = Boolean(payload?.operation?.state === "running" || payload?.external_lock);
+  if (opRunningNow) {
+    probeError = "operation_in_progress";
+    activeOperation = payload?.operation || activeOperation;
+    externalLock = Boolean(payload?.external_lock);
+    if (externalLock && !externalLockSeenAt) externalLockSeenAt = Date.now();
+    startOpMonitoring();
+  } else if (payload?.stale === true) {
+    probeError = "stale_due_to_lifecycle";
+    pendingRefreshAfterOp = true;
+    pendingPreserveProbeError = true;
+  } else {
+    probeError = "operation_in_progress";
+    pendingRefreshAfterOp = true;
+  }
+}
+
+function stopOpTimers() {
+  if (opPollTimer) {
+    clearTimeout(opPollTimer);
+    opPollTimer = null;
+  }
+  if (opTickTimer) {
+    clearInterval(opTickTimer);
+    opTickTimer = null;
+  }
+}
+
+function startOpMonitoring() {
+  if (!opTickTimer) {
+    opTickTimer = setInterval(() => {
+      if (isOpRunning()) renderRuntimeCard();
+    }, 1000);
+  }
+  if (!opPollTimer) {
+    opPollTimer = setTimeout(pollOperation, 1500);
+  }
+}
+
+async function pollOperation() {
+  opPollTimer = null;
+  if (!isOpRunning()) {
+    stopOpTimers();
+    return;
+  }
+  try {
+    const data = await request("/api/operation");
+    opPollFailures = 0;
+    updateGeneration(data.generation);
+    const op = data.operation || null;
+    const ext = Boolean(data.external_lock);
+    if (op?.state === "running" || ext) {
+      activeOperation = op;
+      externalLock = ext;
+      if (ext && !externalLockSeenAt) externalLockSeenAt = Date.now();
+      render();
+      opPollTimer = setTimeout(pollOperation, 1500);
+      return;
+    }
+
+    stopOpTimers();
+    activeOperation = null;
+    externalLock = false;
+    externalLockSeenAt = 0;
+    opFloorElapsed = 0;
+    if (lastSample) lastSample.stale = true;
+    if (firefoxAudit) firefoxAudit.stale = true;
+    if (op && op.state === "failed") {
+      opError = {
+        code: op.error || (op.action === "vm_stop" ? "stop_failed" : "start_failed"),
+        action: op.action,
+        finished_at: op.finished_at
+      };
+    } else if (op && op.state === "succeeded") {
+      opError = null;
+    }
+    await refresh({forceAfterOp: true});
+  } catch {
+    opPollFailures += 1;
+    if (opPollFailures < 5 && isOpRunning()) {
+      opPollTimer = setTimeout(pollOperation, 2000);
+      return;
+    }
+    stopOpTimers();
+    const failedAction = activeOperation?.action || "vm_start";
+    activeOperation = null;
+    externalLock = false;
+    externalLockSeenAt = 0;
+    opFloorElapsed = 0;
+    opError = {code: "op_poll_lost", action: failedAction};
     render();
   }
 }
+
+async function startVmOperation(action) {
+  if (!canControlVm() || isOpRunning() || busy || opSubmitting) return;
+  confirmingStop = false;
+  opError = null;
+  probeError = "";
+  opSubmitting = true;
+  render();
+
+  const endpoint = action === "vm_stop" ? "/api/vm/stop" : "/api/vm/start";
+  try {
+    const data = await request(endpoint, {"X-Panel-Write-Token": writeCredential});
+    updateGeneration(data.generation);
+    if (data.operation?.state === "running" || data.external_lock) {
+      activeOperation = data.operation || null;
+      externalLock = Boolean(data.external_lock);
+      externalLockSeenAt = externalLock ? Date.now() : 0;
+      opFloorElapsed = 0;
+      opPollFailures = 0;
+      startOpMonitoring();
+    } else {
+      if (lastSample) lastSample.stale = true;
+      if (firefoxAudit) firefoxAudit.stale = true;
+      if (data.operation?.state === "failed") {
+        opError = {code: data.operation.error || (action === "vm_stop" ? "stop_failed" : "start_failed"), action};
+      }
+      await refresh({forceAfterOp: true});
+    }
+  } catch (error) {
+    const payload = error.payload;
+    if (error.status === 409 && payload?.error === "operation_in_progress") {
+      updateGeneration(payload.generation);
+      if (payload?.operation?.state === "running" || payload?.external_lock) {
+        activeOperation = payload.operation || null;
+        externalLock = Boolean(payload.external_lock);
+        externalLockSeenAt = externalLock ? Date.now() : 0;
+        opFloorElapsed = 0;
+        opPollFailures = 0;
+        startOpMonitoring();
+      } else {
+        pendingRefreshAfterOp = true;
+      }
+    } else {
+      if (payload?.error === "write_forbidden") {
+        writeCredential = "";
+        try { sessionStorage.removeItem(WRITE_STORAGE_KEY); } catch {}
+      }
+      const code = Object.hasOwn(text, error.message)
+        ? error.message
+        : (action === "vm_stop" ? "stop_failed" : "start_failed");
+      opError = {code, action};
+    }
+  } finally {
+    opSubmitting = false;
+    render();
+    if (pendingRefreshAfterOp && !busy) {
+      pendingRefreshAfterOp = false;
+      const preserve = pendingPreserveProbeError;
+      pendingPreserveProbeError = false;
+      refresh({forceAfterOp: true, preserveProbeError: preserve});
+    }
+  }
+}
+
+async function refresh({forceAfterOp = false, staleRetries = 0, preserveProbeError = false} = {}) {
+  if (busy) {
+    if (forceAfterOp) {
+      pendingRefreshAfterOp = true;
+      if (preserveProbeError) pendingPreserveProbeError = true;
+    }
+    return;
+  }
+  const prevGen = panelGeneration;
+  let retryStaleCount = null;
+  busy = "refresh";
+  if (!local) localError = "";
+  if (!preserveProbeError) probeError = "";
+  render();
+  try {
+    const next = await request("/api/status");
+    const sampleGen = next.panel?.generation;
+    const curGen = next.panel?.current_generation ?? sampleGen;
+    const isStale = next.stale === true ||
+      (typeof sampleGen === "number" && prevGen !== null && sampleGen < prevGen) ||
+      (typeof sampleGen === "number" && panelGeneration !== null && sampleGen < panelGeneration);
+
+    updateGeneration(curGen);
+
+    if (next.operation?.state === "running" || next.external_lock) {
+      activeOperation = next.operation || null;
+      externalLock = Boolean(next.external_lock);
+      if (externalLock && !externalLockSeenAt) externalLockSeenAt = Date.now();
+      confirmingStop = false;
+      opPollFailures = 0;
+      startOpMonitoring();
+    }
+
+    if (isStale) {
+      if (lastSample) lastSample.stale = true;
+      if (firefoxAudit) firefoxAudit.stale = true;
+      if (!isOpRunning()) {
+        if (staleRetries < 2) {
+          retryStaleCount = staleRetries + 1;
+        } else {
+          localError = "stale_snapshot";
+        }
+      }
+    } else {
+      const current = routeContext(next);
+      if (lastSample) {
+        const previous = lastSample.context;
+        if (!current.known || current.basis !== previous.basis ||
+            (current.observed && previous.observed && current.observed !== previous.observed)) {
+          lastSample.stale = true;
+        } else if (current.observed) {
+          previous.observed = current.observed;
+        }
+      }
+      if (firefoxAudit) {
+        const nextVmPass = next.checks?.vm?.status === "pass";
+        const nextBrowserActive = next.checks?.browser?.value === "active";
+        const nextInv = next.checks?.browser?.invocation_id || null;
+        const prevInv = firefoxAudit.invocation_id || null;
+        const sessionChanged = firefoxAudit.temporary_session
+          ? next.checks?.browser?.value !== "inactive"
+          : !nextBrowserActive || (prevInv && nextInv !== prevInv);
+        if (!nextVmPass || sessionChanged) {
+          firefoxAudit.stale = true;
+        }
+      }
+      local = next;
+      localError = "";
+      if (next.checks?.vm?.status === "stopped") confirmingStop = false;
+    }
+  } catch (error) {
+    localError = Object.hasOwn(text, error.message) ? error.message : "collector_unavailable";
+    if (lastSample) lastSample.stale = true;
+    if (firefoxAudit) firefoxAudit.stale = true;
+  } finally {
+    busy = "";
+    render();
+    if (pendingRefreshAfterOp) {
+      pendingRefreshAfterOp = false;
+      const preserve = pendingPreserveProbeError;
+      pendingPreserveProbeError = false;
+      refresh({forceAfterOp: true, preserveProbeError: preserve});
+    } else if (retryStaleCount !== null) {
+      refresh({staleRetries: retryStaleCount, preserveProbeError});
+    }
+  }
+}
+
 async function probe() {
-  if (busy || localError || local?.checks.vm.status !== "pass") return;
+  if (busy || isOpRunning() || localError || local?.checks?.vm?.status !== "pass") return;
+  const startGen = panelGeneration;
   busy = "probe";
   probeError = "";
   render();
   try {
-    lastSample = await request("/api/egress");
+    const result = await request("/api/egress");
+    if (typeof result.generation === "number" && startGen !== null && result.generation !== startGen) {
+      updateGeneration(result.generation);
+      return;
+    }
+    if (startGen !== null && panelGeneration !== startGen) return;
+    if (typeof result.generation === "number") updateGeneration(result.generation);
+    lastSample = result;
     lastSample.context = routeContext(local);
   } catch (error) {
-    if (error.message === "busy") {
+    if (error.status === 409 && error.payload?.error === "operation_in_progress") {
+      handleOperationInProgress(error.payload);
+    } else if (startGen !== null && panelGeneration !== startGen) {
+      return;
+    } else if (error.message === "busy") {
       probeError = "busy";
     } else {
-      lastSample = {status: "unknown", checked_at: new Date().toISOString(), context: routeContext(local),
-        reason: Object.hasOwn(text, error.message) ? error.message : "collector_unavailable"};
+      lastSample = {
+        status: "unknown",
+        checked_at: new Date().toISOString(),
+        context: routeContext(local),
+        reason: Object.hasOwn(text, error.message) ? error.message : "collector_unavailable"
+      };
     }
   } finally {
     busy = "";
     render();
+    if (pendingRefreshAfterOp) {
+      pendingRefreshAfterOp = false;
+      const preserve = pendingPreserveProbeError;
+      pendingPreserveProbeError = false;
+      refresh({forceAfterOp: true, preserveProbeError: preserve});
+    }
   }
 }
-refreshButton.addEventListener("click", refresh);
+
+async function runFirefoxAudit(mode) {
+  if (busy || isOpRunning() || localError || local?.checks?.vm?.status !== "pass") return;
+  const startGen = panelGeneration;
+  const startInv = local?.checks?.browser?.invocation_id || null;
+  busy = mode === "stun" ? "firefox-stun" : "firefox-local";
+  probeError = "";
+  render();
+  const endpoint = mode === "stun" ? "/api/firefox-audit-stun" : "/api/firefox-audit";
+  try {
+    const result = await request(endpoint, canControlVm() ? {"X-Panel-Write-Token": writeCredential} : {});
+    if (typeof result.generation === "number" && startGen !== null && result.generation !== startGen) {
+      updateGeneration(result.generation);
+      return;
+    }
+    if (startGen !== null && panelGeneration !== startGen) return;
+    if (typeof result.generation === "number") updateGeneration(result.generation);
+    if (local?.checks) {
+      if (result.status === "ok" && !result.temporary_session) {
+        local.checks.browser = {
+          ...(local.checks.browser || {}),
+          status: "info",
+          value: "active",
+          ...(result.invocation_id ? {invocation_id: result.invocation_id} : {})
+        };
+      } else if (result.temporary_session || (result.status === "not_run" && result.reason === "browser_not_running")) {
+        const nextBrowser = {...(local.checks.browser || {}), status: "info", value: "inactive"};
+        delete nextBrowser.invocation_id;
+        local.checks.browser = nextBrowser;
+      }
+    }
+    firefoxAudit = {
+      ...result,
+      mode: result.mode || mode,
+      checked_at: result.checked_at || new Date().toISOString(),
+      invocation_id: result.invocation_id || startInv,
+      stale: false
+    };
+  } catch (error) {
+    if (error.status === 409 && error.payload?.error === "operation_in_progress") {
+      handleOperationInProgress(error.payload);
+    } else if (startGen !== null && panelGeneration !== startGen) {
+      return;
+    } else if (error.message === "busy") {
+      probeError = "busy";
+    } else {
+      firefoxAudit = {
+        status: "error",
+        mode,
+        checked_at: new Date().toISOString(),
+        reason: Object.hasOwn(text, error.message) ? error.message : "audit_failed"
+      };
+    }
+  } finally {
+    busy = "";
+    render();
+    if (pendingRefreshAfterOp) {
+      pendingRefreshAfterOp = false;
+      const preserve = pendingPreserveProbeError;
+      pendingPreserveProbeError = false;
+      refresh({forceAfterOp: true, preserveProbeError: preserve});
+    }
+  }
+}
+
+vmActionButton.addEventListener("click", () => {
+  if (!canControlVm() || isOpRunning() || busy || opSubmitting) return;
+  const vmStopped = !localError && local?.checks?.vm?.status === "stopped";
+  if (vmStopped) {
+    startVmOperation("vm_start");
+  } else {
+    confirmingStop = true;
+    render();
+    cancelStopButton.focus();
+  }
+});
+confirmStopButton.addEventListener("click", () => startVmOperation("vm_stop"));
+cancelStopButton.addEventListener("click", () => {
+  confirmingStop = false;
+  render();
+  if (!vmActionButton.hidden) vmActionButton.focus();
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && confirmingStop && !opSubmitting) {
+    confirmingStop = false;
+    render();
+    if (!vmActionButton.hidden) vmActionButton.focus();
+  }
+});
+refreshButton.addEventListener("click", () => refresh());
 probeButton.addEventListener("click", probe);
+firefoxLocalButton.addEventListener("click", () => runFirefoxAudit("local"));
+firefoxStunButton.addEventListener("click", () => runFirefoxAudit("stun"));
 refresh();
 </script>
 </body>

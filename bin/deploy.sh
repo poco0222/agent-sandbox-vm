@@ -102,6 +102,14 @@ trap 'rm -rf "$tmpdir"' EXIT
 sh -n "$repo_root/host/ctl.sh"
 sh -n "$repo_root/host/proxy-tunnel.sh"
 sh -n "$repo_root/host/open-claude-browser.sh"
+/usr/bin/python3 -I - "$repo_root/host/status-panel.py" "$tmpdir/status-panel.pyc" \
+  "$repo_root/host/guest-firefox-audit.py" "$tmpdir/guest-firefox-audit.pyc" <<'PY'
+import py_compile
+import sys
+
+py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)
+py_compile.compile(sys.argv[3], cfile=sys.argv[4], doraise=True)
+PY
 if [ -n "$asvm_path" ]; then
   /usr/bin/python3 -I - "$repo_root/templates/asvm.sh.tmpl" "$tmpdir/asvm" "$STATE_DIR/ctl.sh" <<'PY'
 from pathlib import Path
@@ -468,6 +476,7 @@ sync_file "$env_file" "$STATE_DIR/env.sh" 0600 host
 sync_file "$repo_root/host/open-claude-browser.sh" "$STATE_DIR/open-claude-browser.sh" 0700 host
 sync_file "$repo_root/host/status-panel.py" "$STATE_DIR/status-panel.py" 0600 host
 sync_file "$repo_root/host/status-panel.html" "$STATE_DIR/status-panel.html" 0600 host
+sync_file "$repo_root/host/guest-firefox-audit.py" "$STATE_DIR/guest-firefox-audit.py" 0600 host
 if [ -n "$asvm_path" ]; then
   sync_file "$tmpdir/asvm" "$asvm_path" 0700 host
 fi

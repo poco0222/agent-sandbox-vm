@@ -43,7 +43,11 @@ python3 tests/test_suite.py
 ./bin/sync-guest.sh <env>
 ```
 
-`dashboard` 会打开本机状态面板。打开时刷新 VM、Orca、隔离规则和 Clash 首跳，点击「检测公网出口」才会由客机发起公网请求。退出启动命令即可关闭面板服务。
+`dashboard` 会打开本机状态面板（退出启动命令即可关闭面板服务）：
+
+- **受控启停与预览边界**：从已部署目录通过 `ctl.sh dashboard` 或 `asvm --dashboard` 启动并经由启动链接打开时，可在面板内直接启动或停止 VM（停止前需二次确认，且沿用先切断反向隧道再停机的顺序）；在源码工作区直接启动的预览面板保持只读。
+- **零公网被动刷新**：打开与刷新仅检查宿主机、VM、客机时区/Locale/DNS/IPv6/systemd 加固/环境变量卫生与挂载边界等状态，不产生公网流量。
+- **按需主动检测**：VM 运行时，点击「检测客机 Firefox」会在当前会话中采样。如果 Firefox 没开，控制面板会先校验公网出口，再后台启动 Firefox，检测结束后自动关闭。只读预览仅复用已打开的会话。本地采样使用客机回环地址，选择「含公网 STUN 完整采样」才会向 Google STUN 发起额外探测。「检测公网出口」可单独查看出口 IP、时区和地区/ASN。
 
 要安装 `asvm` 快捷命令，在本地 `env.sh` 设置 `ASVM_COMMAND_PATH`，填写 `PATH` 内的绝对路径，例如 `"$HOME/DevTools/containers/agent-sandbox-vm/bin/asvm"`。部署时会安装命令并绑定该实例，`--diff` 会核对内容和权限。多个实例应使用不同的安装目录。
 
