@@ -15,6 +15,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -619,6 +620,8 @@ def serve(state_dir, open_browser, write_token_file=None):
 
     env = {**os.environ, "SANDBOX_DIAGNOSTIC_STATE_DIR": str(state_dir)}
     lock_path = state_dir / ".vm-lifecycle.lock"
+    manual_egress = state_dir / ".dashboard-egress-manual"
+    egress_history = state_dir / ".dashboard-egress-last.json"
 
     op_lock = threading.Lock()
     diag_lock = threading.Lock()
@@ -632,7 +635,7 @@ def serve(state_dir, open_browser, write_token_file=None):
     }
 
     diag_commands = {
-        "/api/egress": ((HOST_FILES / "open-claude-browser.sh", "--egress-json"), 35),
+        "/api/egress": ((HOST_FILES / "open-claude-browser.sh", "--egress-json"), 45),
         "/api/firefox-audit": (
             (sys.executable, "-I", str(HOST_FILES / "guest-firefox-audit.py"), "--mode", "local", str(state_dir)),
             65,
@@ -1066,6 +1069,22 @@ def serve(state_dir, open_browser, write_token_file=None):
                 self.handle_vm_lifecycle("vm_stop")
                 return
 
+            if self.path in ("/api/egress/auto/on", "/api/egress/auto/off"):
+                if not writable or not self.has_write_token():
+                    self.send_json(403, {"error": "write_forbidden"})
+                    return
+                auto = self.path.endswith("/on")
+                try:
+                    if auto:
+                        manual_egress.unlink(missing_ok=True)
+                    else:
+                        os.close(os.open(manual_egress, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+                except OSError:
+                    self.send_json(503, {"error": "preference_failed"})
+                    return
+                self.send_json(200, {"auto_egress": auto})
+                return
+
             if self.path == "/api/status":
                 start_epoch, _, _ = snapshot_control_state()
                 try:
@@ -1107,7 +1126,15 @@ def serve(state_dir, open_browser, write_token_file=None):
                     "mode": mode,
                     "generation": start_epoch,
                     "current_generation": end_epoch,
+                    "auto_egress": not manual_egress.exists(),
                 }
+                try:
+                    with os.fdopen(os.open(egress_history, os.O_RDONLY | os.O_NOFOLLOW), "rb") as history:
+                        previous = json.loads(history.read(8192))
+                    if isinstance(previous, dict) and previous.get("checked_at") and previous.get("status") in ("pass", "fail", "unknown"):
+                        payload["last_egress"] = previous
+                except (OSError, ValueError):
+                    pass
                 payload["operation"] = end_op
                 payload["external_lock"] = end_ext
                 self.send_json(200, payload)
@@ -1164,6 +1191,17 @@ def serve(state_dir, open_browser, write_token_file=None):
                 payload["generation"] = start_epoch
                 if self.path == "/api/egress":
                     payload.setdefault("purity", {"status": "not_evaluated", "reason": "reputation_unconfigured"})
+                    if writable and self.has_write_token() and payload.get("status") != "not_run":
+                        try:
+                            with tempfile.NamedTemporaryFile(mode="w", dir=state_dir, delete=False) as tmp:
+                                try:
+                                    json.dump(payload, tmp)
+                                    tmp.flush()
+                                    os.replace(tmp.name, egress_history)
+                                finally:
+                                    Path(tmp.name).unlink(missing_ok=True)
+                        except OSError:
+                            payload["history_saved"] = False
             except subprocess.TimeoutExpired:
                 self.send_json(504, {"error": "timeout"})
             except (OSError, ValueError, subprocess.SubprocessError):

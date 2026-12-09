@@ -915,6 +915,11 @@
     color: var(--ink-muted);
     background: var(--bg);
   }
+  .egress-preference {
+    display: inline-flex; align-items: center; gap: 6px;
+    color: var(--ink-secondary); font-size: var(--fs-meta); white-space: nowrap;
+  }
+  #sample-pane .pane-bar, #sample-pane .pane-actions { flex-wrap: wrap; }
   .egress-compare {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1453,6 +1458,17 @@
       <p class="helper-note" id="vm-helper" hidden></p>
     </article>
 
+    <article class="verdict-cell" id="egress-card">
+      <div class="verdict-head">
+        <h2>VPS 出口</h2>
+        <span class="verdict-ratio" id="egress-ratio">待检测</span>
+      </div>
+      <div class="verdict-main">
+        <strong>等待检测</strong>
+      </div>
+      <p class="verdict-sub" aria-live="polite">正在读取 VM 状态</p>
+    </article>
+
     <article class="verdict-cell" id="isolation-card">
       <div class="verdict-head">
         <h2>隔离与首跳</h2>
@@ -1462,17 +1478,6 @@
         <strong>待检查</strong>
       </div>
       <p class="verdict-sub"></p>
-    </article>
-
-    <article class="verdict-cell" id="egress-card">
-      <div class="verdict-head">
-        <h2>公网出口</h2>
-        <span class="verdict-ratio" id="egress-ratio">按需采样</span>
-      </div>
-      <div class="verdict-main">
-        <strong>未采样</strong>
-      </div>
-      <p class="verdict-sub">按需由客机发起请求</p>
     </article>
 
     <article class="verdict-cell" id="firefox-card" data-status="not_run">
@@ -1552,14 +1557,15 @@
       <section class="egress-pane" id="sample-pane" aria-label="公网出口采样">
         <div class="pane-bar">
           <div class="pane-bar-left">
-            <h2>公网出口采样</h2>
+            <h2>VPS 出口检测</h2>
             <span class="pane-summary" id="sample-summary">未采样</span>
           </div>
           <div class="pane-actions">
-            <button type="button" class="btn primary" id="probe" disabled>检测公网出口</button>
+            <label class="egress-preference" id="auto-egress-label" hidden><input type="checkbox" id="auto-egress">打开时自动检测</label>
+            <button type="button" class="btn primary" id="probe" disabled>立即检测</button>
           </div>
         </div>
-        <div class="egress-empty" id="egress-empty">按需由客机 reviewer 查询 ipinfo.io，核验实测 IP、出口时区、三方时区一致性与 ASN/Org 归属。</div>
+        <div class="egress-empty" id="egress-empty">从 VM 检测公网 HTTPS 连通性，并核对出口 IP 和时区。</div>
         <div id="sample" hidden></div>
       </section>
 
@@ -1594,7 +1600,7 @@
   </main>
 
   <footer class="page-footer">
-    <span>刷新状态只查询本机与客机，不产生公网流量；公网出口与客机 Firefox 采样仅在点击对应按钮后按需触发。</span>
+    <span>刷新状态只查询本机与客机。出口检测通过 VM 访问公网；客机 Firefox 采样由相应按钮触发。</span>
     <span>Firefox 信号权重参考 <span class="mono">LinXiaoTao/FuckClaude</span> (MIT) · 仅供本地环境一致性自查</span>
   </footer>
 </div>
@@ -1628,6 +1634,7 @@ const byId = id => document.getElementById(id);
 const refreshButton = byId("refresh");
 const refreshLabel = byId("refresh-label");
 const probeButton = byId("probe");
+const autoEgress = byId("auto-egress");
 const vmActionButton = byId("vm-action");
 const stopConfirmBar = byId("stop-confirm");
 const confirmStopButton = byId("confirm-stop");
@@ -1672,6 +1679,8 @@ const text = {
   mismatch: "与预期 IP 或时区不一致", dns_failed: "DNS 解析失败", connect_failed: "连接失败",
   http_error: "检测服务返回 HTTP 错误", timeout: "检测超时", ssh_failed: "无法连接客机",
   probe_failed: "客机检测失败", invalid_response: "检测服务返回的数据不完整",
+  guest_timeout: "客机检测命令未及时返回", guest_probe_failed: "备用检测未完成",
+  http_response: "HTTPS 可达", preference_failed: "自动检测设置保存失败",
   collector_unavailable: "无法获取状态，请确认诊断进程和实例配置", busy: "已有检测正在进行，请稍候",
   read_only: "当前面板为只读模式，不允许启停 VM",
   write_forbidden: "控制凭证无效或已过期，请从启动面板时打开的链接重新进入",
@@ -1815,6 +1824,8 @@ const gatedGuestIds = [
 
 let local = null;
 let lastSample = null;
+let openingEgress = true;
+let sampleExpiryTimer;
 let firefoxAudit = null;
 let busy = "";
 let localError = "";
@@ -2968,35 +2979,56 @@ function renderRuntimeCard() {
   }
 }
 
+function egressTitle(sample) {
+  if (sample.status === "pass") return "VPS 出口可用";
+  if (sample.reachability === "unreachable") return "VPS 出口链路不可用";
+  if (sample.actual?.ip && sample.expected?.ip && sample.actual.ip !== sample.expected.ip) return "公网可达，出口 IP 不匹配";
+  if (sample.status === "fail") return "公网可达，时区不匹配";
+  if (sample.reachability === "reachable") return "公网可达，出口 IP 待确认";
+  return sample.status === "not_run" ? "未检测" : "出口状态未知";
+}
+
 function renderSamplePlate() {
   const pane = byId("sample-pane");
   const sample = byId("sample");
   const empty = byId("egress-empty");
   const sumNode = byId("sample-summary");
   const ratioNode = byId("egress-ratio");
+  const probing = busy === "probe";
+  const vmStopped = local?.checks?.vm?.status === "stopped";
+  const waiting = probing ? "检测中…" : vmStopped ? "VM 已停止" : "尚未检测";
 
   if (!lastSample) {
     delete pane.dataset.status;
     sample.hidden = true;
     empty.hidden = false;
-    sumNode.textContent = "未采样";
+    sumNode.textContent = waiting;
     delete sumNode.dataset.tone;
-    ratioNode.textContent = "按需采样";
+    ratioNode.textContent = "未检测";
+    card("egress-card", "not_run", waiting, probing ? "正从 VM 检测公网 HTTPS" :
+      vmStopped ? "启动 VM 后可检测出口" : (localError ? label(localError) : "等待 VM 出口检测"));
     return;
   }
 
-  const state = lastSample.stale ? "warn" : lastSample.status;
+  const reachable = lastSample.reachability;
+  const down = reachable === "unreachable";
+  const confirmed = lastSample.status === "pass";
+  const title = egressTitle(lastSample);
+  const stale = lastSample.stale || Date.now() - Date.parse(lastSample.checked_at) >= 300000;
+  const state = probing || stale ? "warn" : down ? "fail" :
+    reachable === "reachable" && lastSample.status === "unknown" ? "warn" : lastSample.status;
   pane.dataset.status = state || "unknown";
   empty.hidden = true;
   sample.hidden = false;
 
-  const title = {pass: "出口符合", fail: "出口不匹配", unknown: "采样失败", not_run: "未采样", warn: "待重测"};
-  const result = lastSample.reason === "matched" ? "IP 与时区符合预期" : label(lastSample.reason);
-  const summary = lastSample.stale ? "上次采样 " + time(lastSample.checked_at) :
-    lastSample.actual?.ip ? lastSample.actual.ip + " · " + (lastSample.actual.timezone || "—") : result;
-  card("egress-card", state, title[state] || "待确认", summary);
-  ratioNode.textContent = badgeText[state] || "未知";
-  sumNode.textContent = lastSample.stale ? "上次结果 · 待重测" : result;
+  const result = lastSample.fallback_reason ?
+    "ipinfo.io " + label(lastSample.reason) + " · 1.1.1.1 " + label(lastSample.fallback_reason) :
+    confirmed && lastSample.actual?.ip ? lastSample.actual.ip : label(lastSample.reason);
+  const history = probing || stale;
+  const subtitle = (history ? "上次：" + title + " · " : "") + time(lastSample.checked_at) + " · " + result;
+  card("egress-card", state, probing ? "检测中…" : vmStopped ? "VM 已停止" : stale ? "待复测" : title, subtitle);
+  ratioNode.textContent = history ? "上次检测" : "本次检测";
+  sumNode.textContent = probing ? "检测中…" : history ? "上次结果" : "检测完成";
   sumNode.dataset.tone = state === "pass" ? "pass" : state === "fail" ? "fail" : state === "warn" ? "warn" : "unknown";
 
   const regionText = formatEgressRegion(lastSample.meta);
@@ -3042,12 +3074,14 @@ function renderSamplePlate() {
   const triHead = element("div", "", "egress-col-head");
   triHead.append(element("span", "三方时区校验"));
   const triOk = triTzText.startsWith("一致");
-  const triM = element("span", triOk ? "三方一致" : "存在偏差", "egress-match");
+  const triKnown = Boolean(lastSample.actual?.timezone && lastSample.expected?.timezone && local?.checks?.guest_tz?.system_tz);
+  const triTitle = !triKnown ? "待确认" : triOk ? "三方一致" : "存在偏差";
+  const triM = element("span", triTitle, "egress-match");
   triM.dataset.tone = triOk ? "pass" : "warn";
   triHead.append(triM);
   triCol.append(
     triHead,
-    element("div", triOk ? "预期 · 客机 · 出口一致" : "三方时区存在偏差", "egress-verdict"),
+    element("div", !triKnown ? "三方时区待确认" : triOk ? "预期 · 客机 · 出口一致" : "三方时区存在偏差", "egress-verdict"),
     element("div", triTzText, "egress-expected")
   );
 
@@ -3059,7 +3093,7 @@ function renderSamplePlate() {
   if (orgText) metaRows.push(["归属 (ASN/Org)", orgText, "mono"]);
   metaRows.push(
     ["IP 纯净度", purityText, ""],
-    ["来源与时间", (lastSample.status === "not_run" ? "Lima" : "reviewer · ipinfo.io") + " · " + time(lastSample.checked_at), "mono"]
+    ["来源与时间", (lastSample.status === "not_run" ? "Lima" : lastSample.fallback_reason ? "reviewer · ipinfo.io / 1.1.1.1" : "reviewer · ipinfo.io") + " · " + time(lastSample.checked_at), "mono"]
   );
   for (const [k, v, cls] of metaRows) {
     metaDl.append(element("dt", k), element("dd", v, cls));
@@ -3089,7 +3123,10 @@ function render() {
   refreshButton.dataset.busy = busy === "refresh" ? "true" : "false";
   refreshLabel.textContent = busy === "refresh" ? "正在刷新…" : "刷新状态";
   probeButton.disabled = Boolean(busy || opRunning || localError || local?.checks?.vm?.status !== "pass");
-  probeButton.textContent = busy === "probe" ? "正在采样…" : "检测公网出口";
+  probeButton.textContent = busy === "probe" ? "检测中…" : "立即检测";
+  byId("auto-egress-label").hidden = !canControlVm();
+  autoEgress.disabled = Boolean(busy || !local || opRunning);
+  autoEgress.checked = local?.panel?.auto_egress === true;
 
   filterAllButton.setAttribute("aria-pressed", issuesOnly ? "false" : "true");
   filterIssuesButton.setAttribute("aria-pressed", issuesOnly ? "true" : "false");
@@ -3366,6 +3403,9 @@ async function refresh({forceAfterOp = false, staleRetries = 0, preserveProbeErr
       }
     } else {
       const current = routeContext(next);
+      if (!lastSample && next.last_egress) {
+        lastSample = {...next.last_egress, context: current, stale: true};
+      }
       if (lastSample) {
         const previous = lastSample.context;
         if (!current.known || current.basis !== previous.basis ||
@@ -3405,6 +3445,9 @@ async function refresh({forceAfterOp = false, staleRetries = 0, preserveProbeErr
       refresh({forceAfterOp: true, preserveProbeError: preserve});
     } else if (retryStaleCount !== null) {
       refresh({staleRetries: retryStaleCount, preserveProbeError});
+    } else if (openingEgress && !localError && local && !isOpRunning()) {
+      openingEgress = false;
+      if (canControlVm() && local.panel?.auto_egress && local.checks?.vm?.status === "pass") probe();
     }
   }
 }
@@ -3416,7 +3459,7 @@ async function probe() {
   probeError = "";
   render();
   try {
-    const result = await request("/api/egress");
+    const result = await request("/api/egress", canControlVm() ? {"X-Panel-Write-Token": writeCredential} : {});
     if (typeof result.generation === "number" && startGen !== null && result.generation !== startGen) {
       updateGeneration(result.generation);
       return;
@@ -3425,6 +3468,9 @@ async function probe() {
     if (typeof result.generation === "number") updateGeneration(result.generation);
     lastSample = result;
     lastSample.context = routeContext(local);
+    clearTimeout(sampleExpiryTimer);
+    sampleExpiryTimer = setTimeout(renderSamplePlate, 300001);
+    if (result.history_saved === false) probeError = "检测完成，上次检测结果未能保存";
   } catch (error) {
     if (error.status === 409 && error.payload?.error === "operation_in_progress") {
       handleOperationInProgress(error.payload);
@@ -3574,6 +3620,21 @@ document.addEventListener("keydown", event => {
 });
 refreshButton.addEventListener("click", () => refresh());
 probeButton.addEventListener("click", probe);
+autoEgress.addEventListener("change", async () => {
+  const enabled = autoEgress.checked;
+  busy = "preference";
+  probeError = "";
+  render();
+  try {
+    const data = await request("/api/egress/auto/" + (enabled ? "on" : "off"), {"X-Panel-Write-Token": writeCredential});
+    local.panel.auto_egress = data.auto_egress;
+  } catch {
+    probeError = "preference_failed";
+  } finally {
+    busy = "";
+    render();
+  }
+});
 firefoxLocalButton.addEventListener("click", () => runFirefoxAudit("local"));
 firefoxStunButton.addEventListener("click", () => runFirefoxAudit("stun"));
 refresh();

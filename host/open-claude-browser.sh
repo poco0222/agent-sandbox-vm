@@ -84,9 +84,13 @@ def _clean_meta_str(val, limit):
     return cleaned[:limit] if cleaned else None
 
 
+CURL_NETWORK_ERRORS = {6: 'dns_failed', 7: 'connect_failed', 28: 'timeout'}
+
+
 def egress_sample():
     result = {
         'status': 'unknown',
+        'reachability': 'unknown',
         'expected': {'ip': egress_ip, 'timezone': egress_tz},
         'actual': {},
         'reason': 'invalid_response',
@@ -96,10 +100,12 @@ def egress_sample():
     try:
         response = guest('egress', capture_output=True, timeout=18)
         if response.returncode:
-            result['reason'] = {
-                6: 'dns_failed', 7: 'connect_failed', 22: 'http_error', 28: 'timeout', 255: 'ssh_failed',
-            }.get(response.returncode, 'probe_failed')
+            result['reason'] = {**CURL_NETWORK_ERRORS, 22: 'http_error', 255: 'ssh_failed'}.get(
+                response.returncode, 'probe_failed')
+            if response.returncode == 22:
+                result['reachability'] = 'reachable'
             return result
+        result['reachability'] = 'reachable'
         data = json.loads(response.stdout)
         if (not isinstance(data, dict) or not isinstance(data.get('ip'), str)
                 or not isinstance(data.get('timezone'), str)
@@ -117,12 +123,33 @@ def egress_sample():
         result.update(actual=actual, status='pass' if matched else 'fail',
                       reason='matched' if matched else 'mismatch')
     except subprocess.TimeoutExpired:
-        result['reason'] = 'timeout'
+        result['reason'] = 'guest_timeout'
     except OSError:
         result['reason'] = 'ssh_failed'
     except (ValueError, KeyError, TypeError):
         pass
     return result
+
+
+def dashboard_egress():
+    sample = egress_sample()
+    if sample['status'] in ('pass', 'fail') or sample['reason'] in ('ssh_failed', 'guest_timeout'):
+        return sample
+    # Use the same confined guest account. A numeric HTTPS target is independent of ipinfo and DNS.
+    command = (f'sudo -n -u {shlex.quote(guest_user)} -H -- curl -q -4 --noproxy "*" --proto "=https" '
+               '--connect-timeout 4 --max-time 8 -sS -o /dev/null https://1.1.1.1/cdn-cgi/trace')
+    try:
+        backup = subprocess.run([*ssh, ssh_host, command], capture_output=True, timeout=12)
+        reason = {**CURL_NETWORK_ERRORS, 0: 'http_response', 255: 'ssh_failed'}.get(
+            backup.returncode, 'probe_failed')
+    except (OSError, subprocess.TimeoutExpired):
+        reason = 'guest_probe_failed'
+    sample['fallback_reason'] = reason
+    if reason == 'http_response':
+        sample['reachability'] = 'reachable'
+    elif reason in CURL_NETWORK_ERRORS.values() and sample['reason'] in CURL_NETWORK_ERRORS.values():
+        sample['reachability'] = 'unreachable'
+    return sample
 
 
 def egress_gate():
@@ -246,7 +273,7 @@ def main():
     if args.egress_json:
         fallback = {'status': 'not_run', 'reason': 'vm_not_running',
                     'purity': {'status': 'not_evaluated', 'reason': 'reputation_unconfigured'}}
-        print(json.dumps(egress_sample() if running else fallback))
+        print(json.dumps(dashboard_egress() if running else fallback))
         return 0
     if args.egress:
         if not running:

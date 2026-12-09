@@ -951,7 +951,7 @@ def test_dashboard_local_request_boundary():
             fixture.chmod(0o700)
 
         server = subprocess.Popen(
-            [sys.executable, str(tmp / "status-panel.py"), "--no-open", str(tmp)],
+            [sys.executable, str(tmp / "status-panel.py"), "--no-open", "--write-token-file", str(tmp / "key"), str(tmp)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
@@ -975,8 +975,20 @@ def test_dashboard_local_request_boundary():
             assert request("GET", "/", {"Host": "example.com"})[0] == 403
             nonce = re.search(r'<script nonce="([\w-]+)">', page).group(1)
             headers = {"Origin": origin, "X-Panel-Nonce": nonce}
-            assert json.loads(request("POST", "/api/status", headers)[1])["environment"] == "test"
+            snapshot = json.loads(request("POST", "/api/status", headers)[1])
+            assert snapshot["environment"] == "test" and snapshot["panel"]["auto_egress"]
+            assert "last_egress" not in snapshot
+            assert request("POST", "/api/egress/auto/off", headers)[0] == 403
             assert json.loads(request("POST", "/api/egress", headers)[1])["status"] == "pass"
+            assert not (tmp / ".dashboard-egress-last.json").exists()
+            control = {**headers, "X-Panel-Write-Token": (tmp / "key").read_text().strip()}
+            assert request("POST", "/api/egress/auto/off", control)[0] == 200
+            sample = json.loads(request("POST", "/api/egress", control)[1])
+            snapshot = json.loads(request("POST", "/api/status", headers)[1])
+            assert not snapshot["panel"]["auto_egress"] and snapshot["last_egress"] == sample
+            assert request("POST", "/api/egress/auto/on", control)[0] == 200
+            (tmp / ".dashboard-egress-last.json").write_text("broken")
+            assert "last_egress" not in json.loads(request("POST", "/api/status", headers)[1])
         finally:
             server.terminate()
             server.communicate(timeout=5)
@@ -1556,6 +1568,26 @@ assert sample["meta"]["region"] == "California"
 assert len(sample["meta"]["org"]) == 120
 assert sample["purity"] == {"status": "not_evaluated", "reason": "reputation_unconfigured"}
 egress_gate()
+from unittest.mock import patch
+for primary, backup, expected in (
+    (28, 28, "unreachable"), (6, 7, "unreachable"), (28, 0, "reachable"),
+    (22, 28, "reachable"), (28, 255, "unknown"), (60, 28, "unknown"),
+):
+    with patch("__main__.guest", return_value=subprocess.CompletedProcess([], primary, "")), \
+         patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], backup)) as runner:
+        sample = dashboard_egress()
+        assert sample["reachability"] == expected and sample["status"] != "pass", sample
+        args = runner.call_args.args[0]
+        assert args[:-2] == ssh and args[-2] == ssh_host
+        assert "sudo -n -u reviewer" in args[-1] and "https://1.1.1.1/" in args[-1]
+with patch("__main__.guest", return_value=subprocess.CompletedProcess([], 255, "")), \
+     patch.object(subprocess, "run") as runner:
+    assert dashboard_egress()["reachability"] == "unknown" and not runner.called
+for ip, status in (("203.0.113.10", "pass"), ("203.0.113.11", "fail")):
+    result = subprocess.CompletedProcess([], 0, json.dumps({"ip": ip, "timezone": "America/Los_Angeles"}))
+    with patch("__main__.guest", return_value=result), patch.object(subprocess, "run") as runner:
+        sample = dashboard_egress()
+        assert sample["status"] == status and sample["reachability"] == "reachable" and not runner.called
 """
     r_eg = run([sys.executable, "-I", "-"], input=probe_code, env=ns_env)
     assert r_eg.returncode == 0, f"egress_sample compat test failed: {r_eg.stderr}"
