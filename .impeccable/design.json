@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-09T06:00:00Z",
+  "title": "Design System: Sandbox VM Status Panel",
+  "extensions": {
+    "colorMeta": {
+      "graphite-ground": {
+        "role": "neutral",
+        "displayName": "Graphite Ground",
+        "canonical": "#111214",
+        "tonalRamp": ["#0a0b0d", "#111214", "#15171a", "#191b1f", "#262930", "#49505e", "#929aa8", "#e8eaee"]
+      },
+      "console-cobalt": {
+        "role": "primary",
+        "displayName": "Console Cobalt",
+        "canonical": "#23599c",
+        "tonalRamp": ["#1a2433", "#1c4980", "#23599c", "#2b68b3", "#3672bd", "#4c86cf", "#6cb6ff", "#f1f6fc"]
+      },
+      "syntax-pass": {
+        "role": "semantic",
+        "displayName": "Syntax Emerald",
+        "canonical": "#53c685",
+        "tonalRamp": ["#14221b", "#1c382a", "#285741", "#357a59", "#44a170", "#53c685", "#8ccca8", "#cbead8"]
+      },
+      "syntax-fail": {
+        "role": "semantic",
+        "displayName": "Syntax Vermilion",
+        "canonical": "#f47670",
+        "tonalRamp": ["#261617", "#3b2727", "#5e2c2c", "#9e2d28", "#b93832", "#f47670", "#dca19e", "#ff9c97"]
+      },
+      "syntax-warn": {
+        "role": "semantic",
+        "displayName": "Syntax Amber",
+        "canonical": "#e5b756",
+        "tonalRamp": ["#231d13", "#2e2517", "#574521", "#876928", "#b58b35", "#e5b756", "#d2b67c", "#f2e1be"]
+      },
+      "syntax-unknown": {
+        "role": "semantic",
+        "displayName": "Syntax Steel Blue",
+        "canonical": "#79b8ff",
+        "tonalRamp": ["#151e29", "#1c2838", "#2d4663", "#38608c", "#5085bd", "#79b8ff", "#9fbce0", "#d4e6fa"]
+      }
+    },
+    "typographyMeta": {
+      "score": { "displayName": "Assay Score (1080p)", "purpose": "0-100 FuckClaude reference score at 1920x1080 (24px)." },
+      "score-qhd": { "displayName": "Assay Score (1440p)", "purpose": "0-100 FuckClaude reference score at 2560x1440 (36px)." },
+      "verdict": { "displayName": "Verdict (1080p)", "purpose": "Top 4-column operational verdict at 1920x1080 (20px)." },
+      "verdict-qhd": { "displayName": "Verdict (1440p)", "purpose": "Top 4-column operational verdict at 2560x1440 (28px)." },
+      "title": { "displayName": "Console Title", "purpose": "Top command bar title (16px @ 1080p -> 20px @ 1440p)." },
+      "heading": { "displayName": "Section Heading & Primary Readout (1080p)", "purpose": "Pane headings, egress IP/TZ actuals, and inspector primary comparison values (15px)." },
+      "heading-qhd": { "displayName": "Section Heading & Primary Readout (1440p)", "purpose": "Pane headings, egress IP/TZ actuals, and inspector primary comparison values at 2560x1440 (18px)." },
+      "body": { "displayName": "Body & Primary Row", "purpose": "Check names, signal names, inspector specification values, and alert banners (14px -> 16px)." },
+      "data": { "displayName": "Data & Controls", "purpose": "Check summaries, status readouts, mono telemetry, buttons, filter tabs, and automation/device rows (13px -> 15px)." },
+      "meta": { "displayName": "Metadata & Footnotes", "purpose": "Timestamps, expected hints, table column headers, inspector labels, footer, and SVG gauge ticks (12px -> 14px)." }
+    },
+    "shadows": [],
+    "motion": [
+      { "name": "ease-console", "value": "cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "120-140ms state transitions for button hovers, row selection, and filter tabs." },
+      { "name": "refresh-spin", "value": "0.9s linear infinite", "purpose": "Refresh glyph rotation while /api/status is in flight; disabled under prefers-reduced-motion." }
+    ],
+    "breakpoints": [
+      { "name": "qhd-scale", "value": "2240px" },
+      { "name": "desktop-stack", "value": "1440px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Console Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Calm cobalt primary button for explicit on-demand probes and VM start (30px @ 1080p / 36px @ 1440p).",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\">检测公网出口</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 12px; border-radius: 3px; border: 1px solid #3672bd; background: #23599c; color: #f1f6fc; font: 500 0.8125rem/1 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; cursor: pointer; transition: background-color 140ms cubic-bezier(0.16, 1, 0.3, 1), border-color 140ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-btn-primary:hover { background: #2b68b3; border-color: #4c86cf; } .ds-btn-primary:focus-visible { outline: 2px solid #6cb6ff; outline-offset: -2px; }"
+    },
+    {
+      "name": "Isolated Destructive Button",
+      "kind": "button",
+      "refersTo": "button-danger-isolated",
+      "description": "Dashed hairline outline trigger physically isolated at the far right of the command bar before inline stop confirmation.",
+      "html": "<button type=\"button\" class=\"ds-btn-danger-iso\">停止 VM</button>",
+      "css": ".ds-btn-danger-iso { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 12px; border-radius: 3px; border: 1px dashed #5e2c2c; background: #111214; color: #f47670; font: 500 0.8125rem/1 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; cursor: pointer; transition: background-color 140ms cubic-bezier(0.16, 1, 0.3, 1), border-color 140ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-btn-danger-iso:hover, .ds-btn-danger-iso:focus-visible { background: #261617; border-style: solid; border-color: #9e4340; color: #ff9c97; outline: 2px solid #6cb6ff; outline-offset: -2px; }"
+    },
+    {
+      "name": "Underline Filter Tabs",
+      "kind": "nav",
+      "description": "Hairline-underlined passive check filter tabs without pill-box chrome.",
+      "html": "<div class=\"ds-tabs\"><button type=\"button\" class=\"ds-tab ds-tab-active\">全部 <span class=\"ds-cnt\">23</span></button><button type=\"button\" class=\"ds-tab\">异常 <span class=\"ds-cnt-fail\">5</span></button></div>",
+      "css": ".ds-tabs { display: inline-flex; gap: 18px; background: #15171a; padding: 7px 20px 0; border-bottom: 1px solid #262930; } .ds-tab { border: 0; border-bottom: 2px solid transparent; background: transparent; color: #929aa8; padding: 5px 2px 7px; font: 500 0.8125rem/1 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; cursor: pointer; } .ds-tab:hover { color: #e8eaee; } .ds-tab-active { color: #e8eaee; border-bottom-color: #6cb6ff; font-weight: 600; } .ds-cnt { font-family: ui-monospace, 'SF Mono', Menlo, monospace; margin-left: 5px; color: #929aa8; } .ds-cnt-fail { font-family: ui-monospace, 'SF Mono', Menlo, monospace; margin-left: 5px; color: #f47670; font-weight: 600; }"
+    },
+    {
+      "name": "2-Tier Evidence Specification Inspector",
+      "kind": "custom",
+      "description": "50%-centerline-aligned evidence sheet pairing actual-vs-expected comparison above a hairline-divided metadata specification grid.",
+      "html": "<div class=\"ds-insp\"><div class=\"ds-insp-cmp\"><div class=\"ds-insp-c\"><span class=\"ds-insp-lbl\">实测状态</span><strong class=\"ds-insp-val\">内核规则与配置一致</strong></div><div class=\"ds-insp-c ds-insp-b\"><span class=\"ds-insp-lbl\">预期基线</span><strong class=\"ds-insp-val\">所需规则存在且与配置一致</strong></div></div></div>",
+      "css": ".ds-insp { width: 520px; background: #111214; border: 1px solid #262930; } .ds-insp-cmp { display: grid; grid-template-columns: 1fr 1fr; background: #15171a; } .ds-insp-c { padding: 13px 20px; display: flex; flex-direction: column; gap: 5px; } .ds-insp-b { border-left: 1px solid #262930; } .ds-insp-lbl { font: 500 0.75rem/1.4 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; color: #929aa8; } .ds-insp-val { font: 600 0.9375rem/1.35 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; color: #e8eaee; }"
+    },
+    {
+      "name": "Emission-Line Score Spectrum",
+      "kind": "custom",
+      "description": "Strict-CSP 3px charcoal calibration rail with vertical emission marker for the 0-100 Firefox audit score.",
+      "html": "<div class=\"ds-spectrum\"><span class=\"ds-score\">47 / 100</span><svg width=\"240\" height=\"30\" viewBox=\"0 0 360 32\" aria-hidden=\"true\"><rect x=\"4\" y=\"7\" width=\"105\" height=\"3\" fill=\"#285741\"/><rect x=\"111\" y=\"7\" width=\"105\" height=\"3\" fill=\"#5e4921\"/><rect x=\"218\" y=\"7\" width=\"138\" height=\"3\" fill=\"#632828\"/><rect x=\"167\" y=\"2\" width=\"4\" height=\"13\" fill=\"#e5b756\"/><text x=\"4\" y=\"29\" font-size=\"12\" fill=\"#929aa8\" font-family=\"ui-monospace, monospace\">0</text><text x=\"110\" y=\"29\" text-anchor=\"middle\" font-size=\"12\" fill=\"#929aa8\" font-family=\"ui-monospace, monospace\">30</text><text x=\"217\" y=\"29\" text-anchor=\"middle\" font-size=\"12\" fill=\"#929aa8\" font-family=\"ui-monospace, monospace\">60</text><text x=\"356\" y=\"29\" text-anchor=\"end\" font-size=\"12\" fill=\"#929aa8\" font-family=\"ui-monospace, monospace\">100</text></svg></div>",
+      "css": ".ds-spectrum { display: inline-flex; align-items: center; gap: 16px; padding: 12px 20px; background: #15171a; border: 1px solid #262930; } .ds-score { font: 700 1.5rem/1.05 ui-monospace, 'SF Mono', Menlo, monospace; color: #e8eaee; font-variant-numeric: tabular-nums; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Hairline-Seamed Graphite Console",
+    "overview": "This visual system defines the local macOS desktop diagnostics and lifecycle control console (host/status-panel.html) for agent-sandbox-vm, engineered exclusively for 1920x1080 and 2560x1440 displays. Revision 3 introduces an explicit 7-level dual-baseline typography ramp and calibrated whitespace rhythm so both 1080p and 1440p fill the viewport edge-to-edge without bottom dead voids or cramped micro-text.",
+    "keyCharacteristics": [
+      "Neutral warm-charcoal graphite continuum (#111214 / #15171A / #191B1F) with zero blue-slate cast and zero ambient glow.",
+      "Full-bleed edge-to-edge tiled panes (0px structural radius) separated strictly by 1px seams (#262930, #1D2026).",
+      "Dedicated 7-step dual-baseline typography scale (12px-24px at 1920x1080, 14px-36px at 2560x1440) and calibrated row heights eliminating 1440p dead voids.",
+      "50% continuous architectural centerline down the left workbench uniting passive check grids and the 2-tier Evidence Specification Sheet."
+    ],
+    "rules": [
+      {
+        "name": "The Zero-Pill-Soup Rule",
+        "body": "Status in tables, verdicts, and headers is communicated via colored typography and a single crisp geometric indicator (6-10px)—never by wrapping every word in bordered pastel pill boxes.",
+        "section": "colors"
+      },
+      {
+        "name": "The Hue-Tinted Subtext Rule",
+        "body": "Secondary values inside tinted semantic rows (fail, warn, unknown) are always tinted from that surface's hue (#dca19e, #d2b67c, #9fbce0) rather than flat gray.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Figures Rule",
+        "body": "Every count, score, IP, timezone offset, weight, PID, and timestamp uses font-variant-numeric: tabular-nums so columns stay rock-steady across refreshes.",
+        "section": "typography"
+      },
+      {
+        "name": "The Seam-Only Architecture Rule",
+        "body": "Structural panels never float on margins, never cast shadows, and never carry rounded corners (border-radius: 0); they meet flush along shared 1px seams.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep structural panes flush edge-to-edge along 1px seams with dedicated 1080p and 1440p type/spacing tokens so both monitors achieve natural top-to-bottom density without bottom voids.",
+      "Do maintain the continuous 50% centerline down the left workbench (runtime checks, network/guest columns, and the 2-tier evidence inspector).",
+      "Do isolate destructive lifecycle controls (停止 VM) with deliberate empty space and dashed-outline restraint before confirmation.",
+      "Do keep all CSS/JS inside nonce-bound tags with zero inline style=\"...\" attributes, zero external requests, and >=5.2:1 WCAG AA contrast on all dark graphite surfaces."
+    ],
+    "donts": [
+      "Don't flatten typography into uniform 12px text across a 2560x1440 monitor or rely on a tiny root font bump that leaves bottom dead voids.",
+      "Don't reintroduce floating rounded cards on a light-gray backdrop, dark SaaS sidebars, or bordered rounded pill badges around every table value.",
+      "Don't add neon glows, diffuse drop shadows, gradient text, fake rounded-square checkbox logos, or kickers above headings."
+    ]
+  }
+}

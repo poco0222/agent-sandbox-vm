@@ -7,871 +7,1598 @@
 <title>Sandbox VM · 状态面板</title>
 <style nonce="__PANEL_NONCE__">
   :root {
-    color-scheme: light;
+    color-scheme: dark;
     --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
-    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
-    --bg: #ffffff;
-    --surface: #f7f7f5;
-    --surface-hover: #f3f3f0;
-    --ink: #171717;
-    --muted: #52524e;
-    --quiet: #666661;
-    --line: #e4e4df;
-    --line-soft: #ededeb;
-    --focus: #1d4ed8;
-    --selection: #dbeafe;
-    --pass: #166534;
-    --pass-dot: #16a34a;
-    --pass-bg: #f3faf5;
-    --pass-line: #bfe3c9;
-    --fail: #b91c1c;
-    --fail-dot: #dc2626;
-    --fail-bg: #fef5f5;
-    --fail-sub: #7c3636;
-    --fail-line: #f1c1c1;
-    --warn: #92400e;
-    --warn-dot: #d97706;
-    --warn-bg: #fffcf0;
-    --warn-sub: #754e20;
-    --warn-line: #ebd8a2;
-    --unknown: #3b4778;
-    --unknown-dot: #5a69a3;
-    --unknown-bg: #f6f7fc;
-    --unknown-sub: #4c5578;
-    --unknown-line: #ced4e8;
-    --stopped: #454541;
-    --stopped-dot: #73736e;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace;
+
+    /* Neutral Graphite Continuum (zero blue-slate cast, zero glow) */
+    --bg: #111214;
+    --panel: #15171a;
+    --panel-alt: #191b1f;
+    --hover: #1e2126;
+    --selected: #21262e;
+    --btn-hover: #23272e;
+    --btn-active: #1c1f25;
+    --seam: #262930;
+    --seam-soft: #1d2026;
+    --seam-strong: #353a44;
+    --seam-hover: #49505e;
+    --scrollbar: #323741;
+
+    /* Ink Luminance Ramp (>= 5.2:1 on all dark graphite grounds) */
+    --ink: #e8eaee;
+    --ink-bright: #ffffff;
+    --ink-secondary: #adb4bf;
+    --ink-muted: #929aa8;
+    --ink-dim: #7f8896;
+
+    /* Syntax-Derived Functional State Accents */
+    --accent: #23599c;
+    --accent-hover: #2b68b3;
+    --accent-active: #1c4980;
+    --accent-border: #3672bd;
+    --accent-border-hover: #4c86cf;
+    --accent-disabled-bg: #1a2433;
+    --accent-disabled-border: #243347;
+    --accent-disabled-ink: #7990ad;
+    --accent-ink: #f1f6fc;
+    --focus: #6cb6ff;
+    --selection: #243b59;
+
+    --pass: #53c685;
+    --pass-bg: #14221b;
+    --pass-sub: #8ccca8;
+    --pass-rail: #285741;
+
+    --fail: #f47670;
+    --fail-hover-ink: #ff9c97;
+    --fail-solid: #b93832;
+    --fail-solid-hover: #9e2d28;
+    --fail-solid-border: #d4524c;
+    --fail-bg: #261617;
+    --fail-bg-hover: #311a1c;
+    --fail-sub: #dca19e;
+    --fail-line: #5e2c2c;
+    --fail-line-hover: #9e4340;
+    --fail-rail: #632828;
+    --fail-disabled-bg: #472424;
+    --fail-disabled-border: #5c3030;
+    --fail-disabled-ink: #a68282;
+    --fail-iso-disabled-ink: #8a6464;
+    --fail-iso-disabled-border: #3b2727;
+
+    --warn: #e5b756;
+    --warn-bg: #231d13;
+    --warn-bg-hover: #2e2517;
+    --warn-sub: #d2b67c;
+    --warn-line: #574521;
+    --warn-rail: #5e4921;
+
+    --unknown: #79b8ff;
+    --unknown-bg: #151e29;
+    --unknown-bg-hover: #1c2838;
+    --unknown-sub: #9fbce0;
+    --unknown-line: #2d4663;
+
+    --stopped: #98a0ac;
+    --stopped-bg: #181a1e;
+    --info: #89b4c4;
+
+    --meter-bg: #1f2329;
+    --meter-cap: #3a414d;
+    --meter-muted: #2b3038;
+    --meter-tick: #4e5663;
+
+    /* Dual-Baseline Typography Ramp (1920x1080 base -> 2560x1440 QHD step) */
+    --fs-score: 1.5rem;
+    --fs-verdict: 1.25rem;
+    --fs-title: 1rem;
+    --fs-heading: 0.9375rem;
+    --fs-body: 0.875rem;
+    --fs-data: 0.8125rem;
+    --fs-meta: 0.75rem;
+
+    /* Dual-Baseline Spatial Rhythm (1920x1080 base -> 2560x1440 QHD step) */
+    --pad-edge: 22px;
+    --pad-x: 20px;
+    --topbar-h: 50px;
+    --btn-h: 30px;
+    --btn-pad-x: 12px;
+    --icon-size: 14px;
+    --pane-bar-h: 42px;
+    --subbar-h: 34px;
+    --check-row-h: 39px;
+    --signal-row-h: 32px;
+    --env-row-h: 29px;
+    --verdict-dot: 8px;
+    --state-dot: 6px;
+    --footer-h: 34px;
+
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+
     font-family: var(--font-sans);
     background: var(--bg);
     color: var(--ink);
     accent-color: var(--focus);
+    scrollbar-color: var(--scrollbar) var(--bg);
+    scrollbar-width: thin;
     -webkit-font-smoothing: antialiased;
   }
+
+  @media (min-width: 2240px) {
+    :root {
+      --fs-score: 2.25rem;
+      --fs-verdict: 1.75rem;
+      --fs-title: 1.25rem;
+      --fs-heading: 1.125rem;
+      --fs-body: 1rem;
+      --fs-data: 0.9375rem;
+      --fs-meta: 0.875rem;
+
+      --pad-edge: 32px;
+      --pad-x: 28px;
+      --topbar-h: 64px;
+      --btn-h: 36px;
+      --btn-pad-x: 16px;
+      --icon-size: 16px;
+      --pane-bar-h: 56px;
+      --subbar-h: 46px;
+      --check-row-h: 55px;
+      --signal-row-h: 46px;
+      --env-row-h: 39px;
+      --verdict-dot: 10px;
+      --state-dot: 7px;
+      --footer-h: 44px;
+    }
+  }
+
   * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-size: var(--fs-body);
+    line-height: 1.45;
+  }
   ::selection { background: var(--selection); color: var(--ink); }
-  body { margin: 0; }
-  button { font: inherit; }
-  button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-  summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 4px; }
-  h1, h2, h3, p { margin: 0; }
+  button { font: inherit; color: inherit; }
+  button:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  h1, h2, h3, p, dl { margin: 0; }
+  [hidden] { display: none !important; }
 
-  .page {
-    width: min(920px, calc(100% - 48px));
-    margin-inline: auto;
-    padding-block: 24px 36px;
+  .mono {
+    font-family: var(--font-mono);
+    font-size: var(--fs-data);
+    font-variant-numeric: tabular-nums;
+  }
+  .tabular { font-variant-numeric: tabular-nums; }
+  .icon {
+    width: var(--icon-size);
+    height: var(--icon-size);
+    flex: none;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
-  .head {
+  /* Full-bleed Edge-to-Edge Desktop Workbench */
+  .workbench {
+    min-height: 100vh;
+    width: 100%;
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 16px;
-    padding-bottom: 16px;
-    border-bottom: 1px solid var(--line);
+    flex-direction: column;
+    background: var(--bg);
   }
-  .head-main { min-width: 0; }
-  .head-title { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; }
-  h1 { font-size: 1.25rem; font-weight: 600; line-height: 1.3; letter-spacing: -.02em; }
+
+  /* 1. Top Command Bar (with physically isolated destructive zone) */
+  .topbar {
+    min-height: var(--topbar-h);
+    padding: 9px var(--pad-edge);
+    background: var(--bg);
+    border-bottom: 1px solid var(--seam);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+  }
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+  h1 {
+    font-size: var(--fs-title);
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .sep {
+    width: 1px;
+    height: 16px;
+    background: var(--seam-strong);
+    flex: none;
+  }
   .env {
-    font: 500 0.75rem/1.4 var(--font-mono);
-    color: var(--muted);
-    background: var(--surface);
-    padding: 2px 7px;
-    border-radius: 4px;
-    overflow-wrap: anywhere;
+    font-family: var(--font-mono);
+    font-size: var(--fs-body);
+    font-weight: 500;
+    color: var(--ink-secondary);
+    white-space: nowrap;
   }
   .mode-badge {
-    font-size: 0.75rem;
+    font-size: var(--fs-meta);
     font-weight: 500;
-    line-height: 1.4;
-    padding: 2px 8px;
-    border-radius: 4px;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    color: var(--muted);
+    padding: 3px 9px;
+    border-radius: 3px;
+    border: 1px solid var(--seam-strong);
+    background: var(--panel-alt);
+    color: var(--ink-secondary);
+    white-space: nowrap;
   }
   .mode-badge[data-tone="warn"] {
     border-color: var(--warn-line);
     background: var(--warn-bg);
     color: var(--warn);
   }
-  .meta {
-    margin-top: 6px;
-    font-size: 0.8125rem;
-    line-height: 1.5;
-    color: var(--quiet);
+  .topbar-meta {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: var(--fs-meta);
+    color: var(--ink-muted);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: none;
+  }
+  .destructive-zone {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 24px;
+    padding-left: 24px;
+    border-left: 1px solid var(--seam);
+  }
+  .destructive-zone:has(> [hidden]) {
+    display: none;
   }
 
-  .button {
+  /* Flat Hairline Controls (no glow, no pill bloat) */
+  .btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-height: 34px;
-    padding: 0 12px;
-    border-radius: 6px;
-    border: 1px solid #d4d4cf;
-    background: var(--bg);
+    gap: 7px;
+    height: var(--btn-h);
+    padding: 0 var(--btn-pad-x);
+    border-radius: 3px;
+    border: 1px solid var(--seam-strong);
+    background: var(--panel-alt);
     color: var(--ink);
-    font-size: 0.8125rem;
+    font-size: var(--fs-data);
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
-    transition: background-color .15s ease, border-color .15s ease, color .15s ease;
+    transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
   }
-  .button:hover:enabled { background: var(--surface); border-color: #b8b8b1; }
-  .button:active:enabled { background: #ecece8; }
-  .button:disabled { color: #5e5e59; background: #f2f2ef; border-color: var(--line); cursor: not-allowed; }
-  .button.compact,
-  .button.primary,
-  .button.danger,
-  .button.danger-outline {
-    min-height: 30px;
-    padding: 0 11px;
-    font-size: 0.75rem;
+  .btn:hover:enabled {
+    background: var(--btn-hover);
+    border-color: var(--seam-hover);
   }
-  .button.primary {
-    color: #ffffff;
-    background: var(--ink);
-    border-color: var(--ink);
+  .btn:active:enabled { background: var(--btn-active); }
+  .btn:disabled {
+    color: var(--ink-dim);
+    background: var(--panel);
+    border-color: var(--seam);
+    cursor: not-allowed;
   }
-  .button.primary:hover:enabled { background: #30302d; border-color: #30302d; }
-  .button.primary:active:enabled { background: #000000; border-color: #000000; }
-  .button.primary:disabled { color: #5e5e59; background: #eaeae6; border-color: #dcdcd6; }
-  .button.danger-outline {
-    color: var(--fail);
-    background: var(--bg);
-    border-color: var(--fail-line);
+  .btn.primary {
+    background: var(--accent);
+    border-color: var(--accent-border);
+    color: var(--accent-ink);
   }
-  .button.danger-outline:hover:enabled { background: var(--fail-bg); border-color: #e29c9c; }
-  .button.danger-outline:active:enabled { background: #fce6e6; }
-  .button.danger-outline:disabled { color: #8c6a6a; background: #f6f2f2; border-color: #e6d6d6; }
-  .button.danger {
-    color: #ffffff;
-    background: var(--fail);
-    border-color: var(--fail);
+  .btn.primary:hover:enabled {
+    background: var(--accent-hover);
+    border-color: var(--accent-border-hover);
   }
-  .button.danger:hover:enabled { background: #991b1b; border-color: #991b1b; }
-  .button.danger:active:enabled { background: #7f1d1d; border-color: #7f1d1d; }
-  .button.danger:disabled { color: #8c6a6a; background: #f2e8e8; border-color: #e6d6d6; }
-  .button.link-quiet {
-    min-height: 24px;
-    padding: 0 8px;
-    font-size: 0.75rem;
-    border-color: transparent;
+  .btn.primary:active:enabled { background: var(--accent-active); }
+  .btn.primary:disabled {
+    background: var(--accent-disabled-bg);
+    border-color: var(--accent-disabled-border);
+    color: var(--accent-disabled-ink);
+  }
+  .btn.danger-isolated {
     background: transparent;
-    color: var(--fail-sub);
+    border: 1px dashed var(--fail-line);
+    color: var(--fail);
   }
-  .button.link-quiet:hover:enabled { background: rgba(185, 28, 28, 0.08); border-color: transparent; }
+  .btn.danger-isolated:hover:enabled,
+  .btn.danger-isolated:focus-visible {
+    background: var(--fail-bg);
+    border-style: solid;
+    border-color: var(--fail-line-hover);
+    color: var(--fail-hover-ink);
+  }
+  .btn.danger-isolated:disabled {
+    color: var(--fail-iso-disabled-ink);
+    border-color: var(--fail-iso-disabled-border);
+    background: transparent;
+  }
+  .btn.danger {
+    background: var(--fail-solid);
+    border-color: var(--fail-solid-border);
+    color: var(--ink-bright);
+  }
+  .btn.danger:hover:enabled { background: var(--fail-solid-hover); }
+  .btn.danger:disabled {
+    background: var(--fail-disabled-bg);
+    border-color: var(--fail-disabled-border);
+    color: var(--fail-disabled-ink);
+  }
+  .btn.quiet {
+    background: transparent;
+    border-color: transparent;
+    color: var(--ink-secondary);
+    padding: 0 10px;
+  }
+  .btn.quiet:hover:enabled {
+    background: var(--hover);
+    border-color: transparent;
+    color: var(--ink);
+  }
+  .btn[data-busy="true"] .icon {
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
 
+  /* 2. Contextual Full-Bleed Alert / Confirmation Strip */
+  .alert-strip {
+    display: flex;
+    flex-direction: column;
+  }
   .notice {
-    margin-top: 16px;
-    padding: 9px 12px;
-    border-radius: 6px;
-    border: 1px solid var(--warn-line);
+    padding: 10px var(--pad-edge);
+    border-bottom: 1px solid var(--warn-line);
     background: var(--warn-bg);
     color: var(--warn);
-    font-size: 0.8125rem;
-    line-height: 1.5;
+    font-size: var(--fs-body);
+    font-weight: 500;
   }
   .op-notice {
-    margin-top: 12px;
-    padding: 10px 12px;
-    border-radius: 6px;
-    border: 1px solid var(--fail-line);
+    padding: 11px var(--pad-edge);
+    border-bottom: 1px solid var(--fail-line);
     background: var(--fail-bg);
     color: var(--fail);
-    font-size: 0.8125rem;
-    line-height: 1.5;
+    font-size: var(--fs-body);
   }
   .op-notice-head {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 14px;
   }
   .op-notice-title { font-weight: 600; }
   .op-notice-sub {
-    margin-top: 3px;
-    font-size: 0.75rem;
+    margin-top: 4px;
+    font-size: var(--fs-meta);
     color: var(--fail-sub);
     font-variant-numeric: tabular-nums;
   }
-
-  .summary {
-    margin-top: 18px;
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    overflow: hidden;
-  }
-  .summary-item { padding: 14px 18px 15px; min-width: 0; }
-  .summary-item + .summary-item { border-left: 1px solid var(--line); }
-  .summary-item h2 { font-size: 0.75rem; font-weight: 500; line-height: 1.4; color: var(--quiet); }
-  .summary-item strong {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 6px;
-    min-height: 30px;
-    font-size: 1.25rem;
-    font-weight: 600;
-    line-height: 1.25;
-    letter-spacing: -.02em;
-    color: var(--ink);
-  }
-  .summary-item strong::before {
-    content: "";
-    inline-size: 7px;
-    block-size: 7px;
-    border-radius: 50%;
-    border: 1.5px solid #9e9e97;
-    background: transparent;
-    flex: none;
-  }
-  .card-row,
-  .egress-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px 10px;
-    flex-wrap: wrap;
-    margin-top: 6px;
-    min-height: 30px;
-  }
-  .card-row strong,
-  .egress-row strong { margin-top: 0; min-height: 0; }
-  .summary-item p {
-    margin-top: 6px;
-    font-size: 0.8125rem;
-    line-height: 1.45;
-    color: var(--muted);
-    overflow-wrap: anywhere;
-    font-variant-numeric: tabular-nums;
-  }
-  .summary-item p:empty { display: none; }
-  .summary-item .helper-note {
-    margin-top: 4px;
-    font-size: 0.75rem;
-    line-height: 1.45;
-    color: var(--quiet);
-  }
-  .summary-item .helper-note[data-active="true"] {
-    color: var(--unknown);
-    font-weight: 500;
-  }
-
-  .summary-item[data-status="pass"] strong { color: var(--pass); }
-  .summary-item[data-status="pass"] strong::before { border-color: var(--pass-dot); background: var(--pass-dot); }
-  .summary-item[data-status="fail"] { background: var(--fail-bg); }
-  .summary-item[data-status="fail"] h2,
-  .summary-item[data-status="fail"] p { color: var(--fail-sub); }
-  .summary-item[data-status="fail"] strong { color: var(--fail); }
-  .summary-item[data-status="fail"] strong::before { border-color: var(--fail-dot); background: var(--fail-dot); }
-  .summary-item[data-status="warn"] { background: var(--warn-bg); }
-  .summary-item[data-status="warn"] h2,
-  .summary-item[data-status="warn"] p { color: var(--warn-sub); }
-  .summary-item[data-status="warn"] strong { color: var(--warn); }
-  .summary-item[data-status="warn"] strong::before { border-color: var(--warn-dot); background: var(--warn-dot); }
-  .summary-item[data-status="unknown"] { background: var(--unknown-bg); }
-  .summary-item[data-status="unknown"] h2,
-  .summary-item[data-status="unknown"] p { color: var(--unknown-sub); }
-  .summary-item[data-status="unknown"] strong { color: var(--unknown); }
-  .summary-item[data-status="unknown"] strong::before { border-color: var(--unknown-dot); }
-  .summary-item[data-status="stopped"] strong { color: var(--stopped); }
-  .summary-item[data-status="stopped"] strong::before {
-    border-radius: 1.5px;
-    border-color: var(--stopped-dot);
-    background: var(--stopped-dot);
-  }
-
   .confirm-bar {
-    margin-top: 12px;
-    padding: 11px 14px;
-    border: 1px solid var(--fail-line);
-    border-radius: 8px;
+    padding: 11px var(--pad-edge);
+    border-bottom: 1px solid var(--fail-line);
     background: var(--fail-bg);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px 14px;
-    flex-wrap: wrap;
+    gap: 16px;
   }
   .confirm-bar p {
-    font-size: 0.8125rem;
-    font-weight: 500;
-    line-height: 1.5;
+    font-size: var(--fs-body);
+    font-weight: 600;
     color: var(--fail);
-    min-width: 0;
   }
   .confirm-actions {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
+    gap: 10px;
+    flex: none;
   }
 
-  .groups { margin-top: 24px; }
-  .group + .group { margin-top: 24px; }
-  .group h2 {
-    font-size: 0.875rem;
-    font-weight: 600;
-    line-height: 1.4;
-    color: var(--ink);
-    margin-bottom: 8px;
-  }
-  .checks {
-    border-top: 1px solid var(--line);
-    border-bottom: 1px solid var(--line);
-  }
-  .checks:empty::before {
-    content: "正在读取状态…";
-    display: block;
-    padding: 12px 10px;
-    font-size: 0.8125rem;
-    color: var(--quiet);
-  }
-  .checks[data-unavailable]:empty::before { content: "暂未取得状态"; }
-
-  details + details { border-top: 1px solid var(--line-soft); }
-  summary {
+  /* 3. Four-Column Edge-to-Edge Verdict Strip (zero floating cards) */
+  .verdict-strip {
     display: grid;
-    grid-template-columns: 208px minmax(0, 1fr) auto 16px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    background: var(--panel);
+    border-bottom: 1px solid var(--seam);
+  }
+  .verdict-cell {
+    padding: 13px var(--pad-edge);
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    background: var(--panel);
+    transition: background-color 140ms var(--ease);
+  }
+  .verdict-cell + .verdict-cell { border-left: 1px solid var(--seam); }
+  .verdict-head {
+    display: flex;
     align-items: center;
-    column-gap: 16px;
-    min-height: 38px;
-    padding: 8px 10px;
-    cursor: pointer;
-    list-style: none;
-    transition: background-color .15s ease;
+    justify-content: space-between;
+    gap: 12px;
   }
-  summary::-webkit-details-marker { display: none; }
-  summary:hover { background: var(--surface-hover); }
-  details[open] > summary { background: var(--surface); }
-  summary::after {
-    content: "";
-    grid-column: 4;
-    justify-self: end;
-    inline-size: 6px;
-    block-size: 6px;
-    border-right: 1.5px solid #8a8a84;
-    border-bottom: 1.5px solid #8a8a84;
-    transform: rotate(45deg);
-    margin-top: -3px;
-    transition: transform .15s ease, margin-top .15s ease;
+  .verdict-cell h2 {
+    font-size: var(--fs-meta);
+    font-weight: 600;
+    color: var(--ink-muted);
+    letter-spacing: 0.01em;
   }
-  details[open] > summary::after { transform: rotate(225deg); margin-top: 3px; }
-
-  .label {
-    grid-column: 1;
-    font-size: 0.875rem;
-    font-weight: 500;
-    line-height: 1.4;
+  .verdict-ratio {
+    font-family: var(--font-mono);
+    font-size: var(--fs-meta);
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .verdict-main {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 2px;
+  }
+  .verdict-cell strong {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-size: var(--fs-verdict);
+    font-weight: 650;
+    line-height: 1.2;
+    letter-spacing: -0.025em;
     color: var(--ink);
-    min-width: 0;
   }
-  .row-value {
-    grid-column: 2;
-    font-size: 0.8125rem;
-    line-height: 1.4;
-    color: var(--muted);
-    min-width: 0;
+  .verdict-cell strong::before {
+    content: "";
+    width: var(--verdict-dot);
+    height: var(--verdict-dot);
+    border-radius: 50%;
+    border: 1.5px solid var(--stopped);
+    background: transparent;
+    flex: none;
+  }
+  .verdict-sub {
+    font-size: var(--fs-meta);
+    color: var(--ink-secondary);
     overflow-wrap: anywhere;
     font-variant-numeric: tabular-nums;
   }
-  .badge {
-    grid-column: 3;
-    justify-self: end;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 0.8125rem;
+  .verdict-sub:empty { display: none; }
+  .helper-note {
+    font-size: var(--fs-meta);
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .helper-note[data-active="true"] {
+    color: var(--unknown);
     font-weight: 500;
-    line-height: 1.3;
-    white-space: nowrap;
-    color: var(--quiet);
   }
-  .badge::before {
-    content: "";
-    inline-size: 6px;
-    block-size: 6px;
-    border-radius: 50%;
-    background: #a3a39c;
-    flex: none;
+
+  .verdict-cell[data-status="pass"] strong { color: var(--pass); }
+  .verdict-cell[data-status="pass"] strong::before { border-color: var(--pass); background: var(--pass); }
+  .verdict-cell[data-status="fail"] { background: var(--fail-bg); }
+  .verdict-cell[data-status="fail"] h2,
+  .verdict-cell[data-status="fail"] .verdict-sub,
+  .verdict-cell[data-status="fail"] .verdict-ratio { color: var(--fail-sub); }
+  .verdict-cell[data-status="fail"] strong { color: var(--fail); }
+  .verdict-cell[data-status="fail"] strong::before { border-color: var(--fail); background: var(--fail); }
+  .verdict-cell[data-status="warn"] { background: var(--warn-bg); }
+  .verdict-cell[data-status="warn"] h2,
+  .verdict-cell[data-status="warn"] .verdict-sub,
+  .verdict-cell[data-status="warn"] .verdict-ratio { color: var(--warn-sub); }
+  .verdict-cell[data-status="warn"] strong { color: var(--warn); }
+  .verdict-cell[data-status="warn"] strong::before { border-color: var(--warn); background: var(--warn); }
+  .verdict-cell[data-status="unknown"] { background: var(--unknown-bg); }
+  .verdict-cell[data-status="unknown"] h2,
+  .verdict-cell[data-status="unknown"] .verdict-sub,
+  .verdict-cell[data-status="unknown"] .verdict-ratio { color: var(--unknown-sub); }
+  .verdict-cell[data-status="unknown"] strong { color: var(--unknown); }
+  .verdict-cell[data-status="unknown"] strong::before { border-color: var(--unknown); background: transparent; }
+  .verdict-cell[data-status="stopped"] { background: var(--stopped-bg); }
+  .verdict-cell[data-status="stopped"] strong { color: var(--stopped); }
+  .verdict-cell[data-status="stopped"] strong::before {
+    border-radius: 0;
+    border-color: var(--stopped);
+    background: var(--stopped);
   }
-  .badge[data-status="pass"] { color: var(--pass); }
-  .badge[data-status="pass"]::before { background: var(--pass-dot); }
-  .badge[data-status="fail"] { color: var(--fail); font-weight: 600; }
-  .badge[data-status="fail"]::before { background: var(--fail-dot); }
-  .badge[data-status="warn"] { color: var(--warn); font-weight: 600; }
-  .badge[data-status="warn"]::before { background: var(--warn-dot); }
-  .badge[data-status="unknown"] { color: var(--unknown); font-weight: 600; }
-  .badge[data-status="unknown"]::before { background: transparent; border: 1.5px solid var(--unknown-dot); }
-  .badge[data-status="not_run"]::before { background: transparent; border: 1.5px solid #9e9e97; }
-  .badge[data-status="stopped"] { color: var(--stopped); }
-  .badge[data-status="stopped"]::before { border-radius: 1px; background: var(--stopped-dot); }
-  .badge[data-status="info"] { color: var(--muted); }
-  .badge[data-status="info"]::before { background: #6b7280; }
+  .verdict-cell[data-status="info"] strong { color: var(--info); }
+  .verdict-cell[data-status="info"] strong::before { border-color: var(--info); background: var(--info); }
 
-  details:has(> summary > .badge[data-status="fail"]) > summary { background: var(--fail-bg); }
-  details:has(> summary > .badge[data-status="fail"]) > summary:hover { background: #fce9e9; }
-  details:has(> summary > .badge[data-status="fail"]) > summary .row-value { color: var(--fail-sub); }
-  details:has(> summary > .badge[data-status="warn"]) > summary { background: var(--warn-bg); }
-  details:has(> summary > .badge[data-status="warn"]) > summary:hover { background: #fdf5db; }
-  details:has(> summary > .badge[data-status="warn"]) > summary .row-value { color: var(--warn-sub); }
-  details:has(> summary > .badge[data-status="unknown"]) > summary { background: var(--unknown-bg); }
-  details:has(> summary > .badge[data-status="unknown"]) > summary:hover { background: #eceff9; }
-  details:has(> summary > .badge[data-status="unknown"]) > summary .row-value { color: var(--unknown-sub); }
-
-  .evidence {
-    margin: 0;
-    padding: 10px 10px 12px;
-    background: var(--surface);
-    border-top: 1px solid var(--line-soft);
+  /* 4. Main Two-Column Seam-Tiled Workspace */
+  .main-grid {
+    flex: 1 1 auto;
     display: grid;
-    grid-template-columns: 208px minmax(0, 1fr);
-    column-gap: 16px;
-    row-gap: 6px;
-    font-size: 0.8125rem;
-    line-height: 1.5;
+    grid-template-columns: minmax(0, 1.24fr) minmax(0, 1fr);
+    min-height: 0;
   }
-  .evidence dt { padding-left: 14px; color: var(--quiet); font-size: 0.75rem; font-weight: 500; }
-  .evidence dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-  details:has(> summary > .badge[data-status="fail"]) > .evidence { background: var(--fail-bg); }
-  details:has(> summary > .badge[data-status="fail"]) > .evidence dt { color: var(--fail-sub); }
-  details:has(> summary > .badge[data-status="warn"]) > .evidence { background: var(--warn-bg); }
-  details:has(> summary > .badge[data-status="warn"]) > .evidence dt { color: var(--warn-sub); }
-  details:has(> summary > .badge[data-status="unknown"]) > .evidence { background: var(--unknown-bg); }
-  details:has(> summary > .badge[data-status="unknown"]) > .evidence dt { color: var(--unknown-sub); }
-
-  .sample {
-    margin-top: 14px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    overflow: hidden;
-  }
-  .sample:has(.badge[data-status="fail"]) { border-color: var(--fail-line); }
-  .sample:has(.badge[data-status="warn"]) { border-color: var(--warn-line); }
-  .sample:has(.badge[data-status="unknown"]) { border-color: var(--unknown-line); }
-  .sample summary { padding: 10px 14px; }
-  .sample .label { font-weight: 600; }
-  .sample .evidence {
-    padding: 12px 14px 14px;
-    grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
-    column-gap: 14px;
-    row-gap: 7px;
-  }
-  .sample .evidence dt { padding-left: 0; }
-  .sample .evidence dd.span-all { grid-column: 2 / -1; }
-  .sample .evidence dd.lead { font-weight: 500; }
-  .sample .evidence dd.pair-left { padding-inline-end: 24px; }
-  .mono { font-family: var(--font-mono); font-size: 0.75rem; }
-
-  .audit-card {
-    margin-top: 24px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    overflow: hidden;
+  .pane-left {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    border-right: 1px solid var(--seam);
     background: var(--bg);
   }
-  .audit-card > summary {
-    grid-template-columns: max-content minmax(0, 1fr) auto 16px;
-    padding: 10px 14px;
-  }
-  .audit-card > summary .label { font-weight: 600; }
-  .audit-body {
-    padding: 14px 16px 16px;
-    border-top: 1px solid var(--line-soft);
+  .pane-right {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
     background: var(--bg);
   }
-  .audit-note {
-    font-size: 0.8125rem;
-    line-height: 1.55;
-    color: var(--muted);
-  }
-  .audit-actions {
-    margin-top: 12px;
+
+  /* Shared Seam-Bounded Section Header */
+  .pane-bar {
+    min-height: var(--pane-bar-h);
+    padding: 7px var(--pad-x);
+    background: var(--panel);
+    border-bottom: 1px solid var(--seam);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px 14px;
-    flex-wrap: wrap;
-  }
-  .audit-action-group {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .audit-hint {
-    font-size: 0.75rem;
-    color: var(--quiet);
-  }
-  .audit-subhint {
-    margin-top: 6px;
-    font-size: 0.75rem;
-    line-height: 1.45;
-    color: var(--quiet);
-  }
-  .audit-results {
-    margin-top: 14px;
-    display: grid;
     gap: 14px;
   }
+  .pane-left > .pane-bar,
+  .pane-left > .group-subbar {
+    padding-left: var(--pad-edge);
+  }
+  .pane-right > .egress-pane > .pane-bar,
+  .pane-right > .audit-pane > .pane-bar {
+    padding-right: var(--pad-edge);
+  }
+  .pane-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+  .pane-bar h2,
+  .pane-bar h3 {
+    font-size: var(--fs-heading);
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .pane-summary {
+    font-family: var(--font-mono);
+    font-size: var(--fs-data);
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .pane-summary[data-tone="pass"] { color: var(--pass); }
+  .pane-summary[data-tone="fail"] { color: var(--fail); }
+  .pane-summary[data-tone="warn"] { color: var(--warn); }
+  .pane-summary[data-tone="unknown"] { color: var(--unknown); }
+  .pane-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex: none;
+  }
+
+  /* Hairline Underline Filter Tabs (no pill box) */
+  .tab-strip {
+    display: inline-flex;
+    align-items: center;
+    gap: 18px;
+  }
+  .tab-btn {
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--ink-muted);
+    padding: 5px 2px;
+    font-size: var(--fs-data);
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: color 140ms var(--ease), border-color 140ms var(--ease);
+  }
+  .tab-btn:hover { color: var(--ink); }
+  .tab-btn[aria-pressed="true"] {
+    color: var(--ink);
+    border-bottom-color: var(--focus);
+    font-weight: 600;
+  }
+  .tab-count {
+    font-family: var(--font-mono);
+    font-size: var(--fs-data);
+    color: var(--ink-muted);
+  }
+  .tab-count[data-tone="fail"] { color: var(--fail); font-weight: 600; }
+
+  /* Left Workbench: Runtime (2-up) + Network/Guest (side-by-side) + Live Inspector */
+  .group-subbar {
+    min-height: var(--subbar-h);
+    padding: 7px var(--pad-x);
+    background: var(--panel-alt);
+    border-bottom: 1px solid var(--seam);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .checks-col:first-child .group-subbar {
+    padding-left: var(--pad-edge);
+  }
+  .group-subbar h3 {
+    font-size: var(--fs-data);
+    font-weight: 600;
+    color: var(--ink-secondary);
+  }
+  .group-stat {
+    font-family: var(--font-mono);
+    font-size: var(--fs-meta);
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-muted);
+  }
+  .group-stat[data-tone="pass"] { color: var(--pass); }
+  .group-stat[data-tone="fail"] { color: var(--fail); }
+  .group-stat[data-tone="unknown"] { color: var(--unknown); }
+
+  .checks-runtime {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    background: var(--seam-soft);
+    gap: 1px;
+    border-bottom: 1px solid var(--seam);
+  }
+  .checks-runtime[data-single="true"] { grid-template-columns: 1fr; }
+  .checks-runtime .check-row:nth-child(odd) {
+    padding-left: var(--pad-edge);
+  }
+
+  .checks-columns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .checks-col {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .checks-col + .checks-col { border-left: 1px solid var(--seam); }
+  .checks-col:first-child .check-row {
+    padding-left: var(--pad-edge);
+  }
+
+  .checks-list {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    flex: 1 1 auto;
+  }
+
+  .check-row {
+    width: 100%;
+    border: 0;
+    border-bottom: 1px solid var(--seam-soft);
+    background: var(--bg);
+    padding: 8px var(--pad-x);
+    min-height: var(--check-row-h);
+    display: grid;
+    grid-template-columns: minmax(142px, 174px) minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 14px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 120ms var(--ease);
+  }
+  .checks-runtime .check-row { border-bottom: 0; }
+  .checks-list .check-row:last-child { border-bottom: 0; }
+  .check-row:hover { background: var(--hover); }
+  .check-row[data-selected="true"] { background: var(--selected); }
+
+  .check-row[data-status="fail"] { background: var(--fail-bg); }
+  .check-row[data-status="fail"]:hover,
+  .check-row[data-status="fail"][data-selected="true"] { background: var(--fail-bg-hover); }
+  .check-row[data-status="warn"] { background: var(--warn-bg); }
+  .check-row[data-status="warn"]:hover,
+  .check-row[data-status="warn"][data-selected="true"] { background: var(--warn-bg-hover); }
+  .check-row[data-status="unknown"] { background: var(--unknown-bg); }
+  .check-row[data-status="unknown"]:hover,
+  .check-row[data-status="unknown"][data-selected="true"] { background: var(--unknown-bg-hover); }
+
+  .check-name {
+    font-size: var(--fs-body);
+    font-weight: 500;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .check-row[data-selected="true"] .check-name { color: var(--ink-bright); font-weight: 600; }
+  .check-val {
+    font-size: var(--fs-data);
+    color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
+  }
+  .check-row[data-status="fail"] .check-val { color: var(--fail-sub); }
+  .check-row[data-status="warn"] .check-val { color: var(--warn-sub); }
+  .check-row[data-status="unknown"] .check-val { color: var(--unknown-sub); }
+
+  /* Plain Typographic Status (NO rounded pill boxes!) */
+  .state-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: var(--fs-data);
+    font-weight: 500;
+    white-space: nowrap;
+    color: var(--ink-muted);
+  }
+  .state-text::before {
+    content: "";
+    width: var(--state-dot);
+    height: var(--state-dot);
+    border-radius: 50%;
+    background: var(--stopped);
+    flex: none;
+  }
+  .state-text[data-status="pass"] { color: var(--pass); }
+  .state-text[data-status="pass"]::before { background: var(--pass); }
+  .state-text[data-status="fail"] { color: var(--fail); font-weight: 600; }
+  .state-text[data-status="fail"]::before { background: var(--fail); }
+  .state-text[data-status="warn"] { color: var(--warn); font-weight: 600; }
+  .state-text[data-status="warn"]::before { background: var(--warn); }
+  .state-text[data-status="unknown"] { color: var(--unknown); font-weight: 600; }
+  .state-text[data-status="unknown"]::before { background: transparent; border: 1.5px solid var(--unknown); }
+  .state-text[data-status="not_run"] { color: var(--ink-dim); }
+  .state-text[data-status="not_run"]::before { background: transparent; border: 1.5px solid var(--ink-dim); }
+  .state-text[data-status="stopped"] { color: var(--stopped); }
+  .state-text[data-status="stopped"]::before { border-radius: 0; background: var(--stopped); }
+  .state-text[data-status="info"] { color: var(--info); }
+  .state-text[data-status="info"]::before { background: var(--info); }
+
+  .checks-empty {
+    padding: 16px var(--pad-x);
+    font-size: var(--fs-body);
+    color: var(--pass);
+    background: var(--pass-bg);
+  }
+  .checks-placeholder {
+    padding: 16px var(--pad-edge);
+    font-size: var(--fs-body);
+    color: var(--ink-muted);
+  }
+
+  /* Bottom Master-Detail Evidence Specification Sheet (2-Tier, 50% Centerline Aligned) */
+  .inspector {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--seam);
+    background: var(--bg);
+    min-height: 220px;
+  }
+  .inspector-head {
+    min-height: var(--pane-bar-h);
+    padding: 7px var(--pad-x) 7px var(--pad-edge);
+    background: var(--panel-alt);
+    border-bottom: 1px solid var(--seam);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .inspector-title-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .inspector-title-row h3 {
+    font-size: var(--fs-heading);
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .inspector-target {
+    font-family: var(--font-mono);
+    font-size: var(--fs-meta);
+    color: var(--ink-muted);
+    white-space: nowrap;
+  }
+  .inspector-body {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+  }
+  .inspector-compare {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-bottom: 1px solid var(--seam-soft);
+    background: var(--panel);
+  }
+  .inspector-compare-cell {
+    padding: 13px var(--pad-x);
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .inspector-compare-cell:first-child {
+    padding-left: var(--pad-edge);
+  }
+  .inspector-compare-cell + .inspector-compare-cell {
+    border-left: 1px solid var(--seam);
+  }
+  .inspector-label {
+    font-size: var(--fs-meta);
+    font-weight: 500;
+    color: var(--ink-muted);
+  }
+  .inspector-primary {
+    font-size: var(--fs-heading);
+    font-weight: 600;
+    color: var(--ink);
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+  }
+  .inspector-primary[data-status="fail"] { color: var(--fail); }
+  .inspector-primary[data-status="warn"] { color: var(--warn); }
+  .inspector-primary[data-status="unknown"] { color: var(--unknown); }
+  .inspector-primary[data-status="stopped"] { color: var(--stopped); }
+
+  .inspector-specs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    background: var(--seam-soft);
+    gap: 1px;
+    border-bottom: 1px solid var(--seam-soft);
+  }
+  .inspector-specs[data-cols="3"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .inspector-spec-cell {
+    padding: 12px var(--pad-x);
+    background: var(--bg);
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .inspector-spec-cell[data-edge="left"] {
+    padding-left: var(--pad-edge);
+  }
+  .inspector-spec-cell.span-all {
+    grid-column: 1 / -1;
+    padding-left: var(--pad-edge);
+  }
+  .inspector-spec-val {
+    font-size: var(--fs-body);
+    color: var(--ink);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+  }
+  .inspector-spec-val.mono {
+    font-size: var(--fs-data);
+    color: var(--ink);
+  }
+
+  /* Right Workbench Top Pane: Public Egress Assay */
+  .egress-pane {
+    border-bottom: 1px solid var(--seam);
+    background: var(--panel);
+  }
+  .egress-pane[data-status="fail"] .pane-bar { background: var(--fail-bg); border-bottom-color: var(--fail-line); }
+  .egress-pane[data-status="warn"] .pane-bar { background: var(--warn-bg); border-bottom-color: var(--warn-line); }
+  .egress-empty {
+    padding: 14px var(--pad-edge) 14px var(--pad-x);
+    font-size: var(--fs-data);
+    color: var(--ink-muted);
+    background: var(--bg);
+  }
+  .egress-compare {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-bottom: 1px solid var(--seam-soft);
+    background: var(--bg);
+  }
+  .egress-col {
+    padding: 12px var(--pad-x);
+    min-width: 0;
+  }
+  .egress-col:last-child { padding-right: var(--pad-edge); }
+  .egress-col + .egress-col { border-left: 1px solid var(--seam-soft); }
+  .egress-col-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: var(--fs-meta);
+    color: var(--ink-muted);
+  }
+  .egress-match {
+    font-size: var(--fs-meta);
+    font-weight: 600;
+  }
+  .egress-match[data-tone="pass"] { color: var(--pass); }
+  .egress-match[data-tone="fail"] { color: var(--fail); }
+  .egress-match[data-tone="warn"] { color: var(--warn); }
+  .egress-actual {
+    margin-top: 5px;
+    font-family: var(--font-mono);
+    font-size: var(--fs-heading);
+    font-weight: 600;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+  }
+  .egress-verdict {
+    margin-top: 5px;
+    font-size: var(--fs-body);
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .egress-expected {
+    margin-top: 3px;
+    font-size: var(--fs-meta);
+    color: var(--ink-muted);
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+  }
+  .egress-meta-dl {
+    padding: 10px var(--pad-edge) 11px var(--pad-x);
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
+    column-gap: 16px;
+    row-gap: 6px;
+    font-size: var(--fs-meta);
+    background: var(--panel);
+  }
+  .egress-meta-dl dt { color: var(--ink-muted); font-weight: 500; white-space: nowrap; }
+  .egress-meta-dl dd { margin: 0; color: var(--ink-secondary); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .egress-meta-dl dd.mono { font-size: var(--fs-meta); }
+
+  /* Right Workbench Main Pane: Guest Firefox FuckClaude Assay */
+  .audit-pane {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    min-height: 0;
+  }
+  .audit-subbar {
+    padding: 8px var(--pad-edge) 8px var(--pad-x);
+    border-bottom: 1px solid var(--seam-soft);
+    background: var(--panel);
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px 20px;
+    flex-wrap: wrap;
+    font-size: var(--fs-meta);
+  }
+  .audit-hint { color: var(--ink-secondary); }
+  .audit-note { color: var(--ink-muted); }
+
+  .audit-empty {
+    padding: 22px var(--pad-edge) 22px var(--pad-x);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--seam-soft);
+  }
+  .audit-empty-col {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .audit-empty-col strong {
+    font-size: var(--fs-body);
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .audit-empty-col p {
+    font-size: var(--fs-data);
+    color: var(--ink-muted);
+    line-height: 1.55;
+  }
+
+  .audit-results {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+  }
   .audit-banner {
-    padding: 9px 12px;
-    border-radius: 6px;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    color: var(--muted);
-    font-size: 0.8125rem;
-    line-height: 1.5;
+    padding: 10px var(--pad-edge) 10px var(--pad-x);
+    border-bottom: 1px solid var(--seam);
+    background: var(--panel-alt);
+    color: var(--ink-secondary);
+    font-size: var(--fs-body);
   }
   .audit-banner[data-tone="warn"] {
-    border-color: var(--warn-line);
     background: var(--warn-bg);
+    border-bottom-color: var(--warn-line);
     color: var(--warn);
   }
   .audit-banner[data-tone="unknown"] {
-    border-color: var(--unknown-line);
     background: var(--unknown-bg);
+    border-bottom-color: var(--unknown-line);
     color: var(--unknown);
   }
-  .audit-overview {
+
+  /* Emission-Line Score Calibration Header */
+  .audit-score-band {
+    padding: 12px var(--pad-edge) 12px var(--pad-x);
+    border-bottom: 1px solid var(--seam);
+    background: var(--panel);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .audit-score-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px 16px;
-    flex-wrap: wrap;
-    padding: 12px 14px;
-    border-radius: 6px;
-    border: 1px solid var(--line);
-    background: var(--surface);
+    gap: 20px;
   }
   .audit-score-block {
     display: flex;
     align-items: baseline;
-    gap: 10px;
-    flex-wrap: wrap;
+    gap: 12px;
+    white-space: nowrap;
   }
   .audit-score {
-    font-size: 1.25rem;
-    font-weight: 600;
-    line-height: 1.25;
-    letter-spacing: -.02em;
+    font-family: var(--font-mono);
+    font-size: var(--fs-score);
+    font-weight: 700;
+    line-height: 1.05;
+    letter-spacing: -0.03em;
     font-variant-numeric: tabular-nums;
     color: var(--ink);
   }
   .audit-score-muted {
-    font-size: 0.9375rem;
+    font-size: var(--fs-heading);
     font-weight: 600;
-    color: var(--muted);
+    color: var(--ink-secondary);
   }
-  .audit-meta-tags {
+  .band-label {
+    font-size: var(--fs-data);
+    font-weight: 600;
+  }
+  .band-label[data-tone="pass"] { color: var(--pass); }
+  .band-label[data-tone="warn"] { color: var(--warn); }
+  .band-label[data-tone="fail"] { color: var(--fail); }
+  .band-label[data-tone="local"] { color: var(--ink-muted); }
+
+  .score-gauge {
+    flex: 1 1 250px;
+    max-width: 360px;
+    height: 30px;
+    display: block;
+  }
+  .gauge-rail-low { fill: var(--pass-rail); }
+  .gauge-rail-mid { fill: var(--warn-rail); }
+  .gauge-rail-high { fill: var(--fail-rail); }
+  .gauge-rail-muted { fill: var(--meter-muted); }
+  .gauge-tick { stroke: var(--meter-tick); stroke-width: 1; }
+  .gauge-label { font-family: var(--font-mono); font-size: 0.75rem; fill: var(--ink-muted); }
+  .gauge-marker { fill: var(--ink); }
+  .gauge-marker[data-tone="pass"] { fill: var(--pass); }
+  .gauge-marker[data-tone="warn"] { fill: var(--warn); }
+  .gauge-marker[data-tone="fail"] { fill: var(--fail); }
+
+  .audit-meta-line {
     display: flex;
     align-items: center;
-    gap: 6px 8px;
+    justify-content: space-between;
+    gap: 10px 18px;
     flex-wrap: wrap;
-    font-size: 0.75rem;
-    color: var(--muted);
+    font-size: var(--fs-meta);
+    color: var(--ink-muted);
     font-variant-numeric: tabular-nums;
   }
-  .pill {
-    display: inline-flex;
+  .audit-meta-line .mono { font-size: var(--fs-meta); }
+  .audit-meta-items {
+    display: flex;
     align-items: center;
-    padding: 2px 7px;
-    border-radius: 4px;
-    border: 1px solid var(--line);
-    background: var(--bg);
-    color: var(--muted);
-    font-size: 0.75rem;
-    font-weight: 500;
-    line-height: 1.35;
-    white-space: nowrap;
+    gap: 12px;
+    flex-wrap: wrap;
   }
-  .pill[data-tone="pass"] {
-    border-color: var(--pass-line);
-    background: var(--pass-bg);
-    color: var(--pass);
-  }
-  .pill[data-tone="warn"] {
-    border-color: var(--warn-line);
-    background: var(--warn-bg);
-    color: var(--warn);
-  }
-  .pill[data-tone="fail"] {
-    border-color: var(--fail-line);
-    background: var(--fail-bg);
-    color: var(--fail);
-  }
-  .pill[data-tone="unknown"] {
-    border-color: var(--unknown-line);
-    background: var(--unknown-bg);
-    color: var(--unknown);
-  }
-  .pill[data-tone="local"] {
-    border-color: var(--line);
-    background: var(--surface);
-    color: var(--quiet);
-  }
-  .audit-section-title {
-    font-size: 0.8125rem;
+  .meta-flag { color: var(--ink-secondary); }
+  .meta-flag[data-tone="pass"] { color: var(--pass); }
+  .meta-flag[data-tone="warn"] { color: var(--warn); }
+
+  /* 10 Weighted Signals Table */
+  .audit-signals-head {
+    padding: 7px var(--pad-edge) 7px var(--pad-x);
+    background: var(--panel-alt);
+    border-bottom: 1px solid var(--seam);
+    display: grid;
+    grid-template-columns: minmax(150px, 174px) 92px minmax(0, 1fr) 40px 56px;
+    column-gap: 10px;
+    font-size: var(--fs-meta);
     font-weight: 600;
-    color: var(--ink);
-    margin-bottom: 6px;
+    color: var(--ink-muted);
   }
+  .audit-signals-head span:nth-child(4),
+  .audit-signals-head span:nth-child(5) { text-align: right; }
+
   .audit-signals {
-    border-top: 1px solid var(--line);
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px solid var(--seam);
   }
   .signal-row {
     display: grid;
-    grid-template-columns: minmax(150px, 196px) auto minmax(0, 1fr) 48px auto;
+    grid-template-columns: minmax(150px, 174px) 92px minmax(0, 1fr) 40px 56px;
     align-items: center;
-    column-gap: 12px;
-    padding: 7px 6px;
-    font-size: 0.8125rem;
-    line-height: 1.4;
+    column-gap: 10px;
+    padding: 5px var(--pad-edge) 5px var(--pad-x);
+    min-height: var(--signal-row-h);
+    font-size: var(--fs-data);
+    border-bottom: 1px solid var(--seam-soft);
+    background: var(--bg);
   }
-  .signal-row + .signal-row { border-top: 1px solid var(--line-soft); }
+  .signal-row:last-child { border-bottom: 0; }
+  .signal-row[data-hit="true"] { background: var(--warn-bg); }
   .signal-name {
     display: flex;
     align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    font-weight: 500;
-    color: var(--ink);
+    gap: 7px;
     min-width: 0;
+    color: var(--ink);
+    font-size: var(--fs-body);
+    font-weight: 500;
   }
   .tag-claude {
-    font-size: 0.6875rem;
+    font-size: var(--fs-meta);
     font-weight: 500;
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 3px;
     border: 1px solid var(--unknown-line);
     background: var(--unknown-bg);
     color: var(--unknown);
     white-space: nowrap;
   }
+  .signal-meter {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
   .signal-weight {
-    font-size: 0.75rem;
-    color: var(--quiet);
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-  }
-  .signal-raw {
-    color: var(--muted);
-    min-width: 0;
-    overflow-wrap: anywhere;
     font-family: var(--font-mono);
-    font-size: 0.75rem;
+    font-size: var(--fs-data);
+    color: var(--ink-muted);
+    width: 22px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    flex: none;
   }
+  .sig-bar {
+    width: 64px;
+    height: 6px;
+    display: block;
+    flex: none;
+  }
+  .sig-bar-bg { fill: var(--meter-bg); }
+  .sig-bar-cap { fill: var(--meter-cap); }
+  .sig-bar-fill { fill: var(--warn); }
+  .sig-bar-fill[data-high="true"] { fill: var(--fail); }
+
+  .signal-raw {
+    color: var(--ink-secondary);
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-family: var(--font-mono);
+    font-size: var(--fs-data);
+  }
+  .signal-row[data-hit="true"] .signal-raw { color: var(--warn-sub); }
   .signal-contrib {
     text-align: right;
     font-family: var(--font-mono);
-    font-size: 0.75rem;
-    color: var(--ink);
+    font-size: var(--fs-data);
+    color: var(--ink-muted);
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
   }
-  .audit-env-grid {
+  .signal-row[data-hit="true"] .signal-contrib { color: var(--warn); font-weight: 600; }
+  .signal-verdict {
+    text-align: right;
+    font-size: var(--fs-data);
+    font-weight: 500;
+    white-space: nowrap;
+    color: var(--ink-muted);
+  }
+  .signal-verdict[data-tone="pass"] { color: var(--pass); }
+  .signal-verdict[data-tone="warn"] { color: var(--warn); font-weight: 600; }
+  .signal-verdict[data-tone="unknown"] { color: var(--unknown); }
+
+  /* Bottom Right Split: 4 Automation Checks | 3 Device Telemetry Specs */
+  .audit-bottom-split {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    overflow: hidden;
+    grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
+    flex: 1 1 auto;
+    background: var(--panel);
+  }
+  .audit-subcol {
+    padding: 12px var(--pad-x) 14px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .audit-subcol + .audit-subcol {
+    border-left: 1px solid var(--seam);
+    padding-right: var(--pad-edge);
+  }
+  .audit-subcol h3 {
+    font-size: var(--fs-meta);
+    font-weight: 600;
+    color: var(--ink-muted);
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--seam-soft);
+  }
+  .audit-env-list {
+    display: flex;
+    flex-direction: column;
   }
   .audit-env-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 12px;
+    min-height: var(--env-row-h);
+    padding: 5px 0;
+    border-bottom: 1px solid var(--seam-soft);
+    font-size: var(--fs-data);
+  }
+  .audit-env-item:last-child { border-bottom: 0; }
+  .audit-env-left {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+  }
+  .audit-env-name {
+    color: var(--ink);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .audit-env-detail {
+    color: var(--ink-muted);
+    font-family: var(--font-mono);
+    font-size: var(--fs-meta);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .audit-env-status {
+    font-size: var(--fs-data);
+    font-weight: 500;
+    white-space: nowrap;
+    color: var(--ink-muted);
+  }
+  .audit-env-status[data-tone="pass"] { color: var(--pass); }
+  .audit-env-status[data-tone="warn"] { color: var(--warn); font-weight: 600; }
+  .audit-env-status[data-tone="unknown"] { color: var(--unknown); }
+
+  .audit-device-list {
+    display: flex;
+    flex-direction: column;
+  }
+  .audit-device-row {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    align-items: baseline;
+    column-gap: 14px;
+    min-height: var(--env-row-h);
+    padding: 5px 0;
+    border-bottom: 1px solid var(--seam-soft);
+    font-size: var(--fs-data);
+  }
+  .audit-device-row:last-child { border-bottom: 0; }
+  .audit-device-key {
+    color: var(--ink-muted);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .audit-device-val {
+    color: var(--ink-secondary);
+    overflow-wrap: anywhere;
+    font-family: var(--font-mono);
+    font-size: var(--fs-meta);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 5. Bottom Status Footer Seam */
+  .page-footer {
+    min-height: var(--footer-h);
+    padding: 7px var(--pad-edge);
+    border-top: 1px solid var(--seam);
+    background: var(--bg);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 8px 12px;
-    border-bottom: 1px solid var(--line-soft);
-    font-size: 0.8125rem;
+    gap: 20px;
+    font-size: var(--fs-meta);
+    color: var(--ink-muted);
   }
-  .audit-env-item:nth-child(odd) { border-right: 1px solid var(--line-soft); }
-  .audit-env-item:nth-last-child(-n+2) { border-bottom: 0; }
-  .audit-env-meta { min-width: 0; }
-  .audit-env-name { font-weight: 500; color: var(--ink); }
-  .audit-env-detail {
-    margin-top: 2px;
-    font-size: 0.75rem;
-    color: var(--quiet);
-    font-family: var(--font-mono);
-    overflow-wrap: anywhere;
-  }
-  .audit-device-dl {
-    margin: 0;
-    padding: 10px 12px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--surface);
-    display: grid;
-    grid-template-columns: 120px minmax(0, 1fr);
-    column-gap: 14px;
-    row-gap: 6px;
-    font-size: 0.8125rem;
-    line-height: 1.45;
-  }
-  .audit-device-dl dt { color: var(--quiet); font-size: 0.75rem; font-weight: 500; }
-  .audit-device-dl dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-  .audit-footer {
-    margin-top: 12px;
-    font-size: 0.75rem;
-    line-height: 1.5;
-    color: var(--quiet);
-  }
+  .page-footer .mono { font-size: var(--fs-meta); }
 
-  footer {
-    margin-top: 22px;
-    font-size: 0.75rem;
-    line-height: 1.6;
-    color: var(--quiet);
-  }
-  [hidden] { display: none !important; }
-
-  @media (max-width: 760px) {
-    .page { width: calc(100% - 32px); padding-block: 18px 28px; }
-    .summary { grid-template-columns: 1fr; }
-    .summary-item { padding: 12px 14px 13px; }
-    .summary-item + .summary-item { border-left: 0; border-top: 1px solid var(--line); }
-    .summary-item strong { min-height: 0; font-size: 1.125rem; }
-  }
-  @media (max-width: 680px) {
-    h1 { font-size: 1.125rem; }
-    .groups { margin-top: 20px; }
-    .group + .group { margin-top: 20px; }
-    summary, .sample summary, .audit-card > summary {
-      grid-template-columns: minmax(0, 1fr) auto 14px;
-      column-gap: 10px;
-      row-gap: 2px;
-      padding: 10px 8px;
+  /* 2560x1440 QHD Calibration (eliminates dead voids, scales columns & breathing room) */
+  @media (min-width: 2240px) {
+    .topbar { padding: 12px var(--pad-edge); }
+    .topbar-left { gap: 18px; }
+    .topbar-meta { gap: 18px; }
+    .destructive-zone { margin-left: 32px; padding-left: 32px; }
+    .verdict-cell { padding: 20px var(--pad-edge); gap: 8px; }
+    .main-grid { grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr); }
+    .check-row {
+      padding: 12px var(--pad-x);
+      grid-template-columns: minmax(196px, 240px) minmax(0, 1fr) auto;
+      column-gap: 20px;
     }
-    .sample summary, .audit-card > summary { padding: 10px 12px; }
-    .label { grid-column: 1; grid-row: 1; }
-    .badge { grid-column: 2; grid-row: 1; }
-    summary::after { grid-column: 3; grid-row: 1; }
-    .row-value { grid-column: 1 / -1; grid-row: 2; font-size: 0.75rem; }
-    .row-value:empty { display: none; }
-    .evidence, .sample .evidence {
-      grid-template-columns: minmax(64px, max-content) minmax(0, 1fr);
-      column-gap: 12px;
-      row-gap: 5px;
-      padding: 10px 10px 12px;
+    .inspector-compare-cell { padding: 20px var(--pad-x); gap: 8px; }
+    .inspector-spec-cell { padding: 18px var(--pad-x); gap: 6px; }
+    .egress-col { padding: 18px var(--pad-x); }
+    .egress-actual { margin-top: 7px; }
+    .egress-verdict { margin-top: 7px; }
+    .egress-expected { margin-top: 5px; }
+    .egress-meta-dl { padding: 14px var(--pad-edge) 15px var(--pad-x); row-gap: 10px; column-gap: 22px; }
+    .audit-subbar { padding: 12px var(--pad-edge) 12px var(--pad-x); }
+    .audit-score-band { padding: 18px var(--pad-edge) 18px var(--pad-x); gap: 10px; }
+    .score-gauge { max-width: 460px; height: 38px; }
+    .audit-signals-head {
+      padding: 10px var(--pad-edge) 10px var(--pad-x);
+      grid-template-columns: minmax(226px, 272px) 136px minmax(0, 1fr) 56px 76px;
+      column-gap: 16px;
     }
-    .sample .evidence { padding: 10px 12px 12px; }
-    .evidence dt { padding-left: 0; }
-    .sample .evidence dd.span-all { grid-column: auto; }
-    .sample .evidence dd.pair-left { padding-inline-end: 0; }
-    .audit-body { padding: 12px; }
     .signal-row {
-      grid-template-columns: minmax(0, 1fr) auto auto;
-      row-gap: 4px;
-      column-gap: 8px;
-      padding: 8px 4px;
+      padding: 9px var(--pad-edge) 9px var(--pad-x);
+      grid-template-columns: minmax(226px, 272px) 136px minmax(0, 1fr) 56px 76px;
+      column-gap: 16px;
     }
-    .signal-name { grid-column: 1; grid-row: 1; }
-    .signal-contrib { grid-column: 2; grid-row: 1; }
-    .signal-row > .pill { grid-column: 3; grid-row: 1; }
-    .signal-weight { grid-column: 1; grid-row: 2; }
-    .signal-raw { grid-column: 1 / -1; grid-row: 3; }
-    .audit-env-grid { grid-template-columns: 1fr; }
-    .audit-env-item:nth-child(odd) { border-right: 0; }
-    .audit-env-item:nth-last-child(-n+2) { border-bottom: 1px solid var(--line-soft); }
-    .audit-env-item:last-child { border-bottom: 0; }
-    .audit-device-dl { grid-template-columns: 96px minmax(0, 1fr); }
+    .signal-weight { width: 28px; }
+    .sig-bar { width: 88px; height: 8px; }
+    .audit-subcol { padding: 18px var(--pad-x) 20px; }
+    .audit-subcol h3 { padding-bottom: 12px; }
+    .audit-env-item,
+    .audit-device-row { padding: 8px 0; }
+    .page-footer { padding: 10px var(--pad-edge); }
   }
+
+  /* Graceful narrower desktop fallback */
+  @media (max-width: 1440px) {
+    .main-grid { grid-template-columns: 1fr; }
+    .pane-left { border-right: 0; border-bottom: 1px solid var(--seam); }
+    .verdict-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .verdict-cell:nth-child(3) { border-left: 0; border-top: 1px solid var(--seam); }
+    .verdict-cell:nth-child(4) { border-top: 1px solid var(--seam); }
+  }
+
   @media (prefers-reduced-motion: reduce) {
-    .button, summary, summary::after { transition: none; }
+    .btn, .check-row, .tab-btn, .verdict-cell { transition: none; }
+    .btn[data-busy="true"] .icon { animation: none; }
   }
 </style>
 </head>
 <body>
-<main class="page" data-mode="__PANEL_MODE__">
-  <header class="head">
-    <div class="head-main">
-      <div class="head-title">
-        <h1>状态面板</h1>
-        <span class="env" id="environment">读取环境中</span>
-        <span class="mode-badge" id="mode-badge" hidden></span>
+<div class="workbench" data-mode="__PANEL_MODE__">
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1>状态面板</h1>
+      <span class="sep" aria-hidden="true"></span>
+      <span class="env" id="environment">读取环境中</span>
+      <span class="mode-badge" id="mode-badge" hidden></span>
+      <span class="sep" aria-hidden="true"></span>
+      <div class="topbar-meta">
+        <span id="local-time">正在读取本地状态…</span>
+        <span id="firefox" hidden></span>
       </div>
-      <p class="meta">Sandbox VM · 仅本机 · <span id="local-time">正在读取本地状态…</span> <span id="firefox" hidden></span></p>
     </div>
-    <button type="button" class="button" id="refresh">刷新状态</button>
+    <div class="topbar-right">
+      <button type="button" class="btn" id="refresh">
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.5"></path>
+          <path d="M13.2 2.8v2.7h-2.7"></path>
+        </svg>
+        <span id="refresh-label">刷新状态</span>
+      </button>
+      <div class="destructive-zone" id="vm-control-zone">
+        <button type="button" class="btn danger-isolated" id="vm-action" hidden disabled></button>
+      </div>
+    </div>
   </header>
-  <p class="notice" id="notice" role="status" hidden></p>
-  <div class="op-notice" id="op-notice" role="status" hidden></div>
-  <section class="summary" aria-label="状态概览">
-    <article class="summary-item" id="runtime-card">
-      <h2>VM / Orca</h2>
-      <div class="card-row">
-        <strong>待检查</strong>
-        <button type="button" class="button primary" id="vm-action" hidden disabled></button>
+
+  <div class="alert-strip">
+    <p class="notice" id="notice" role="status" hidden></p>
+    <div class="op-notice" id="op-notice" role="status" hidden></div>
+    <section class="confirm-bar" id="stop-confirm" hidden aria-labelledby="stop-confirm-text">
+      <p id="stop-confirm-text"></p>
+      <div class="confirm-actions">
+        <button type="button" class="btn danger" id="confirm-stop">确认停止</button>
+        <button type="button" class="btn" id="cancel-stop">取消</button>
       </div>
-      <p id="runtime-subtitle"></p>
-      <p class="helper-note" id="vm-helper" hidden></p>
-    </article>
-    <article class="summary-item" id="isolation-card">
-      <h2>隔离与首跳</h2>
-      <strong>待检查</strong>
-      <p></p>
-    </article>
-    <article class="summary-item" id="egress-card">
-      <h2>公网出口</h2>
-      <div class="egress-row">
-        <strong>未采样</strong>
-        <button type="button" class="button primary" id="probe" disabled>检测公网出口</button>
-      </div>
-      <p>按需由客机发起请求</p>
-    </article>
-  </section>
-  <section class="confirm-bar" id="stop-confirm" hidden aria-labelledby="stop-confirm-text">
-    <p id="stop-confirm-text"></p>
-    <div class="confirm-actions">
-      <button type="button" class="button danger" id="confirm-stop">确认停止</button>
-      <button type="button" class="button" id="cancel-stop">取消</button>
-    </div>
-  </section>
-  <section class="sample" id="sample" hidden aria-label="出口采样详情"></section>
-  <div class="groups">
-    <section class="group" aria-labelledby="runtime-heading">
-      <h2 id="runtime-heading">运行与连接</h2>
-      <div class="checks" id="runtime-checks"></div>
-    </section>
-    <section class="group" aria-labelledby="network-heading">
-      <h2 id="network-heading">网络与隔离</h2>
-      <div class="checks" id="network-checks"></div>
-    </section>
-    <section class="group" aria-labelledby="guest-heading">
-      <h2 id="guest-heading">客机环境与边界</h2>
-      <div class="checks" id="guest-checks"></div>
     </section>
   </div>
-  <details class="audit-card" id="firefox-audit-section">
-    <summary>
-      <span class="label">客机 Firefox 环境（FuckClaude 参考）</span>
-      <span class="row-value" id="firefox-audit-glance">未采样</span>
-      <span class="badge" id="firefox-audit-badge" data-status="not_run">未采样</span>
-    </summary>
-    <div class="audit-body" id="firefox-audit-body">
-      <p class="audit-note">检测会在客机 Firefox 内打开一次性本地页面。结果仅作第三方启发式参考，不代表 Anthropic 官方判定，也不影响上方隔离结论。</p>
-      <div class="audit-actions">
-        <div class="audit-action-group">
-          <button type="button" class="button primary" id="firefox-audit-local" disabled>检测客机 Firefox（仅本地）</button>
-          <button type="button" class="button" id="firefox-audit-stun" disabled title="会由客机向 Google STUN 发探测以检验 WebRTC 泄漏并计算完整 0–100 分">含公网 STUN 完整采样</button>
-        </div>
-        <p class="audit-hint" id="firefox-audit-hint">等待 VM 状态就绪</p>
+
+  <section class="verdict-strip" aria-label="状态概览">
+    <article class="verdict-cell" id="runtime-card">
+      <div class="verdict-head">
+        <h2>VM / Orca</h2>
+        <span class="verdict-ratio" id="runtime-ratio">—</span>
       </div>
-      <p class="audit-subhint">“含公网 STUN 完整采样”会由客机向 Google STUN 发探测以检验 WebRTC 泄漏并计算完整 0–100 分。</p>
-      <div class="audit-results" id="firefox-audit-results" hidden></div>
-      <p class="audit-footer">信号权重与检查逻辑参考 <span class="mono">LinXiaoTao/FuckClaude</span>（MIT 协议）；仅供本地环境一致性自查，不代表平台风控结论。</p>
+      <div class="verdict-main">
+        <strong>待检查</strong>
+      </div>
+      <p class="verdict-sub" id="runtime-subtitle"></p>
+      <p class="helper-note" id="vm-helper" hidden></p>
+    </article>
+
+    <article class="verdict-cell" id="isolation-card">
+      <div class="verdict-head">
+        <h2>隔离与首跳</h2>
+        <span class="verdict-ratio" id="isolation-ratio">—</span>
+      </div>
+      <div class="verdict-main">
+        <strong>待检查</strong>
+      </div>
+      <p class="verdict-sub"></p>
+    </article>
+
+    <article class="verdict-cell" id="egress-card">
+      <div class="verdict-head">
+        <h2>公网出口</h2>
+        <span class="verdict-ratio" id="egress-ratio">按需采样</span>
+      </div>
+      <div class="verdict-main">
+        <strong>未采样</strong>
+      </div>
+      <p class="verdict-sub">按需由客机发起请求</p>
+    </article>
+
+    <article class="verdict-cell" id="firefox-card" data-status="not_run">
+      <div class="verdict-head">
+        <h2>客机 Firefox 指纹</h2>
+        <span class="verdict-ratio" id="firefox-ratio">FuckClaude 参考</span>
+      </div>
+      <div class="verdict-main">
+        <strong>未采样</strong>
+      </div>
+      <p class="verdict-sub" id="firefox-card-sub">按需在客机 Firefox 一次性采样</p>
+    </article>
+  </section>
+
+  <main class="main-grid">
+    <section class="pane-left" aria-label="本机与客机被动检查">
+      <div class="pane-bar">
+        <div class="pane-bar-left">
+          <h2>本机与客机被动检查</h2>
+          <span class="pane-summary" id="integrity-ratio">读取中…</span>
+        </div>
+        <div class="tab-strip" role="group" aria-label="检查项筛选">
+          <button type="button" class="tab-btn" id="filter-all" aria-pressed="true">
+            <span>全部</span>
+            <span class="tab-count" id="filter-all-count">23</span>
+          </button>
+          <button type="button" class="tab-btn" id="filter-issues" aria-pressed="false">
+            <span>异常</span>
+            <span class="tab-count" id="filter-issues-count">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="group-subbar">
+        <h3 id="runtime-heading">运行与连接</h3>
+        <span class="group-stat" id="runtime-stat">—</span>
+      </div>
+      <div class="checks-runtime" id="runtime-checks" aria-labelledby="runtime-heading"></div>
+
+      <div class="checks-columns">
+        <div class="checks-col">
+          <div class="group-subbar">
+            <h3 id="network-heading">网络与隔离</h3>
+            <span class="group-stat" id="network-stat">—</span>
+          </div>
+          <div class="checks-list" id="network-checks" aria-labelledby="network-heading"></div>
+        </div>
+        <div class="checks-col">
+          <div class="group-subbar">
+            <h3 id="guest-heading">客机环境与边界</h3>
+            <span class="group-stat" id="guest-stat">—</span>
+          </div>
+          <div class="checks-list" id="guest-checks" aria-labelledby="guest-heading"></div>
+        </div>
+      </div>
+
+      <section class="inspector" id="evidence-inspector" aria-label="检查项证据详情">
+        <div class="inspector-head">
+          <div class="inspector-title-row">
+            <h3 id="inspector-name">检查证据详情</h3>
+            <span class="inspector-target" id="inspector-id">点击上方任意检查项查看实测与预期明细</span>
+            <span class="state-text" id="inspector-badge" hidden></span>
+          </div>
+          <div class="pane-actions">
+            <button type="button" class="btn quiet" id="inspector-prev" disabled>上一项</button>
+            <button type="button" class="btn quiet" id="inspector-next" disabled>下一项</button>
+            <button type="button" class="btn" id="inspector-next-issue" hidden>下一条异常</button>
+          </div>
+        </div>
+        <div class="inspector-body" id="inspector-body">
+          <p class="checks-placeholder">等待本地状态加载完成后展示证据明细。</p>
+        </div>
+      </section>
+    </section>
+
+    <div class="pane-right">
+      <section class="egress-pane" id="sample-pane" aria-label="公网出口采样">
+        <div class="pane-bar">
+          <div class="pane-bar-left">
+            <h2>公网出口采样</h2>
+            <span class="pane-summary" id="sample-summary">未采样</span>
+          </div>
+          <div class="pane-actions">
+            <button type="button" class="btn primary" id="probe" disabled>检测公网出口</button>
+          </div>
+        </div>
+        <div class="egress-empty" id="egress-empty">按需由客机 reviewer 查询 ipinfo.io，核验实测 IP、出口时区、三方时区一致性与 ASN/Org 归属。</div>
+        <div id="sample" hidden></div>
+      </section>
+
+      <section class="audit-pane" id="firefox-audit-section" aria-labelledby="firefox-audit-heading">
+        <div class="pane-bar">
+          <div class="pane-bar-left">
+            <h2 id="firefox-audit-heading">客机 Firefox 环境（FuckClaude 参考）</h2>
+            <span class="state-text" id="firefox-audit-badge" data-status="not_run">未采样</span>
+          </div>
+          <div class="pane-actions">
+            <button type="button" class="btn primary" id="firefox-audit-local" disabled>仅本地检测</button>
+            <button type="button" class="btn" id="firefox-audit-stun" disabled title="会由客机向 Google STUN 发探测以检验 WebRTC 泄漏并计算完整 0–100 分">含公网 STUN 采样</button>
+          </div>
+        </div>
+        <div class="audit-subbar" id="firefox-audit-body">
+          <span class="audit-hint" id="firefox-audit-hint">等待 VM 状态就绪</span>
+          <span class="audit-note" id="firefox-audit-glance">结果仅作第三方启发式参考，不影响隔离结论</span>
+        </div>
+        <div class="audit-empty" id="firefox-audit-empty">
+          <div class="audit-empty-col">
+            <strong>仅本地检测（9/10 信号）</strong>
+            <p>仅在客机回环打开一次性诊断页，检查时区、语言、中文字体、厂商字体、UA、Intl 与设备渲染器，不产生公网 STUN 流量。</p>
+          </div>
+          <div class="audit-empty-col">
+            <strong>含公网 STUN 完整采样（10/10 · 0–100 分）</strong>
+            <p>额外向 Google STUN 发探测检验 WebRTC IP 泄漏与出站 UDP 阻断，并计算完整的 FuckClaude CN-profile 0–100 参考分。</p>
+          </div>
+        </div>
+        <div class="audit-results" id="firefox-audit-results" hidden></div>
+      </section>
     </div>
-  </details>
-  <footer>刷新状态只查询本机与客机，不产生公网流量。公网出口与客机 Firefox 采样仅在点击对应按钮后按需触发。</footer>
-</main>
+  </main>
+
+  <footer class="page-footer">
+    <span>刷新状态只查询本机与客机，不产生公网流量；公网出口与客机 Firefox 采样仅在点击对应按钮后按需触发。</span>
+    <span>Firefox 信号权重参考 <span class="mono">LinXiaoTao/FuckClaude</span> (MIT) · 仅供本地环境一致性自查</span>
+  </footer>
+</div>
+
 <script nonce="__PANEL_NONCE__">
 "use strict";
 const nonce = document.currentScript.nonce;
@@ -899,6 +1626,7 @@ let writeCredential = "";
 
 const byId = id => document.getElementById(id);
 const refreshButton = byId("refresh");
+const refreshLabel = byId("refresh-label");
 const probeButton = byId("probe");
 const vmActionButton = byId("vm-action");
 const stopConfirmBar = byId("stop-confirm");
@@ -906,6 +1634,11 @@ const confirmStopButton = byId("confirm-stop");
 const cancelStopButton = byId("cancel-stop");
 const firefoxLocalButton = byId("firefox-audit-local");
 const firefoxStunButton = byId("firefox-audit-stun");
+const filterAllButton = byId("filter-all");
+const filterIssuesButton = byId("filter-issues");
+const inspectorPrevButton = byId("inspector-prev");
+const inspectorNextButton = byId("inspector-next");
+const inspectorNextIssueButton = byId("inspector-next-issue");
 
 const badgeText = {
   pass: "通过", fail: "未通过", unknown: "未知", not_run: "未检测",
@@ -932,7 +1665,8 @@ const text = {
   wrong_mode: "Clash 未处于规则模式", no_socket: "找不到 Clash 控制接口",
   controller_unavailable: "Clash 控制接口不可用", vm_not_running: "VM 已停止或无法确认正在运行",
   browser_not_running: "客机 Firefox 会话未启动", session_changed: "检测期间客机 Firefox 会话已切换或关闭",
-  browser_open_failed: "无法打开 Firefox 检测页", browser_session_failed: "Firefox 检测会话未能正常启动或结束",
+  browser_open_failed: "无法在客机 Firefox 中打开检测标签页",
+  browser_session_failed: "Firefox 检测会话未能正常启动或结束",
   browser_egress_failed: "启动前的公网出口校验未通过，未启动 Firefox",
   invalid_report: "客机诊断页回传的报告无效", audit_failed: "客机 Firefox 环境采样失败",
   mismatch: "与预期 IP 或时区不一致", dns_failed: "DNS 解析失败", connect_failed: "连接失败",
@@ -964,7 +1698,6 @@ const text = {
   partial: "部分项目未能采样",
   incomplete: "部分项目未能采样",
   incomplete_signals: "部分项目未能采样",
-  browser_open_failed: "无法在客机 Firefox 中打开检测标签页",
   shutting_down: "面板正在关闭",
   no_mounts: "未配置共享挂载",
   extra_mount: "存在未配置挂载",
@@ -983,7 +1716,7 @@ const labels = {
   orca: ["Orca 配对", "Orca 本机运行态", "ready / connected"],
   "orca-serve.service": ["客机 Orca 服务", "客机 systemd", "服务运行"],
   orca_usage: ["Orca OAuth 用量查询", "客机 Orca 设置", "关闭"],
-  browser: ["Firefox 会话", "客机会话状态"],
+  browser: ["Firefox 会话", "客机会话状态", "按需启动（系统观察）"],
   host_proxy: ["宿主 Clash 端口", "宿主机回环端口", "端口可达"],
   tunnel_agent: ["反向隧道进程", "macOS launchd", "隧道管理进程运行"],
   tunnel_listener: ["客机隧道端口", "客机回环端口", "端口正在监听"],
@@ -1068,8 +1801,14 @@ const guestIds = [
   "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
   "systemd_hardening", "claude_env_hygiene", "mount_boundary", "guest_fonts"
 ];
+const allCheckIds = [...runtimeIds, ...networkIds, ...guestIds];
 const isolationIds = [
   ...networkIds,
+  "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
+  "systemd_hardening", "claude_env_hygiene", "mount_boundary"
+];
+const gatedRuntimeIds = ["vm", "vm_agent", "orca", "orca-serve.service", "orca_usage"];
+const gatedGuestIds = [
   "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
   "systemd_hardening", "claude_env_hygiene", "mount_boundary"
 ];
@@ -1093,11 +1832,21 @@ let opPollFailures = 0;
 let opFloorElapsed = 0;
 let pendingRefreshAfterOp = false;
 let pendingPreserveProbeError = false;
+let issuesOnly = false;
+let selectedCheckId = "";
+let userPinnedSelection = false;
 
 function element(tag, value, className) {
   const node = document.createElement(tag);
   if (value !== undefined && value !== null) node.textContent = String(value);
   if (className) node.className = className;
+  return node;
+}
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    node.setAttribute(k, String(v));
+  }
   return node;
 }
 function label(value) {
@@ -1194,9 +1943,6 @@ function formatVarNamesOnly(value) {
 }
 function formatTzSystem(sysTz, target) {
   if (!sysTz && !target) return "";
-  if (sysTz && target && !String(target).endsWith("/" + sysTz)) {
-    return sysTz + "（" + target + "）";
-  }
   if (sysTz && target) return sysTz + "（" + target + "）";
   return String(sysTz || target);
 }
@@ -1218,6 +1964,9 @@ function formatOffsetCompare(check) {
     parts.push("reviewer " + check.reviewer_offset);
   }
   return parts.join(" · ");
+}
+function isIssueStatus(status) {
+  return status === "fail" || status === "warn" || status === "unknown";
 }
 
 function checkValueText(id, check) {
@@ -1275,136 +2024,374 @@ function checkValueText(id, check) {
   return label(raw);
 }
 
-function fields(values) {
-  const list = element("dl", "", "evidence");
-  for (const item of values) {
-    const [name, value, cls] = item;
-    if (value) {
-      const dd = element("dd", value, cls);
-      list.append(element("dt", name), dd);
-    }
+function buildCheckDetails(id) {
+  const [name, source, expected] = labels[id];
+  const check = local?.checks?.[id] || {status: "unknown"};
+  let evidence = checkValueText(id, check);
+  let glance = check.status === "not_run" ? "" : evidence;
+  let extra = check.pid ? [["进程 PID", String(check.pid), "mono"]] : [];
+
+  if (id === "browser" && check.invocation_id) {
+    extra.push(["会话 Invocation", String(check.invocation_id), "mono"]);
   }
-  return list;
+  if (id === "firewall") {
+    const noteText = check.note ? label(check.note) : (check.status === "pass" ? "规则已核对（未做断代理演练）" : "");
+    if (noteText) extra.push(["核查说明", noteText, ""]);
+  }
+  if (id === "clash_rules" && check.mode) {
+    extra = [
+      ["当前模式", check.mode, "mono"],
+      ["规则位置", check.position ? String(check.position) : "", "mono"],
+      ["规则解析链路", Array.isArray(check.route) ? check.route.join(" → ") : "", "mono span-all"]
+    ];
+  }
+  if (id === "clash_connections" && typeof check.value === "number") {
+    evidence = glance = check.status === "unknown" ? "活跃连接数据不完整" :
+      check.value ? check.value + " 条连接" : "未观测到连接";
+    const routes = Array.isArray(check.routes) ? check.routes : [];
+    extra = [["已观测链路", routes.map(item => item.count + " 条 · " + item.route).join("；"), "mono span-all"]];
+  }
+  if (id === "guest_tz") {
+    if (check.status === "pass" && check.system_tz) {
+      glance = check.system_tz + (check.system_offset ? " (" + check.system_offset + ")" : "");
+    }
+    extra = [
+      ["预期时区", safeStr(check.expected_tz), "mono"],
+      ["UTC 偏移比对", formatOffsetCompare(check), "mono"],
+      ["系统时区", formatTzSystem(check.system_tz, check.localtime_target), "mono span-all"],
+      ["reviewer TZ", safeStr(check.reviewer_tz), "mono"],
+      ["浏览器脚本 TZ", safeStr(check.browser_script_tz), "mono"]
+    ];
+  }
+  if (id === "guest_locale") {
+    if (check.status === "pass" && check.lang) glance = check.lang;
+    extra = [
+      ["LANG", safeStr(check.lang), "mono"],
+      ["LC_ALL", safeStr(check.lc_all), "mono"],
+      ["已生成 (locale -a)", formatBoolFlag(check.generated, "是", "否"), ""],
+      ["可加载", formatBoolFlag(check.loadable, "是", "否"), ""]
+    ];
+  }
+  if (id === "dns_isolation") {
+    extra = [
+      ["/etc/resolv.conf", formatListOrStr(check.nameservers, "无 nameserver"), "mono"],
+      ["systemd-resolved", formatSlashState(check.resolved_state), ""]
+    ];
+  }
+  if (id === "ipv6_isolation") {
+    extra = [
+      ["sysctl 禁用", formatBoolFlag(check.sysctl_disabled, "已全部禁用", "未完全禁用"), ""],
+      ["全局 IPv6 地址", formatCountOrList(check.global_addrs, "个"), "mono"],
+      ["IPv6 默认路由", formatCountOrList(check.default_routes, "条"), "mono"]
+    ];
+  }
+  if (id === "systemd_hardening") {
+    extra = [
+      ["nftables 持久化", formatBoolFlag(check.nftables_persist, "已配置", "未配置"), ""],
+      ["networkd 依赖 nftables", formatBoolFlag(check.networkd_requires_nftables, "已配置", "未配置"), ""]
+    ];
+  }
+  if (id === "claude_env_hygiene") {
+    extra = [
+      ["ANTHROPIC_BASE_URL", formatBoolFlag(check.anthropic_base_url_present, "已设置", "未设置"), ""],
+      ["代理环境变量", formatVarNamesOnly(check.proxy_vars_present), "mono"]
+    ];
+  }
+  if (id === "mount_boundary") {
+    if (check.status === "pass" && typeof check.mounted_count === "number") {
+      glance = evidence + "（" + check.mounted_count + " 处）";
+    }
+    extra = [
+      ["配置挂载数", check.configured_count !== undefined && check.configured_count !== null ? String(check.configured_count) : "", "mono"],
+      ["客机 virtiofs 挂载", check.mounted_count !== undefined && check.mounted_count !== null ? String(check.mounted_count) : "", "mono"],
+      ["异常可写挂载", formatMountField(check.unexpected_rw), "mono"],
+      ["缺失/额外挂载", formatMissingExtra(check.missing, check.extra), "mono"]
+    ];
+  }
+  if (id === "guest_fonts") {
+    extra = [
+      ["观察说明", check.status === "not_run" ? "" : "fc-list 系统级观察（不代替浏览器 Canvas 得分）", "span-all"],
+      ["简体中文字体", formatFontHits(check.sc_hits), ""],
+      ["国产厂商字体", formatFontHits(check.vendor_hits), ""],
+      ["繁体字体", formatFontHits(check.tc_hits), ""]
+    ];
+  }
+  if (check.status === "not_run" && local?.checks?.vm?.status === "stopped" && id !== "clash_connections") {
+    evidence = "VM 已停止";
+  }
+
+  return {
+    id,
+    name,
+    status: check.status || "unknown",
+    badge: badgeText[check.status] || "未知",
+    glance,
+    rows: [
+      ["实测状态", evidence, ""],
+      ["预期基线", expected, ""],
+      ...extra,
+      ["检查来源", source, ""],
+      ["采样时间", time(local?.checked_at), "mono"]
+    ]
+  };
 }
-function detail(id, title, state, words, glance, values) {
-  const row = element("details", "");
-  row.dataset.check = id;
-  const marker = element("span", words, "badge");
-  marker.dataset.status = state;
-  const summary = element("summary", "");
-  summary.append(element("span", title, "label"), element("span", glance, "row-value"), marker);
-  row.append(summary, fields(values));
-  return row;
+
+function visibleCheckIds() {
+  if (!local) return [];
+  if (!issuesOnly) return allCheckIds;
+  return allCheckIds.filter(id => isIssueStatus((local.checks?.[id] || {status: "unknown"}).status));
 }
-function renderChecks(target, ids) {
-  const list = byId(target);
-  const expanded = new Set(Array.from(list.querySelectorAll("details[open]"), item => item.dataset.check));
-  list.replaceChildren(...ids.map(id => {
-    const [name, source, expected] = labels[id];
-    const check = local.checks?.[id] || {status: "unknown"};
-    let evidence = checkValueText(id, check);
-    let glance = check.status === "not_run" ? "" : evidence;
-    let extra = check.pid ? [["进程", String(check.pid)]] : [];
-    if (id === "browser" && check.invocation_id) {
-      extra.push(["会话 Invocation", String(check.invocation_id)]);
-    }
-    if (id === "firewall") {
-      const noteText = check.note ? label(check.note) : (check.status === "pass" ? "规则已核对（未做断代理演练）" : "");
-      if (noteText) extra.push(["核查说明", noteText]);
-    }
-    if (id === "clash_rules" && check.mode) {
-      extra = [
-        ["当前模式", check.mode],
-        ["规则位置", check.position ? String(check.position) : ""],
-        ["规则解析的链路", Array.isArray(check.route) ? check.route.join(" → ") : ""]
-      ];
-    }
-    if (id === "clash_connections" && typeof check.value === "number") {
-      evidence = glance = check.status === "unknown" ? "活跃连接数据不完整" :
-        check.value ? check.value + " 条连接" : "未观测到连接";
-      const routes = Array.isArray(check.routes) ? check.routes : [];
-      extra = [["已观测链路", routes.map(item => item.count + " 条 · " + item.route).join("；")]];
-    }
-    if (id === "guest_tz") {
-      if (check.status === "pass" && check.system_tz) {
-        glance = check.system_tz + (check.system_offset ? " (" + check.system_offset + ")" : "");
-      }
-      extra = [
-        ["预期时区", safeStr(check.expected_tz)],
-        ["系统时区 (/etc/localtime)", formatTzSystem(check.system_tz, check.localtime_target)],
-        ["reviewer TZ", safeStr(check.reviewer_tz)],
-        ["浏览器脚本 TZ", safeStr(check.browser_script_tz)],
-        ["UTC 偏移比对", formatOffsetCompare(check)]
-      ];
-    }
-    if (id === "guest_locale") {
-      if (check.status === "pass" && check.lang) glance = check.lang;
-      extra = [
-        ["LANG", safeStr(check.lang)],
-        ["LC_ALL", safeStr(check.lc_all)],
-        ["已生成 (locale -a)", formatBoolFlag(check.generated, "是", "否")],
-        ["可加载", formatBoolFlag(check.loadable, "是", "否")]
-      ];
-    }
-    if (id === "dns_isolation") {
-      extra = [
-        ["/etc/resolv.conf", formatListOrStr(check.nameservers, "无 nameserver")],
-        ["systemd-resolved 状态", formatSlashState(check.resolved_state)]
-      ];
-    }
-    if (id === "ipv6_isolation") {
-      extra = [
-        ["sysctl 禁用", formatBoolFlag(check.sysctl_disabled, "已全部禁用", "未完全禁用")],
-        ["全局 IPv6 地址数", formatCountOrList(check.global_addrs, "个")],
-        ["IPv6 默认路由数", formatCountOrList(check.default_routes, "条")]
-      ];
-    }
-    if (id === "systemd_hardening") {
-      extra = [
-        ["nftables 持久化 drop-in", formatBoolFlag(check.nftables_persist, "已配置", "未配置")],
-        ["networkd 依赖 nftables", formatBoolFlag(check.networkd_requires_nftables, "已配置", "未配置")]
-      ];
-    }
-    if (id === "claude_env_hygiene") {
-      extra = [
-        ["ANTHROPIC_BASE_URL", formatBoolFlag(check.anthropic_base_url_present, "已设置", "未设置")],
-        ["代理环境变量", formatVarNamesOnly(check.proxy_vars_present)]
-      ];
-    }
-    if (id === "mount_boundary") {
-      if (check.status === "pass" && typeof check.mounted_count === "number") {
-        glance = evidence + "（" + check.mounted_count + " 处）";
-      }
-      extra = [
-        ["配置挂载数", check.configured_count !== undefined && check.configured_count !== null ? String(check.configured_count) : ""],
-        ["客机 virtiofs 挂载数", check.mounted_count !== undefined && check.mounted_count !== null ? String(check.mounted_count) : ""],
-        ["异常可写挂载", formatMountField(check.unexpected_rw)],
-        ["缺失/额外挂载", formatMissingExtra(check.missing, check.extra)]
-      ];
-    }
-    if (id === "guest_fonts") {
-      extra = [
-        ["系统观察说明", check.status === "not_run" ? "" : "系统观察（fc-list，不代替浏览器 Canvas 得分）"],
-        ["简体中文字体命中", formatFontHits(check.sc_hits)],
-        ["国产厂商字体命中", formatFontHits(check.vendor_hits)],
-        ["繁体字体命中", formatFontHits(check.tc_hits)]
-      ];
-    }
-    if (check.status === "not_run" && local.checks?.vm?.status === "stopped" && id !== "clash_connections") {
-      evidence = "VM 已停止";
-    }
-    const row = detail(id, name, check.status, badgeText[check.status] || "未知", glance, [
-      ["实测", evidence], ["预期", expected], ...extra, ["来源", source], ["采样时间", time(local.checked_at)]
-    ]);
-    row.open = expanded.has(id);
-    return row;
+
+function ensureSelectedCheck() {
+  if (!local) return;
+  const visible = visibleCheckIds();
+  if (!visible.length) {
+    selectedCheckId = "";
+    return;
+  }
+  if (userPinnedSelection && visible.includes(selectedCheckId)) return;
+  const checks = local.checks || {};
+  const firstFail = visible.find(id => checks[id]?.status === "fail");
+  const firstUnknown = visible.find(id => checks[id]?.status === "unknown");
+  if (firstFail) {
+    selectedCheckId = firstFail;
+  } else if (firstUnknown) {
+    selectedCheckId = firstUnknown;
+  } else if (selectedCheckId && visible.includes(selectedCheckId)) {
+    return;
+  } else if (checks.vm?.status === "stopped") {
+    selectedCheckId = visible.includes("vm") ? "vm" : visible[0];
+  } else {
+    selectedCheckId = visible.includes("firewall") ? "firewall" : visible[0];
+  }
+}
+
+function selectCheck(id) {
+  selectedCheckId = id;
+  userPinnedSelection = true;
+  renderCheckLists();
+  renderInspector();
+}
+
+function renderCheckGroup(targetId, ids) {
+  const container = byId(targetId);
+  if (!local) {
+    container.replaceChildren(element("p", localError ? "暂未取得状态" : "正在读取状态…", "checks-placeholder"));
+    return;
+  }
+  const filtered = issuesOnly
+    ? ids.filter(id => isIssueStatus((local.checks?.[id] || {status: "unknown"}).status))
+    : ids;
+
+  if (container.classList.contains("checks-runtime")) {
+    container.toggleAttribute("data-single", filtered.length <= 1);
+  }
+  if (issuesOnly && filtered.length === 0) {
+    container.replaceChildren(element("p", "当前分组无异常项", "checks-empty"));
+    return;
+  }
+
+  container.replaceChildren(...filtered.map(id => {
+    const info = buildCheckDetails(id);
+    const btn = element("button", "", "check-row");
+    btn.type = "button";
+    btn.dataset.check = id;
+    btn.dataset.status = info.status;
+    btn.dataset.selected = selectedCheckId === id ? "true" : "false";
+    btn.setAttribute("aria-pressed", selectedCheckId === id ? "true" : "false");
+
+    const nameEl = element("span", info.name, "check-name");
+    const valEl = element("span", info.glance, "check-val");
+    if (info.glance) valEl.title = info.glance;
+    const stEl = element("span", info.badge, "state-text");
+    stEl.dataset.status = info.status;
+
+    btn.append(nameEl, valEl, stEl);
+    btn.addEventListener("click", () => selectCheck(id));
+    return btn;
   }));
 }
+
+function renderCheckLists() {
+  renderCheckGroup("runtime-checks", runtimeIds);
+  renderCheckGroup("network-checks", networkIds);
+  renderCheckGroup("guest-checks", guestIds);
+}
+
+function checkScopeText(id) {
+  if (runtimeIds.includes(id)) {
+    return "运行与连接 · " + (gatedRuntimeIds.includes(id) ? "必检项" : "观察项");
+  }
+  if (networkIds.includes(id)) {
+    return "网络与隔离 · 必检项";
+  }
+  return "客机环境与边界 · " + (gatedGuestIds.includes(id) ? "必检项" : "观察项");
+}
+
+function renderInspector() {
+  const nameNode = byId("inspector-name");
+  const idNode = byId("inspector-id");
+  const badgeNode = byId("inspector-badge");
+  const bodyNode = byId("inspector-body");
+
+  const visible = visibleCheckIds();
+  const issueIds = local ? allCheckIds.filter(id => isIssueStatus((local.checks?.[id] || {status: "unknown"}).status)) : [];
+
+  inspectorPrevButton.disabled = visible.length <= 1;
+  inspectorNextButton.disabled = visible.length <= 1;
+  inspectorNextIssueButton.hidden = issueIds.length === 0;
+
+  if (!local || !selectedCheckId) {
+    nameNode.textContent = "检查证据详情";
+    idNode.textContent = localError ? "本地状态未取得" : issuesOnly ? "当前无异常项" : "";
+    badgeNode.hidden = true;
+    bodyNode.replaceChildren(element("p", localError ? "暂未取得可展示的检查证据。" : issuesOnly ? "全部检查项均无异常。" : "等待本地状态加载…", "checks-placeholder"));
+    return;
+  }
+
+  const info = buildCheckDetails(selectedCheckId);
+  nameNode.textContent = info.name;
+  idNode.textContent = info.id;
+  badgeNode.hidden = false;
+  badgeNode.textContent = info.badge;
+  badgeNode.dataset.status = info.status;
+
+  const actualRow = info.rows[0] || ["实测状态", "—", ""];
+  const expectedRow = info.rows[1] || ["预期基线", "—", ""];
+  const tailRows = info.rows.slice(2).filter(([, v]) => Boolean(v));
+  const specEntries = [];
+  for (let i = 0; i < tailRows.length; i += 1) {
+    if (tailRows[i][0] === "检查来源") {
+      specEntries.push(["检查归属", checkScopeText(selectedCheckId), ""]);
+    }
+    specEntries.push(tailRows[i]);
+  }
+
+  const compare = element("div", "", "inspector-compare");
+  const actualCell = element("div", "", "inspector-compare-cell");
+  actualCell.append(element("span", actualRow[0], "inspector-label"));
+  const actualVal = element("div", actualRow[1] || "—", "inspector-primary");
+  actualVal.dataset.status = info.status;
+  actualCell.append(actualVal);
+
+  const expectedCell = element("div", "", "inspector-compare-cell");
+  expectedCell.append(
+    element("span", expectedRow[0], "inspector-label"),
+    element("div", expectedRow[1] || "—", "inspector-primary")
+  );
+  compare.append(actualCell, expectedCell);
+
+  const specs = element("div", "", "inspector-specs");
+  const hasSpan = specEntries.some(([, , cls]) => typeof cls === "string" && cls.includes("span-all"));
+  const useThreeCols = specEntries.length === 3 && !hasSpan;
+  if (useThreeCols) specs.dataset.cols = "3";
+
+  let colCursor = 0;
+  for (let idx = 0; idx < specEntries.length; idx += 1) {
+    const [k, v, cls] = specEntries[idx];
+    const isSpan = typeof cls === "string" && cls.includes("span-all");
+    const isLastOdd = !useThreeCols && !isSpan && idx === specEntries.length - 1 && colCursor % 2 === 0;
+    const cell = element("div", "", "inspector-spec-cell" + (isSpan || isLastOdd ? " span-all" : ""));
+    if (isSpan || isLastOdd || (useThreeCols ? colCursor % 3 === 0 : colCursor % 2 === 0)) {
+      cell.dataset.edge = "left";
+    }
+    const valCls = "inspector-spec-val" + (typeof cls === "string" && cls.includes("mono") ? " mono" : "");
+    cell.append(element("span", k, "inspector-label"), element("div", v, valCls));
+    specs.append(cell);
+    colCursor = isSpan || isLastOdd ? 0 : colCursor + 1;
+  }
+
+  bodyNode.replaceChildren(compare, specs);
+}
+
+function summarizeGroup(ids, checks, stopped) {
+  let pass = 0, fail = 0, unknown = 0, notRun = 0;
+  for (const id of ids) {
+    const st = checks[id]?.status || "unknown";
+    if (st === "pass") pass += 1;
+    else if (st === "fail") fail += 1;
+    else if (st === "unknown") unknown += 1;
+    else if (st === "not_run" || st === "stopped") notRun += 1;
+  }
+  const total = ids.length;
+  if (fail > 0 && unknown > 0) return {tone: "fail", text: pass + "/" + total + " · " + fail + " 异常 · " + unknown + " 未知"};
+  if (fail > 0) return {tone: "fail", text: pass + "/" + total + " · " + fail + " 异常"};
+  if (unknown > 0) return {tone: "unknown", text: pass + "/" + total + " · " + unknown + " 未知"};
+  if (stopped && pass < total) return {tone: "neutral", text: "已停止"};
+  if (notRun === total) return {tone: "neutral", text: "未检测"};
+  return {tone: "pass", text: pass + "/" + total + " 通过"};
+}
+
+function renderSummaryCounters() {
+  const ratioNode = byId("integrity-ratio");
+  if (!local) {
+    ratioNode.textContent = localError ? "状态未取得" : "读取中…";
+    ratioNode.dataset.tone = localError ? "unknown" : "";
+    byId("filter-all-count").textContent = String(allCheckIds.length);
+    byId("filter-issues-count").textContent = "0";
+    delete byId("filter-issues-count").dataset.tone;
+    byId("runtime-ratio").textContent = "—";
+    byId("isolation-ratio").textContent = "—";
+    return;
+  }
+
+  const c = local.checks || {};
+  const stopped = c.vm?.status === "stopped";
+  const allGated = [...gatedRuntimeIds, ...networkIds, ...gatedGuestIds];
+  let passCount = 0, failCount = 0, unknownCount = 0;
+  for (const id of allGated) {
+    const st = c[id]?.status || "unknown";
+    if (st === "pass") passCount += 1;
+    else if (st === "fail") failCount += 1;
+    else if (st === "unknown") unknownCount += 1;
+  }
+  const totalGated = allGated.length;
+  if (stopped) {
+    ratioNode.textContent = passCount > 0 ? "VM 已停止 · 宿主机 " + passCount + " 项通过" : "VM 已停止";
+    ratioNode.dataset.tone = "unknown";
+  } else if (failCount > 0 && unknownCount > 0) {
+    ratioNode.textContent = passCount + "/" + totalGated + " 必检通过 · " + failCount + " 异常 · " + unknownCount + " 未知";
+    ratioNode.dataset.tone = "fail";
+  } else if (failCount > 0) {
+    ratioNode.textContent = passCount + "/" + totalGated + " 必检通过 · " + failCount + " 项异常";
+    ratioNode.dataset.tone = "fail";
+  } else if (unknownCount > 0) {
+    ratioNode.textContent = passCount + "/" + totalGated + " 必检通过 · " + unknownCount + " 项待确认";
+    ratioNode.dataset.tone = "unknown";
+  } else {
+    ratioNode.textContent = passCount + "/" + totalGated + " 必检通过 · 2 项观察";
+    ratioNode.dataset.tone = "pass";
+  }
+
+  const issueCount = allCheckIds.filter(id => isIssueStatus(c[id]?.status || "unknown")).length;
+  byId("filter-all-count").textContent = String(allCheckIds.length);
+  const issueBadge = byId("filter-issues-count");
+  issueBadge.textContent = String(issueCount);
+  if (issueCount > 0) issueBadge.dataset.tone = "fail";
+  else delete issueBadge.dataset.tone;
+
+  const rtSummary = summarizeGroup(gatedRuntimeIds, c, stopped);
+  const netSummary = summarizeGroup(networkIds, c, stopped);
+  const gstSummary = summarizeGroup(gatedGuestIds, c, stopped);
+  const isoSummary = summarizeGroup(isolationIds, c, stopped);
+
+  const setStat = (id, info) => {
+    const el = byId(id);
+    el.textContent = info.text;
+    el.dataset.tone = info.tone;
+  };
+  setStat("runtime-stat", rtSummary);
+  setStat("network-stat", netSummary);
+  setStat("guest-stat", gstSummary);
+  byId("runtime-ratio").textContent = rtSummary.text;
+  byId("isolation-ratio").textContent = isoSummary.text;
+}
+
 function card(id, state, title, subtitle) {
   const node = byId(id);
   node.dataset.status = state;
   node.querySelector("strong").textContent = title;
-  const sub = node.querySelector("p:not(.helper-note)") || node.querySelector("p");
+  const sub = node.querySelector(".verdict-sub");
   if (sub) sub.textContent = subtitle;
 }
 function routeContext(snapshot) {
@@ -1471,7 +2458,7 @@ function signalBadgeInfo(status) {
   if (status === "hit") return ["命中", "warn"];
   if (status === "clear") return ["未命中", "pass"];
   if (status === "local_only") return ["仅本地", "local"];
-  return ["未能采样", "unknown"];
+  return ["未采样", "unknown"];
 }
 function normalizeEnvStatus(item) {
   const raw = typeof item === "string" ? item : (item?.status ?? item?.state ?? item?.result);
@@ -1484,7 +2471,7 @@ function envBadgeInfo(status) {
   if (status === "clear") return ["正常", "pass"];
   if (status === "hit") return ["命中", "warn"];
   if (status === "na") return ["不适用", "local"];
-  return ["未能采样", "unknown"];
+  return ["未采样", "unknown"];
 }
 function formatRawSignalValue(sig) {
   const raw = sig?.raw !== undefined ? sig.raw : sig?.value;
@@ -1536,11 +2523,61 @@ function incompleteReasonText(audit) {
   return note ? String(note) : "部分项目未能采样";
 }
 
+function buildScoreGauge(complete, score, tone) {
+  const svg = svgEl("svg", {
+    class: "score-gauge",
+    viewBox: "0 0 360 32",
+    "aria-hidden": "true"
+  });
+  if (complete) {
+    svg.append(
+      svgEl("rect", {x: 4, y: 7, width: 105, height: 3, class: "gauge-rail-low"}),
+      svgEl("rect", {x: 111, y: 7, width: 105, height: 3, class: "gauge-rail-mid"}),
+      svgEl("rect", {x: 218, y: 7, width: 138, height: 3, class: "gauge-rail-high"})
+    );
+  } else {
+    svg.append(svgEl("rect", {x: 4, y: 7, width: 352, height: 3, class: "gauge-rail-muted"}));
+  }
+  const ticks = [[4, "0", "start"], [110, "30", "middle"], [217, "60", "middle"], [356, "100", "end"]];
+  for (const [x, txt, anchor] of ticks) {
+    svg.append(svgEl("line", {x1: x, y1: 10, x2: x, y2: 15, class: "gauge-tick"}));
+    const lbl = svgEl("text", {x, y: 29, "text-anchor": anchor, class: "gauge-label"});
+    lbl.textContent = txt;
+    svg.append(lbl);
+  }
+  if (complete && typeof score === "number") {
+    const clamped = Math.max(0, Math.min(100, score));
+    const pos = Math.round(4 + (clamped / 100) * 352);
+    const marker = svgEl("rect", {x: Math.max(2, pos - 2), y: 2, width: 4, height: 13, class: "gauge-marker"});
+    marker.dataset.tone = tone;
+    svg.append(marker);
+  }
+  return svg;
+}
+
+function buildSignalBar(weight, contrib, maxWeight) {
+  const svg = svgEl("svg", {class: "sig-bar", viewBox: "0 0 64 6", width: 64, height: 6, "aria-hidden": "true"});
+  svg.append(svgEl("rect", {x: 0, y: 2, width: 64, height: 2, class: "sig-bar-bg"}));
+  const w = typeof weight === "number" && weight > 0 ? Math.max(4, Math.round((weight / maxWeight) * 64)) : 0;
+  if (w > 0) {
+    svg.append(svgEl("rect", {x: 0, y: 2, width: w, height: 2, class: "sig-bar-cap"}));
+  }
+  if (typeof contrib === "number" && contrib > 0) {
+    const cw = Math.max(3, Math.min(w || 64, Math.round((contrib / maxWeight) * 64)));
+    const fill = svgEl("rect", {x: 0, y: 1, width: cw, height: 4, class: "sig-bar-fill"});
+    if (contrib >= 15) fill.dataset.high = "true";
+    svg.append(fill);
+  }
+  return svg;
+}
+
 function renderFirefoxAudit() {
   const glanceNode = byId("firefox-audit-glance");
   const badgeNode = byId("firefox-audit-badge");
   const hintNode = byId("firefox-audit-hint");
+  const emptyNode = byId("firefox-audit-empty");
   const resultsNode = byId("firefox-audit-results");
+  const ffRatio = byId("firefox-ratio");
 
   const vmRunning = !localError && local?.checks?.vm?.status === "pass";
   const browserActive = local?.checks?.browser?.value === "active";
@@ -1549,36 +2586,43 @@ function renderFirefoxAudit() {
 
   firefoxLocalButton.disabled = disabled;
   firefoxStunButton.disabled = disabled;
-  firefoxLocalButton.textContent = busy === "firefox-local" ? "正在采样（仅本地）…" : "检测客机 Firefox（仅本地）";
-  firefoxStunButton.textContent = busy === "firefox-stun" ? "正在采样（含 STUN）…" : "含公网 STUN 完整采样";
+  firefoxLocalButton.textContent = busy === "firefox-local" ? "采样中（本地）…" : "仅本地检测";
+  firefoxStunButton.textContent = busy === "firefox-stun" ? "采样中（STUN）…" : "含公网 STUN 采样";
 
   if (!vmRunning) {
     hintNode.textContent = local?.checks?.vm?.status === "stopped" ? "请先启动 VM" : "等待 VM 状态就绪";
   } else if (!browserActive) {
     hintNode.textContent = canControlVm()
-      ? "点击检测后会先校验公网出口，再在后台启动 Firefox。检测结束后自动关闭。"
-      : "只读面板可检测已打开的 Firefox。从 asvm --dashboard 进入可自动启动。";
+      ? "点击检测后会先校验公网出口，再后台启动 Firefox，完成后自动关闭。"
+      : "只读面板仅检测已打开的 Firefox；从 asvm --dashboard 进入可自动启动。";
   } else {
-    hintNode.textContent = "客机 Firefox 会话运行中，点击后将在其内部打开一次性检测页";
+    hintNode.textContent = "客机 Firefox 会话运行中，点击将在内部打开一次性诊断页。";
   }
 
   if (auditBusy && !firefoxAudit) {
     glanceNode.textContent = busy === "firefox-stun" ? "正在进行含公网 STUN 采样…" : "正在进行本地采样…";
     badgeNode.dataset.status = "unknown";
     badgeNode.textContent = "采样中";
+    ffRatio.textContent = "采样中";
+    card("firefox-card", "unknown", "采样中", glanceNode.textContent);
+    emptyNode.hidden = false;
     resultsNode.hidden = true;
     return;
   }
 
   if (!firefoxAudit) {
-    glanceNode.textContent = "未采样";
+    glanceNode.textContent = "结果仅作第三方启发式参考，不影响隔离结论";
     badgeNode.dataset.status = "not_run";
     badgeNode.textContent = "未采样";
+    ffRatio.textContent = "FuckClaude 参考";
+    card("firefox-card", "not_run", "未采样", "按需在客机 Firefox 一次性采样");
+    emptyNode.hidden = false;
     resultsNode.hidden = true;
     resultsNode.replaceChildren();
     return;
   }
 
+  emptyNode.hidden = true;
   const audit = firefoxAudit;
   const isErrorLike = audit.status === "not_run" || audit.status === "error" || (audit.status === "unknown" && !extractAuditSignals(audit).length);
   if (isErrorLike) {
@@ -1586,6 +2630,8 @@ function renderFirefoxAudit() {
     glanceNode.textContent = reason + (audit.checked_at ? " · " + time(audit.checked_at) : "");
     badgeNode.dataset.status = audit.status === "not_run" ? "not_run" : "unknown";
     badgeNode.textContent = audit.status === "not_run" ? "未检测" : "未完成";
+    ffRatio.textContent = badgeNode.textContent;
+    card("firefox-card", badgeNode.dataset.status, badgeNode.textContent, reason);
     const banner = element("div", reason + (audit.checked_at ? "（" + time(audit.checked_at) + "）" : ""), "audit-banner");
     banner.dataset.tone = audit.status === "not_run" ? "neutral" : "unknown";
     resultsNode.hidden = false;
@@ -1606,17 +2652,23 @@ function renderFirefoxAudit() {
     glanceNode.textContent = "已过期 · 待重测 · 上次采样 " + time(audit.checked_at);
     badgeNode.dataset.status = "warn";
     badgeNode.textContent = "待重测";
+    ffRatio.textContent = "待重测";
+    card("firefox-card", "warn", "待重测", "上次采样 " + time(audit.checked_at));
   } else if (complete) {
-    const [bText] = bandLabel(audit.score, audit.band);
+    const [bText, bTone] = bandLabel(audit.score, audit.band);
     const shortBand = bText.split(" ")[0];
     glanceNode.textContent = measured + "/" + total + " 完成 · 参考分 " + audit.score + "/100（" + shortBand + "） · " + time(audit.checked_at);
-    badgeNode.dataset.status = "info";
-    badgeNode.textContent = "已采样";
+    badgeNode.dataset.status = bTone;
+    badgeNode.textContent = shortBand;
+    ffRatio.textContent = measured + "/" + total + " · STUN";
+    card("firefox-card", bTone, audit.score + " / 100", shortBand + (cov.note === "complete_udp_blocked" ? " · UDP 已阻断" : " · 完整采样"));
   } else {
-    const shortMode = audit.mode === "local" ? "WebRTC 仅本地" : incompleteReasonText(audit);
+    const shortMode = audit.mode === "local" ? "仅本地（未测 STUN）" : incompleteReasonText(audit);
     glanceNode.textContent = measured + "/" + total + " 完成 · " + shortMode + " · " + time(audit.checked_at);
     badgeNode.dataset.status = "info";
-    badgeNode.textContent = "已采样";
+    badgeNode.textContent = "仅本地";
+    ffRatio.textContent = measured + "/" + total;
+    card("firefox-card", "info", measured + "/" + total + " 信号", shortMode);
   }
 
   const children = [];
@@ -1626,121 +2678,149 @@ function renderFirefoxAudit() {
     children.push(staleBanner);
   }
 
-  const overview = element("div", "", "audit-overview");
+  const scoreBand = element("div", "", "audit-score-band");
+  const scoreTop = element("div", "", "audit-score-top");
   const scoreBlock = element("div", "", "audit-score-block");
+  let gaugeTone = "pass";
   if (complete) {
     scoreBlock.append(element("span", audit.score + " / 100", "audit-score"));
     const [bLabel, bTone] = bandLabel(audit.score, audit.band);
-    const bandPill = element("span", bLabel, "pill");
-    bandPill.dataset.tone = bTone;
-    scoreBlock.append(bandPill);
+    gaugeTone = bTone;
+    const bSpan = element("span", bLabel, "band-label");
+    bSpan.dataset.tone = bTone;
+    scoreBlock.append(bSpan);
   } else {
     scoreBlock.append(element("span", "未计算完整总分", "audit-score-muted"));
-    const reasonPill = element("span", incompleteReasonText(audit), "pill");
-    reasonPill.dataset.tone = audit.mode === "local" ? "local" : "warn";
-    scoreBlock.append(reasonPill);
+    const rSpan = element("span", incompleteReasonText(audit), "band-label");
+    rSpan.dataset.tone = audit.mode === "local" ? "local" : "warn";
+    scoreBlock.append(rSpan);
   }
+  scoreTop.append(scoreBlock, buildScoreGauge(complete, audit.score, gaugeTone));
 
-  const metaTags = element("div", "", "audit-meta-tags");
-  metaTags.append(
-    element("span", measured + "/" + total + " 完成", "pill"),
-    element("span", audit.mode === "stun" ? "含公网 STUN" : "仅本地模式", "pill")
+  const metaLine = element("div", "", "audit-meta-line");
+  const metaItems = element("div", "", "audit-meta-items");
+  metaItems.append(
+    element("span", measured + "/" + total + " 完成", "meta-flag mono"),
+    element("span", audit.mode === "stun" ? "含公网 STUN" : "仅本地模式", "meta-flag")
   );
   if (complete && cov.note === "complete_udp_blocked") {
-    const udpPill = element("span", "UDP 已阻断 · 无 IP 暴露", "pill");
-    udpPill.dataset.tone = "pass";
-    udpPill.title = label("complete_udp_blocked");
-    metaTags.append(udpPill);
+    const udpEl = element("span", "UDP 已阻断 · 无 IP 暴露", "meta-flag");
+    udpEl.dataset.tone = "pass";
+    udpEl.title = label("complete_udp_blocked");
+    metaItems.append(udpEl);
   }
   const expectedTz = audit.expected_tz || local?.checks?.guest_tz?.expected_tz;
   const tzSignal = signals.find(s => ["timezone", "tz", "system-timezone", "system_timezone"].includes(s.id));
-  const browserTz = audit.browser_tz || (typeof tzSignal?.raw === "string" ? tzSignal.raw : "");
+  const browserTz = audit.browser_tz || audit.detected_tz || (typeof tzSignal?.raw === "string" ? tzSignal.raw : "");
   const hasTzBool = typeof audit.tz_matches_expected === "boolean";
   if (hasTzBool || (expectedTz && browserTz)) {
     const tzMatched = hasTzBool ? audit.tz_matches_expected : (browserTz === expectedTz);
     const tzText = tzMatched
-      ? "浏览器时区一致" + (browserTz ? " (" + browserTz + ")" : expectedTz ? " (" + expectedTz + ")" : "")
-      : "浏览器时区不符" + (browserTz && expectedTz ? " (" + browserTz + " != " + expectedTz + ")" : browserTz ? " (" + browserTz + ")" : "");
-    const tzTag = element("span", tzText, "pill");
-    tzTag.dataset.tone = tzMatched ? "pass" : "warn";
-    metaTags.append(tzTag);
+      ? "浏览器时区一致 (" + (browserTz || expectedTz) + ")"
+      : "浏览器时区不符" + (browserTz && expectedTz ? " (" + browserTz + " != " + expectedTz + ")" : "");
+    const tzEl = element("span", tzText, "meta-flag");
+    tzEl.dataset.tone = tzMatched ? "pass" : "warn";
+    metaItems.append(tzEl);
   }
+  metaLine.append(metaItems);
   if (audit.checked_at) {
-    metaTags.append(element("span", "采样 " + time(audit.checked_at), ""));
+    metaLine.append(element("span", "采样 " + time(audit.checked_at), "mono"));
   }
-  overview.append(scoreBlock, metaTags);
-  children.push(overview);
+  scoreBand.append(scoreTop, metaLine);
+  children.push(scoreBand);
 
   if (signals.length) {
-    const sigSection = element("div", "");
-    sigSection.append(element("h3", "加权环境信号（" + signals.length + " 项）", "audit-section-title"));
+    const headRow = element("div", "", "audit-signals-head");
+    headRow.append(
+      element("span", "加权环境信号（" + signals.length + " 项）"),
+      element("span", "权重分布"),
+      element("span", "观测值"),
+      element("span", "分值"),
+      element("span", "状态")
+    );
+    children.push(headRow);
+
+    const maxWeight = Math.max(24, ...signals.map(s => (typeof s.weight === "number" ? s.weight : 0)));
     const sigList = element("div", "", "audit-signals");
     for (const sig of signals) {
+      const st = normalizeSignalStatus(sig);
       const row = element("div", "", "signal-row");
+      if (st === "hit") row.dataset.hit = "true";
       const nameWrap = element("div", "", "signal-name");
       const title = sig.label_zh || sig.label || signalLabels[sig.id] || sig.name || sig.id || "信号";
       nameWrap.append(element("span", title, ""));
       if (["timezone", "tz", "system-timezone", "system_timezone"].includes(sig.id)) {
         nameWrap.append(element("span", "Claude 实测", "tag-claude"));
       }
-      const weightVal = typeof sig.weight === "number" ? "权重 " + sig.weight : "权重 —";
-      const weightNode = element("span", weightVal, "signal-weight");
-      const rawNode = element("span", formatRawSignalValue(sig), "signal-raw");
-      const st = normalizeSignalStatus(sig);
       const contribVal = sig.contribution !== undefined ? sig.contribution : sig.points;
+      const meterWrap = element("div", "", "signal-meter");
+      meterWrap.append(
+        element("span", typeof sig.weight === "number" ? String(sig.weight) : "—", "signal-weight"),
+        buildSignalBar(sig.weight, (st === "hit" || st === "clear") ? contribVal : 0, maxWeight)
+      );
+      const rawStr = formatRawSignalValue(sig);
+      const rawNode = element("span", rawStr, "signal-raw");
+      rawNode.title = rawStr;
       let contribText = "—";
       if ((st === "hit" || st === "clear") && typeof contribVal === "number") {
         contribText = contribVal > 0 ? "+" + contribVal : "0";
       }
       const contribNode = element("span", contribText, "signal-contrib");
-      const [pillText, pillTone] = signalBadgeInfo(st);
-      const pill = element("span", pillText, "pill");
-      pill.dataset.tone = pillTone;
-      row.append(nameWrap, weightNode, rawNode, contribNode, pill);
+      const [vText, vTone] = signalBadgeInfo(st);
+      const verdictNode = element("span", vText, "signal-verdict");
+      verdictNode.dataset.tone = vTone;
+      row.append(nameWrap, meterWrap, rawNode, contribNode, verdictNode);
       sigList.append(row);
     }
-    sigSection.append(sigList);
-    children.push(sigSection);
+    children.push(sigList);
   }
 
+  const bottomSplit = element("div", "", "audit-bottom-split");
+  const envCol = element("div", "", "audit-subcol");
+  envCol.append(element("h3", "自动化特征检查（不计入总分）"));
   const envMap = extractEnvChecksMap(audit);
-  const envSection = element("div", "");
-  envSection.append(element("h3", "自动化特征检查（不计入总分）", "audit-section-title"));
-  const envGrid = element("div", "", "audit-env-grid");
+  const envList = element("div", "", "audit-env-list");
   for (const [key, title] of envCheckMeta) {
     const item = envMap.get(key);
     const st = normalizeEnvStatus(item);
-    const [pillText, pillTone] = envBadgeInfo(st);
-    const cell = element("div", "", "audit-env-item");
-    const metaBox = element("div", "", "audit-env-meta");
-    metaBox.append(element("div", title, "audit-env-name"));
+    const [sText, sTone] = envBadgeInfo(st);
+    const row = element("div", "", "audit-env-item");
+    const left = element("div", "", "audit-env-left");
+    left.append(element("span", title, "audit-env-name"));
     const detailVal = item && typeof item === "object" ? (item.raw ?? item.detail ?? item.value ?? "") : "";
     if (detailVal !== "" && detailVal !== null && detailVal !== undefined) {
-      metaBox.append(element("div", String(detailVal), "audit-env-detail"));
+      const dEl = element("span", String(detailVal), "audit-env-detail");
+      dEl.title = String(detailVal);
+      left.append(dEl);
     }
-    const pill = element("span", pillText, "pill");
-    pill.dataset.tone = pillTone;
-    cell.append(metaBox, pill);
-    envGrid.append(cell);
+    const sEl = element("span", sText, "audit-env-status");
+    sEl.dataset.tone = sTone;
+    row.append(left, sEl);
+    envList.append(row);
   }
-  envSection.append(envGrid);
-  children.push(envSection);
+  envCol.append(envList);
 
+  const devCol = element("div", "", "audit-subcol");
+  devCol.append(element("h3", "浏览器与图形设备观察"));
   const dev = audit.device || {};
   const screenStr = [dev.screen, dev.dpr !== undefined && dev.dpr !== null ? "DPR " + dev.dpr : ""].filter(Boolean).join(" · ");
   const rendererParts = [];
   if (dev.renderer_class) rendererParts.push(label(dev.renderer_class));
   if (dev.webgl_renderer) rendererParts.push(dev.webgl_renderer);
-  const devSection = element("div", "");
-  devSection.append(element("h3", "浏览器与图形设备观察", "audit-section-title"));
-  const devDl = element("dl", "", "audit-device-dl");
-  devDl.append(
-    element("dt", "平台"), element("dd", dev.platform || "—", "mono"),
-    element("dt", "屏幕与像素比"), element("dd", screenStr || "—", "mono"),
-    element("dt", "图形渲染器"), element("dd", rendererParts.join(" · ") || "—", "mono")
-  );
-  devSection.append(devDl);
-  children.push(devSection);
+  const devList = element("div", "", "audit-device-list");
+  for (const [k, v] of [
+    ["平台", dev.platform || "—"],
+    ["屏幕", screenStr || "—"],
+    ["渲染器", rendererParts.join(" · ") || "—"]
+  ]) {
+    const row = element("div", "", "audit-device-row");
+    row.append(element("span", k, "audit-device-key"), element("span", v, "audit-device-val"));
+    devList.append(row);
+  }
+  devCol.append(devList);
+
+  bottomSplit.append(envCol, devCol);
+  children.push(bottomSplit);
 
   resultsNode.hidden = false;
   resultsNode.replaceChildren(...children);
@@ -1775,7 +2855,7 @@ function renderOpNotice() {
   const reasonLabel = label(opError.code || "collector_unavailable");
   const head = element("div", "", "op-notice-head");
   head.append(element("span", actionLabel + " 操作报错：" + reasonLabel, "op-notice-title"));
-  const closeBtn = element("button", "关闭", "button link-quiet");
+  const closeBtn = element("button", "关闭", "btn quiet");
   closeBtn.type = "button";
   closeBtn.addEventListener("click", () => {
     opError = null;
@@ -1812,10 +2892,10 @@ function renderRuntimeCard() {
   if (canShowButton) {
     vmActionButton.hidden = false;
     if (vmStopped && !runningOp) {
-      vmActionButton.className = "button primary";
+      vmActionButton.className = "btn primary";
       vmActionButton.textContent = opSubmitting ? "正在提交…" : "启动 VM";
     } else {
-      vmActionButton.className = "button danger-outline";
+      vmActionButton.className = "btn danger-isolated";
       vmActionButton.textContent = opSubmitting ? "正在提交…" : "停止 VM";
     }
     vmActionButton.disabled = Boolean(opSubmitting || runningOp || busy);
@@ -1845,7 +2925,7 @@ function renderRuntimeCard() {
   } else if (controlAllowed && vmStopped) {
     helper.hidden = false;
     delete helper.dataset.active;
-    helper.textContent = "会一并启动反向隧道";
+    helper.textContent = "启动时会一并拉起反向隧道";
   } else {
     helper.hidden = true;
     delete helper.dataset.active;
@@ -1888,6 +2968,105 @@ function renderRuntimeCard() {
   }
 }
 
+function renderSamplePlate() {
+  const pane = byId("sample-pane");
+  const sample = byId("sample");
+  const empty = byId("egress-empty");
+  const sumNode = byId("sample-summary");
+  const ratioNode = byId("egress-ratio");
+
+  if (!lastSample) {
+    delete pane.dataset.status;
+    sample.hidden = true;
+    empty.hidden = false;
+    sumNode.textContent = "未采样";
+    delete sumNode.dataset.tone;
+    ratioNode.textContent = "按需采样";
+    return;
+  }
+
+  const state = lastSample.stale ? "warn" : lastSample.status;
+  pane.dataset.status = state || "unknown";
+  empty.hidden = true;
+  sample.hidden = false;
+
+  const title = {pass: "出口符合", fail: "出口不匹配", unknown: "采样失败", not_run: "未采样", warn: "待重测"};
+  const result = lastSample.reason === "matched" ? "IP 与时区符合预期" : label(lastSample.reason);
+  const summary = lastSample.stale ? "上次采样 " + time(lastSample.checked_at) :
+    lastSample.actual?.ip ? lastSample.actual.ip + " · " + (lastSample.actual.timezone || "—") : result;
+  card("egress-card", state, title[state] || "待确认", summary);
+  ratioNode.textContent = badgeText[state] || "未知";
+  sumNode.textContent = lastSample.stale ? "上次结果 · 待重测" : result;
+  sumNode.dataset.tone = state === "pass" ? "pass" : state === "fail" ? "fail" : state === "warn" ? "warn" : "unknown";
+
+  const regionText = formatEgressRegion(lastSample.meta);
+  const orgText = typeof lastSample.meta?.org === "string" ? lastSample.meta.org.trim() : "";
+  const purityText = lastSample.purity?.status === "not_evaluated" || !lastSample.purity?.status
+    ? "未评估（未配置信誉源）"
+    : label(lastSample.purity.status);
+  const triTzText = computeTriTimezoneStatus(lastSample);
+
+  const compare = element("div", "", "egress-compare");
+
+  const ipMatch = Boolean(lastSample.actual?.ip && lastSample.expected?.ip && lastSample.actual.ip === lastSample.expected.ip);
+  const ipCol = element("div", "", "egress-col");
+  const ipHead = element("div", "", "egress-col-head");
+  ipHead.append(element("span", "实测公网 IP"));
+  if (lastSample.actual?.ip && lastSample.expected?.ip) {
+    const m = element("span", ipMatch ? "一致" : "不匹配", "egress-match");
+    m.dataset.tone = ipMatch ? "pass" : "fail";
+    ipHead.append(m);
+  }
+  ipCol.append(
+    ipHead,
+    element("div", lastSample.actual?.ip || "—", "egress-actual"),
+    element("div", "预期 " + (lastSample.expected?.ip || "—"), "egress-expected mono")
+  );
+
+  const tzMatch = Boolean(lastSample.actual?.timezone && lastSample.expected?.timezone && lastSample.actual.timezone === lastSample.expected.timezone);
+  const tzCol = element("div", "", "egress-col");
+  const tzHead = element("div", "", "egress-col-head");
+  tzHead.append(element("span", "出口时区"));
+  if (lastSample.actual?.timezone && lastSample.expected?.timezone) {
+    const m = element("span", tzMatch ? "一致" : "不匹配", "egress-match");
+    m.dataset.tone = tzMatch ? "pass" : "fail";
+    tzHead.append(m);
+  }
+  tzCol.append(
+    tzHead,
+    element("div", lastSample.actual?.timezone || "—", "egress-actual"),
+    element("div", "预期 " + (lastSample.expected?.timezone || "—"), "egress-expected mono")
+  );
+
+  const triCol = element("div", "", "egress-col");
+  const triHead = element("div", "", "egress-col-head");
+  triHead.append(element("span", "三方时区校验"));
+  const triOk = triTzText.startsWith("一致");
+  const triM = element("span", triOk ? "三方一致" : "存在偏差", "egress-match");
+  triM.dataset.tone = triOk ? "pass" : "warn";
+  triHead.append(triM);
+  triCol.append(
+    triHead,
+    element("div", triOk ? "预期 · 客机 · 出口一致" : "三方时区存在偏差", "egress-verdict"),
+    element("div", triTzText, "egress-expected")
+  );
+
+  compare.append(ipCol, tzCol, triCol);
+
+  const metaDl = element("dl", "", "egress-meta-dl");
+  const metaRows = [];
+  if (regionText) metaRows.push(["地区", regionText, ""]);
+  if (orgText) metaRows.push(["归属 (ASN/Org)", orgText, "mono"]);
+  metaRows.push(
+    ["IP 纯净度", purityText, ""],
+    ["来源与时间", (lastSample.status === "not_run" ? "Lima" : "reviewer · ipinfo.io") + " · " + time(lastSample.checked_at), "mono"]
+  );
+  for (const [k, v, cls] of metaRows) {
+    metaDl.append(element("dt", k), element("dd", v, cls));
+  }
+  sample.replaceChildren(compare, metaDl);
+}
+
 function render() {
   renderModeBadge();
   const notice = byId("notice");
@@ -1903,16 +3082,17 @@ function render() {
     if (localError) {
       card("isolation-card", "unknown", "待确认", "本地状态未取得");
     }
-    for (const id of ["runtime-checks", "network-checks", "guest-checks"]) {
-      byId(id).toggleAttribute("data-unavailable", Boolean(localError));
-    }
   }
 
   const opRunning = isOpRunning();
   refreshButton.disabled = Boolean(busy);
-  refreshButton.textContent = busy === "refresh" ? "正在刷新…" : "刷新状态";
+  refreshButton.dataset.busy = busy === "refresh" ? "true" : "false";
+  refreshLabel.textContent = busy === "refresh" ? "正在刷新…" : "刷新状态";
   probeButton.disabled = Boolean(busy || opRunning || localError || local?.checks?.vm?.status !== "pass");
   probeButton.textContent = busy === "probe" ? "正在采样…" : "检测公网出口";
+
+  filterAllButton.setAttribute("aria-pressed", issuesOnly ? "false" : "true");
+  filterIssuesButton.setAttribute("aria-pressed", issuesOnly ? "true" : "false");
 
   renderRuntimeCard();
 
@@ -1923,7 +3103,7 @@ function render() {
     const browser = byId("firefox");
     browser.hidden = false;
     const browserCheck = c.browser || {status: "unknown"};
-    browser.textContent = "· Firefox " + (browserCheck.status === "not_run" ? "未启动" : label(browserCheck.value));
+    browser.textContent = "Firefox " + (browserCheck.status === "not_run" ? "未启动" : label(browserCheck.value));
 
     const stopped = c.vm?.status === "stopped";
     const checked = isolationIds.map(id => c[id]?.status || "unknown");
@@ -1938,55 +3118,13 @@ function render() {
       traffic > 0 ? "已观测 " + traffic + " 条 VDS 连接" :
       c.clash_connections?.status === "not_run" ? "当前无 VDS 连接可供观测" : "链路待确认";
     card("isolation-card", networkState, networkTitle[networkState], networkDescription);
-    renderChecks("runtime-checks", runtimeIds);
-    renderChecks("network-checks", networkIds);
-    renderChecks("guest-checks", guestIds);
   }
 
-  const sample = byId("sample");
-  sample.hidden = !lastSample;
-  if (lastSample) {
-    const state = lastSample.stale ? "warn" : lastSample.status;
-    const title = {pass: "出口符合", fail: "出口不匹配", unknown: "采样失败", not_run: "未采样", warn: "待重测"};
-    const result = lastSample.reason === "matched" ? "IP 和时区符合预期" : label(lastSample.reason);
-    const summary = lastSample.stale ? "上次采样 " + time(lastSample.checked_at) :
-      lastSample.actual?.ip ? lastSample.actual.ip + " · " + (lastSample.actual.timezone || "—") : result;
-    card("egress-card", state, title[state] || "待确认", summary);
-
-    const regionText = formatEgressRegion(lastSample.meta);
-    const orgText = typeof lastSample.meta?.org === "string" ? lastSample.meta.org.trim() : "";
-    const purityText = lastSample.purity?.status === "not_evaluated" || !lastSample.purity?.status
-      ? "未评估（未配置信誉源）"
-      : label(lastSample.purity.status);
-    const triTzText = computeTriTimezoneStatus(lastSample);
-
-    const sampleFields = [
-      ["结论", lastSample.stale ? "上次结果 · 待重测" : result, "span-all lead"],
-      ["实测 IP", lastSample.actual?.ip || "—", "mono pair-left"],
-      ["预期 IP", lastSample.expected?.ip || "—", "mono"],
-      ["实测出口时区", lastSample.actual?.timezone || "—", "mono pair-left"],
-      ["预期出口时区", lastSample.expected?.timezone || "—", "mono"]
-    ];
-    if (regionText && orgText) {
-      sampleFields.push(["地区", regionText, "pair-left"], ["网络归属 (ASN/Org)", orgText, "mono"]);
-    } else if (regionText) {
-      sampleFields.push(["地区", regionText, "span-all"]);
-    } else if (orgText) {
-      sampleFields.push(["网络归属 (ASN/Org)", orgText, "span-all mono"]);
-    }
-    sampleFields.push(
-      ["三方时区一致", triTzText, "span-all"],
-      ["IP 纯净度", purityText, "span-all"],
-      ["来源", lastSample.status === "not_run" ? "Lima 运行状态" : "客机 reviewer · ipinfo.io", "span-all"],
-      ["采样时间", time(lastSample.checked_at), "span-all"]
-    );
-
-    const oldOpen = sample.querySelector("details")?.open;
-    const row = detail("egress", "公网出口采样", state, badgeText[state] || "未知", "", sampleFields);
-    row.open = oldOpen === undefined ? true : oldOpen;
-    sample.replaceChildren(row);
-  }
-
+  ensureSelectedCheck();
+  renderSummaryCounters();
+  renderCheckLists();
+  renderInspector();
+  renderSamplePlate();
   renderFirefoxAudit();
 }
 
@@ -2377,6 +3515,38 @@ async function runFirefoxAudit(mode) {
     }
   }
 }
+
+filterAllButton.addEventListener("click", () => {
+  if (!issuesOnly) return;
+  issuesOnly = false;
+  userPinnedSelection = false;
+  render();
+});
+filterIssuesButton.addEventListener("click", () => {
+  if (issuesOnly) return;
+  issuesOnly = true;
+  userPinnedSelection = false;
+  render();
+});
+inspectorPrevButton.addEventListener("click", () => {
+  const visible = visibleCheckIds();
+  if (visible.length <= 1) return;
+  const idx = visible.indexOf(selectedCheckId);
+  selectCheck(visible[(idx - 1 + visible.length) % visible.length]);
+});
+inspectorNextButton.addEventListener("click", () => {
+  const visible = visibleCheckIds();
+  if (visible.length <= 1) return;
+  const idx = visible.indexOf(selectedCheckId);
+  selectCheck(visible[(idx + 1) % visible.length]);
+});
+inspectorNextIssueButton.addEventListener("click", () => {
+  if (!local) return;
+  const issueIds = allCheckIds.filter(id => isIssueStatus((local.checks?.[id] || {status: "unknown"}).status));
+  if (!issueIds.length) return;
+  const idx = issueIds.indexOf(selectedCheckId);
+  selectCheck(issueIds[(idx + 1) % issueIds.length]);
+});
 
 vmActionButton.addEventListener("click", () => {
   if (!canControlVm() || isOpRunning() || busy || opSubmitting) return;
