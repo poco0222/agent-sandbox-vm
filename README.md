@@ -2,6 +2,22 @@
 
 macOS Apple Silicon 隔离 AI Agent 沙箱环境的通用控制面与基础设施模板仓库。每个隔离实例运行在独立的 Lima VZ 虚拟机内，组合 `nftables` fail-closed 防火墙、两跳公网出口、客机原生 Firefox / noVNC、Orca 远端配对与 AgentSpeed 只读采集。
 
+## 在当前 Mac 上部署
+
+本机模式提供专用 Chrome 和 Claude Code 两个入口，沿用当前 macOS 用户的文件权限。已有 Claude-env-kit 的用户可选中原来的私有配置，继续使用同一个 Chrome 数据目录。先预览，再按需部署。
+
+```sh
+./setup local --dry-run
+./setup local
+```
+
+预览不下载依赖、不请求公网、不启动应用，也不写入配置。正式部署优先复用现有依赖。确有缺失时，交互界面会列出下载来源和安装位置，并在下载前询问。Chrome 和 Clash Verge 的首次应用安装由用户在 macOS 安装窗口确认。命令行依赖优先复用已有 `claude`，新装路径为 `~/DevTools/cli/claude-code/bin/claude`。[Chrome 官方下载说明](https://support.google.com/chrome/a/answer/12818048) · [Clash Verge Rev 发布页](https://github.com/clash-verge-rev/clash-verge-rev/releases) · [Claude Code 安装说明](https://code.claude.com/docs/en/setup)
+
+- **已有配置。** 使用默认的 `~/.config/claude-env-kit/config.env`，也可通过 `CLAUDE_ENV_CONFIG` 指定旧配置的绝对路径。配置应由当前用户所有，权限设为 `0600`。安装器不复制浏览器数据或账号凭据。已有专用浏览器目录按配置中的 `CHROME_DATA_DIR` 复用。
+- **首次配置。** 准备好授权使用的 Clash 订阅及预期出口 IPv4。按终端提示输入本机 HTTP 或 mixed 监听端口、预期出口，或根据[配置示例](native/config.example.env)准备仓库外的私有配置。正式部署会通过该监听访问 ipify 验证出口，检查通过后再发布启动入口。
+- **已有监听可直接复用。** 缺少专用监听时，可以选择当前订阅里已有的代理组。安装器先给出变更预览，离线校验候选配置，在你确认维护时间后才备份和写入。按提示手动重新加载订阅，或在需要修改订阅索引时退出再打开 Clash Verge。运行中的 VM 与本机应用都可能受这次重载影响，忙时直接暂停即可。原监听已存在但出口不匹配时，安装器停止，不自动换组。本机入口沿用 Mac 现有的 PF 防火墙与 IPv6 设置。
+- **部署结果。** 图形入口默认是 `~/Applications/Claude Chrome.app`。在项目目录调用 `"$HOME/DevTools/tools/claude-env-kit/bin/claude-env" cc` 可启动 Claude Code。安装本身不启动 Claude、清理 Cookie、操作钥匙串或退出正在使用的 Chrome。账号登录由本人在应用内完成。
+
 ## 仓库与本地边界
 
 本仓库只跟踪通用源码、模板与脱敏示例；个人实例配置、密钥与运行态一律留在本地，绝不入库。

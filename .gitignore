@@ -41,6 +41,8 @@ secrets/
 *.local.yaml
 *.local.yml
 *.local.json
+/native/config.env
+/native/backups/
 
 # Proxy & sandbox configs (belong on VM/VPS or host app data)
 config.yaml

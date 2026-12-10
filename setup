@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  local)
+    shift
+    exec python3 -E -s -B "$(dirname "$0")/native/install.py" "$@"
+    ;;
+  vm)
+    printf '%s\n' '从零部署 VM 尚未接入。已有实例请使用 bin/deploy.sh。' >&2
+    exit 2
+    ;;
+  -h|--help|'')
+    printf '%s\n' '用法：./setup local [--dry-run]'
+    ;;
+  *)
+    printf '%s\n' '用法：./setup local [--dry-run]' >&2
+    exit 2
+    ;;
+esac
