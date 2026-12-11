@@ -10,10 +10,10 @@ case "${1:-}" in
     exit 2
     ;;
   -h|--help|'')
-    printf '%s\n' '用法：./setup local [--dry-run]'
+    printf '%s\n' '用法：./setup local [--dry-run]' '      ./setup local doctor --environment [--chrome-dir DIR] [--claude-dir DIR]'
     ;;
   *)
-    printf '%s\n' '用法：./setup local [--dry-run]' >&2
+    printf '%s\n' '用法：./setup local [--dry-run]' '      ./setup local doctor --environment [--chrome-dir DIR] [--claude-dir DIR]' >&2
     exit 2
     ;;
 esac

@@ -18,6 +18,20 @@ macOS Apple Silicon 隔离 AI Agent 沙箱环境的通用控制面与基础设�
 - **已有监听可直接复用。** 缺少专用监听时，可以选择当前订阅里已有的代理组。安装器先给出变更预览，离线校验候选配置，在你确认维护时间后才备份和写入。按提示手动重新加载订阅，或在需要修改订阅索引时退出再打开 Clash Verge。运行中的 VM 与本机应用都可能受这次重载影响，忙时直接暂停即可。原监听已存在但出口不匹配时，安装器停止，不自动换组。本机入口沿用 Mac 现有的 PF 防火墙与 IPv6 设置。
 - **部署结果。** 图形入口默认是 `~/Applications/Claude Chrome.app`。在项目目录调用 `"$HOME/DevTools/tools/claude-env-kit/bin/claude-env" cc` 可启动 Claude Code。安装本身不启动 Claude、清理 Cookie、操作钥匙串或退出正在使用的 Chrome。账号登录由本人在应用内完成。
 
+### 核对本机语言与专用环境
+
+已有本机私有配置时，在仓库根目录直接运行：
+
+```sh
+./setup local doctor --environment
+```
+
+报告列出 macOS 首选语言和地区、当前接收 `claude-cli://` 的应用及 Bundle ID、专用 Chrome 启动参数和各配置文件保存的语言偏好，以及匹配的 Claude Code 进程启动时的 `LANG`、`LC_ALL`。检查全程离线，无需启动应用或部署。安装本仓版本后也可运行 `"$HOME/DevTools/tools/claude-env-kit/bin/claude-env" doctor --environment`。
+
+默认按 `CHROME_DATA_DIR` 查 Chrome，按 `CLAUDE_CONFIG_DIR`（缺省为 `~/.claude`）和本项目的专用 HTTPS 代理匹配 Claude Code。要查另一套环境，可加 `--chrome-dir` 和 `--claude-dir`，各自传入目录的绝对路径。显式指定 `--claude-dir` 时按该目录匹配，并显示进程是否设置了 HTTPS 代理。
+
+核对某个终端启动的 Claude Code 时，保持该进程运行，再从另一终端执行检查。未发现匹配进程会标为 `NOT-RUN`。要核对 Chrome 实际发出的 `Accept-Language`，请在该专用 Chrome 的开发者工具 Network 中查看实际请求的 Request Headers。
+
 ## 仓库与本地边界
 
 本仓库只跟踪通用源码、模板与脱敏示例；个人实例配置、密钥与运行态一律留在本地，绝不入库。

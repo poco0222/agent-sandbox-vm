@@ -12,8 +12,9 @@ import subprocess
 import sys
 import tempfile
 
-from runtime import (CLASH_DIR, ListenerMissing, SetupError, check_listener, check_proxy, chrome_running, clean_path, contains,
-                     file_stat, home_dir, load_config, own_path, proxy_settings)
+from runtime import (CLASH_DIR, ListenerMissing, SetupError, add_environment_dirs, check_listener, check_proxy,
+                     chrome_running, clean_path, contains, file_stat, home_dir, load_config, own_path, proxy_settings,
+                     report_environment)
 
 
 SOURCE = Path(__file__).resolve().parent
@@ -27,7 +28,7 @@ LSREGISTER = ('/System/Library/Frameworks/CoreServices.framework/Frameworks/'
               'LaunchServices.framework/Support/lsregister')
 
 
-def existing_selection(entry):
+def existing_selection(entry, *, ignore_foreign=False):
     if not own_path(entry, directory=False):
         return None
     with entry.open('rb') as handle:
@@ -35,6 +36,8 @@ def existing_selection(entry):
         marker = handle.readline(128)
         config = handle.readline(8192)
     if shebang != b'#!/bin/sh\n' or marker != (MARKER + '\n').encode() or not config.startswith(b'# '):
+        if ignore_foreign:
+            return None
         raise SetupError(f'同名命令不属于本工具：{entry}')
     try:
         selection = json.loads(config[2:])
@@ -107,6 +110,7 @@ def installed_tools(home):
     return {
         'chrome': str(chrome), 'claude': executable('claude', claude, 'CLAUDE_BIN'),
         'open': executable('open', '/usr/bin/open', 'OPEN_BIN'),
+        'osascript': executable('osascript', '/usr/bin/osascript'),
         'lsregister': executable('lsregister', LSREGISTER, 'LSREGISTER_BIN'),
         'nc': executable('nc'), 'curl': executable('curl'), 'ruby': executable('ruby'), 'ps': executable('ps'),
         'mihomo': str(mihomo),
@@ -287,15 +291,28 @@ def verify_network(home, state, port, expected, tools):
 def main():
     parser = argparse.ArgumentParser(prog='./setup local', allow_abbrev=False)
     parser.add_argument('--dry-run', action='store_true')
+    doctor = parser.add_subparsers(dest='command').add_parser('doctor', allow_abbrev=False, help='只读检查本机环境')
+    doctor.add_argument('--environment', action='store_true', required=True)
+    add_environment_dirs(doctor)
     args = parser.parse_args()
     if os.geteuid() == 0:
         raise SetupError('请使用当前登录用户运行安装入口')
     os.umask(0o077)
     home = Path.home().resolve()
-    state = private_dir(home / 'DevTools/state/claude-env-kit', home)
-    entry = private_dir(home / 'DevTools/tools/claude-env-kit/bin', home) / 'claude-env'
-    previous = existing_selection(entry)
+    state = home / 'DevTools/state/claude-env-kit'
+    entry = home / 'DevTools/tools/claude-env-kit/bin/claude-env'
+    if args.command == 'doctor':
+        previous = None
+        if not os.environ.get('CLAUDE_ENV_CONFIG'):
+            home_dir(entry.parent, home)
+            previous = existing_selection(entry, ignore_foreign=True)
+    else:
+        private_dir(state, home)
+        private_dir(entry.parent, home)
+        previous = existing_selection(entry)
     config = select_config(home, previous)
+    if args.command == 'doctor' and config is None:
+        raise SetupError('找不到本机配置，请用 CLAUDE_ENV_CONFIG 指定已有的私有配置')
     if config is not None:
         if contains(SOURCE.parent, config) or contains(SOURCE.parent, config.resolve()):
             raise SetupError('请将私有配置放在本仓外，再用 CLAUDE_ENV_CONFIG 指定')
@@ -303,6 +320,11 @@ def main():
         (profile, app), port, expected = selected
         if contains(SOURCE.parent, profile) or contains(SOURCE.parent, app):
             raise SetupError('请将 Chrome 数据目录和应用入口设在本仓外')
+        if args.command == 'doctor':
+            tools = {'ps': executable('ps'), 'osascript': executable('osascript', '/usr/bin/osascript'),
+                     'claude': shutil.which(os.environ.get('CLAUDE_BIN') or 'claude') or home / '.local/bin/claude'}
+            report_environment(args, profile, app, port, tools, home)
+            return
         app_exists = inspect_app(app, home)
         print(f'配置：{config}\n专用 Chrome 数据目录：{profile}\n专用代理：127.0.0.1:{port}', flush=True)
     else:

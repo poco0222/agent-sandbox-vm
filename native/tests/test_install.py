@@ -1,5 +1,7 @@
 """Run the public entry point from a temporary source tree with fake host services."""
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -28,6 +30,12 @@ name = pathlib.Path(name).name
 with open(os.environ['TOOL_LOG'], 'a') as log:
     log.write(json.dumps([name, args, os.environ.get('HTTPS_PROXY'), os.environ.get('ALL_PROXY')]) + '\\n')
 if name == 'ps':
+    print(os.environ.get('PROCESS_ROWS', ''))
+    sys.exit(0)
+if name == 'osascript':
+    assert args[:3] == ['-l', 'JavaScript', '-e']
+    print(json.dumps(dict(languages=['fr-CA'], locale='fr_CA',
+                          handler='/example/Test Handler.app', bundle='example.test')))
     sys.exit(0)
 if name == 'nc':
     assert args[:4] == ['-z', '-w', '2', '127.0.0.1'] and len(args) == 5
@@ -381,14 +389,85 @@ listeners:
     def test_existing_chrome_process_requires_expected_proxy_and_never_stops_it(self):
         profile = self.home / 'dedicated'
         result = subprocess.CompletedProcess([], 0, '123 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n', '')
-        with patch.object(runtime.subprocess, 'run', return_value=result), patch.object(runtime, 'chrome_arguments') as args:
-            args.return_value = ['Google Chrome', f'--user-data-dir={profile}', '--proxy-server=http://127.0.0.1:17898']
+        args = ['Google Chrome', f'--user-data-dir={profile}', '--proxy-server=http://127.0.0.1:17898']
+        with patch.object(runtime.subprocess, 'run', return_value=result), \
+             patch.object(runtime, 'process_start', return_value=(Path('Google Chrome'), args, b'')):
             self.assertEqual(runtime.chrome_running('mock-ps', profile, 17898), 'matching')
             self.assertEqual(runtime.chrome_running('mock-ps', profile, 18888), 'different')
-            args.return_value.append('--no-proxy-server')
+            args.append('--no-proxy-server')
             self.assertEqual(runtime.chrome_running('mock-ps', profile, 17898), 'different')
-            args.return_value.append('--type=renderer')
+            args.append('--type=renderer')
             self.assertEqual(runtime.chrome_running('mock-ps', profile, 17898), 'stopped')
+
+    def test_environment_doctor_offline_and_selected_profile(self):
+        self.config_and_listener()
+        profile = self.home / 'Selected Chrome'
+        self.write(profile / 'Default/Preferences', json.dumps({
+            'intl': {'accept_languages': 'fr-CA,fr'}, 'unrelated': 'private-fixture'}))
+        self.write(self.entry, '#!/bin/sh\n# standalone kit\n', 0o700)
+        before = snapshot(self.home)
+        direct = self.setup('doctor', '--environment', '--chrome-dir', str(profile))
+        self.assertSuccess(direct)
+        self.assertEqual(snapshot(self.home), before)
+        self.assertEqual([entry[0] for entry in self.calls()], ['osascript', 'ps'])
+        self.entry.unlink()
+        self.entry.parent.chmod(0o700)
+        self.assertSuccess(self.setup())
+        self.effective.unlink()
+        before = snapshot(self.home)
+        offset = len(self.calls())
+        report = self.run_command(self.entry, 'doctor', '--environment', '--chrome-dir', str(profile))
+        self.assertSuccess(report)
+        self.assertEqual(direct.stdout, report.stdout)
+        for field in ('AppleLanguages=["fr-CA"]', 'AppleLocale="fr_CA"', '/example/Test Handler.app',
+                      'Bundle ID="example.test"', str(profile), 'intl.accept_languages="fr-CA,fr"',
+                      'NOT-RUN 实际请求的 Accept-Language', 'NOT-RUN 未观察到匹配的 Claude Code 进程'):
+            self.assertIn(field, report.stdout)
+        self.assertNotIn('private-fixture', report.stdout)
+        self.assertEqual([entry[0] for entry in self.calls()[offset:]], ['osascript', 'ps'])
+        self.assertEqual(snapshot(self.home), before)
+        for options in [('--chrome-dir',), ('--claude-dir', 'relative'), ('--other', str(profile)),
+                        ('--chrome-dir', str(self.home / 'Library/Application Support/Google/Chrome'))]:
+            self.assertNotEqual(self.run_command(self.entry, 'doctor', '--environment', *options).returncode, 0)
+
+    def test_environment_chrome_reports_only_selected_main_process(self):
+        profile = self.home / 'Selected Chrome'
+        chrome = self.chrome / 'Contents/MacOS/Google Chrome'
+        args = ['--user-data-dir', str(profile), '-AppleLanguages', '(en-US)', '--lang=en-US',
+                '--proxy-server=http://private-fixture.invalid', 'https://private-tab.invalid']
+        processes = [(chrome, args, b''), (chrome, [*args, '--type=renderer'], b''),
+                     (chrome, ['--user-data-dir=/other', '--lang=other'], b'')]
+        output = StringIO()
+        with patch.object(runtime, 'process_start', side_effect=processes), redirect_stdout(output):
+            runtime.report_chrome([(pid, str(chrome)) for pid in (1, 2, 3)], profile, self.home)
+        report = output.getvalue()
+        self.assertIn('Chrome PID 1 启动参数 -AppleLanguages=["(en-US)"] --lang=["en-US"] --proxy-server=已设置', report)
+        self.assertEqual(report.count('Chrome PID'), 1)
+        self.assertNotIn('private-', report)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process startup data')
+    def test_environment_doctor_reads_only_matching_cli_locale(self):
+        self.config_and_listener()
+        shutil.copyfile('/bin/sleep', self.bin / 'claude')
+        self.assertSuccess(self.setup())
+        config_dir = str(self.home / 'Selected CLI')
+        process = subprocess.Popen([self.bin / 'claude', '60'], env={
+            'LANG': 'en_US.UTF-8', 'LC_ALL': 'C', 'CLAUDE_CONFIG_DIR': config_dir,
+            'HTTPS_PROXY': 'http://private-fixture.invalid', 'UNRELATED': 'secret-fixture'})
+        try:
+            args = (self.entry, 'doctor', '--environment')
+            env = dict(PROCESS_ROWS=f'{process.pid} {self.bin / "claude"}', CLAUDE_CONFIG_DIR=config_dir)
+            expected = f'Claude Code PID {process.pid} 启动环境 LANG="en_US.UTF-8" LC_ALL="C"'
+            for options, match in [((), False), (('--claude-dir', str(self.home / 'other')), False),
+                                   (('--claude-dir', config_dir), True)]:
+                report = self.run_command(*args, *options, **env)
+                self.assertSuccess(report)
+                self.assertEqual(expected in report.stdout, match, report.stdout)
+                self.assertNotIn('private-fixture', report.stdout)
+                self.assertNotIn('secret-fixture', report.stdout)
+        finally:
+            process.terminate()
+            process.wait()
 
     def test_active_matching_browser_receives_normal_open_and_mismatch_blocks_it(self):
         settings = self.root / 'settings.json'
