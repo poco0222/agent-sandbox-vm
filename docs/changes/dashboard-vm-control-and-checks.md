@@ -1,6 +1,6 @@
 # Change Record: Dashboard VM Lifecycle Control + Claude-Cage / FuckClaude Checks
 
-- **Status**: Approved by independent Verify (`ctx_5fa334d22439` `APPROVE`) and deployed to local `claude-review` with zero drift
+- **Status**: Independent verification approved the change. The local VM deployment showed zero drift.
 - **Baseline HEAD**: `1e5da95cbbe068b8f8e50d79618ad2285410a198`
 - **Tier**: High-risk / Heavy (mutating local control plane, fail-closed VM stop ordering, cross-process locking, guest browser diagnostic callback)
 - **Family Separation Plan (strictly adhering to `AGENTS.md` No-Claude rule)**:
@@ -81,10 +81,10 @@
 ### Authorship Separation (`AGENTS.md` No-Claude Policy)
 - **Joint Shape**: Neon (`antigravity`) + Astra (`codex`, `gpt-6.2-astra` `xhigh`); Claude excluded per repo `AGENTS.md`.
 - **Implementation Authors (`antigravity` family ONLY)**:
-  - `Hydrogen-Backend` (`gemini-4-hydrogen-xhigh`, dispatches `ctx_adcf5a112172`, `ctx_4ee34e187c8b`, `ctx_21209bb5d897`, `ctx_fa8b2d3d1a49`, `ctx_d5a7695dc728`, `ctx_526595938a62`, `ctx_adebaa878248`): `.gitignore`, `host/ctl.sh`, `host/open-claude-browser.sh`, `host/guest-firefox-audit.py`, `host/status-panel.py`, `bin/deploy.sh`, `tests/test_suite.py`.
-  - `Hydrogen-Frontend` (`gemini-4-hydrogen-xhigh`, dispatches `ctx_758886f855b2`, `ctx_4c13438f5631`, `ctx_71b779211d50`, `ctx_14ae642ecf7f`, `ctx_9dbcd56f599d`): `host/status-panel.html`, `README.md`.
+  - `Hydrogen-Backend` (`gemini-4-hydrogen-xhigh`): `.gitignore`, `host/ctl.sh`, `host/open-claude-browser.sh`, `host/guest-firefox-audit.py`, `host/status-panel.py`, `bin/deploy.sh`, `tests/test_suite.py`.
+  - `Hydrogen-Frontend` (`gemini-4-hydrogen-xhigh`): `host/status-panel.html`, `README.md`.
 - **Independent Read-Only Verifier (`codex` family ONLY, 0 implementation authorship)**:
-  - Fresh read-only `Astra` (`gpt-6.2-astra` `xhigh`, dispatches `ctx_932792f84994` -> `ctx_8c4b9a787f47` -> `ctx_74650d0dd965` -> `ctx_273b152d0641` [`APPROVE`], post-calibration `ctx_e46c2bf19435` [`BLOCK`] -> `ctx_5fa334d22439` [**`APPROVE`**]).
+  - Fresh read-only `Astra` (`gpt-6.2-astra` `xhigh`) approved the initial change, blocked the post-calibration candidate, and approved the correction.
 
 ### Verification Results
 - **RAN-PASS** — `python3 tests/test_suite.py` (16/16 isolated suites, run both directly by coordinator and independently by Astra under macOS `sandbox-exec` denying real SSH/launchctl/open/protected state paths).
@@ -92,13 +92,14 @@
 - **RAN-PASS** — `node --check -` on inline `<script>` in `host/status-panel.html` and rendered guest audit JS.
 - **RAN-PASS** — `git diff --check HEAD` and pre/post verify SHA-256 integrity across all 10 candidate files and `.git/index`.
 - **RAN-PASS** — Orca embedded browser verification (coordinator-run against isolated mock deployed `status-panel.py` before Round 1/2 backend/UI refinements): verified `#write=` fragment stripped from `location.href`, zero console errors, egress region/ASN/3-way TZ/unconfigured purity, local (`9/10`, no full score) & STUN (`10/10`, `2/100`) Firefox audit views, Stop VM inline confirmation + async progress + stale invalidation + Start VM, desktop & 390px narrow screenshots. (Not re-run after Round 2/3 stale-initial-load UI patch; Astra verified the Round 3 JS refresh/card rendering in Node.)
+- **RAN-PASS** — Post-React smoke test in Orca’s embedded browser with the deployed panel server and synthetic mock collectors. The control link removed `#write=` and showed `本机控制`. Both cards and Dario rendered in the 1440 × 900 first viewport. All 23 checks started collapsed across three groups. Verified the filter and evidence sheet, manual and on-open egress with region, ASN, three-way timezone, purity and source details, Firefox STUN and local report views, and the stop confirmation, Escape focus return, elapsed progress and restart. Source preview hid power controls and skipped automatic egress while allowing a manual probe. Orca captured zero console errors. The task tab and both mock servers were closed.
 - **RAN-PASS (Round 4 Independent Verify — `APPROVE`)** — Independent `python3 -IB -` fault replay under `/usr/bin/sandbox-exec` injecting simultaneous `ENOSPC` on both `.vm-lifecycle.lock` epoch writes and flushing buffered `stderr`:
   - CLI `ctl.sh vm-stop`: removed `.tunnel-enabled`, cut tunnel, stopped Lima, unloaded VM LaunchAgent in order, released lock immediately, and exited `1`.
   - Panel `POST /api/vm/stop`: returned `202`, completed ordered cleanup, reported `state=failed`, `exit_code=1`, `error=stop_failed`, released lock, and exited `0` on `SIGTERM`.
   - Verified tracked binary diff digest against HEAD `1e5da95cbbe068b8f8e50d79618ad2285410a198`: `21c8b6dcb72766a0f9f67ba4b547e311bbc6e3bbe9fc6db1499bb9b88688a7ea`.
-- **RAN-FAIL (Post-Calibration Focused Verify — `BLOCK`, `ctx_e46c2bf19435`)** — All 16 suites & UI checks passed, but independent execution of guest JS reproduced that a rejected `createOffer()` or `setLocalDescription()` called `finish(false)` with `state="ok"`, `gathering_state="new"`, `timed_out=false`, which `score_observation()` misclassified as `stun_timeout_no_ip` (`10/10`, `2/100`, `complete_udp_blocked`).
-- **RAN-PASS (Final Targeted Re-Verify — `APPROVE`, `ctx_5fa334d22439`)** — Independently replayed rejected `createOffer()` and `setLocalDescription()` in candidate guest JS + host scorer + 10 scorer controls + all 16 suites under macOS `sandbox-exec`: both rejections closed `pc`, cancelled timer, emitted `webrtc_setup_failed`, and kept WebRTC `unknown` (`9/10`, `score=None`, `band=None`), while both approved zero-IP STUN cases scored `2/100` (`complete_udp_blocked`).
-- **RAN-PASS (Local Deploy)** — `./bin/deploy.sh claude-review` followed by `./bin/deploy.sh --diff claude-review` (`Zero drift for claude-review`).
+- **RAN-FAIL (Post-Calibration Focused Verify — `BLOCK`)** — All 16 suites & UI checks passed, but independent execution of guest JS reproduced that a rejected `createOffer()` or `setLocalDescription()` called `finish(false)` with `state="ok"`, `gathering_state="new"`, `timed_out=false`, which `score_observation()` misclassified as `stun_timeout_no_ip` (`10/10`, `2/100`, `complete_udp_blocked`).
+- **RAN-PASS (Final Targeted Re-Verify — `APPROVE`)** — Independently replayed rejected `createOffer()` and `setLocalDescription()` in candidate guest JS + host scorer + 10 scorer controls + all 16 suites under macOS `sandbox-exec`: both rejections closed `pc`, cancelled timer, emitted `webrtc_setup_failed`, and kept WebRTC `unknown` (`9/10`, `score=None`, `band=None`), while both approved zero-IP STUN cases scored `2/100` (`complete_udp_blocked`).
+- **RAN-PASS (Local Deploy)** — Ran `./bin/deploy.sh <env>` for the local VM. The subsequent `./bin/deploy.sh --diff <env>` reported zero drift.
 
 ### Non-Blocking Observations (from Round 3 Verify)
 1. Post-`SIGKILL` process-group wait in `host/status-panel.py:755–761` and `host/ctl.sh:1403–1409` is bounded to 1s (passed all TERM-ignoring child tests; unconditional wait would hang on uninterruptible D-state processes).

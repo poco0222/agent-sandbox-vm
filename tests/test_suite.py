@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import py_compile
 import re
+import shlex
 import shutil
 import signal
 import socketserver
@@ -53,6 +54,13 @@ FORBIDDEN_PATH_PATTERNS = (
 
 def run(cmd, **kwargs):
     return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+
+
+def resolve_node():
+    devtools_bin = Path.home() / "DevTools/runtimes/nodejs/current/bin"
+    node = shutil.which("node") or shutil.which("node", path=str(devtools_bin))
+    assert node, "node binary not found in PATH or ~/DevTools/runtimes/nodejs/current/bin"
+    return str(Path(node).absolute())
 
 
 def parse_env_sh(path, home=None):
@@ -930,6 +938,299 @@ def test_clash_first_hop_offline():
     print("[PASS] clash_first_hop_status() isolated offline mock suite (6 cases + zero host secret leak)")
 
 
+def test_orca_readiness():
+    """Exercise the deployed command with isolated host probes, SSH, and public egress."""
+    with tempfile.TemporaryDirectory(prefix="asvm-ready-") as td:
+        root = Path(td)
+        state_dir = root / "deployed state"
+        home = root / "home"
+        mock_bin = root / "bin"
+        instance = root / "lima" / "fixture"
+        runtime_bin = home / "service PATH"
+        for path in (state_dir, mock_bin, instance, runtime_bin):
+            path.mkdir(parents=True, mode=0o700)
+        (instance / "lima.yaml").write_text("mounts: []\n")
+        calls = root / "calls"
+        mode = root / "mode.json"
+        lock = state_dir / ".vm-lifecycle.lock"
+        history = state_dir / ".dashboard-egress-last.json"
+        history.write_text("unchanged")
+        history_before = history.stat()
+        ip = "203.0.113.10"
+        timezone = "UTC"
+        user = "fixture-guest"
+        node = "FixturePrivateNode"
+        raw_error = "RAW_FIXTURE_STDERR"
+        config = {
+            "ENV_NAME": "fixture", "LIMA_BIN": mock_bin / "limactl", "LIMA_HOME": instance.parent,
+            "LIMA_INSTANCE": instance.name, "SSH_HOST": "lima-fixture", "ORCA_ENV": "fixture-vm",
+            "GUEST_USER": user, "GUEST_UID": "1000", "HOST_PROXY_PORT": "17997",
+            "VM_TUNNEL_PORT": "17998", "EGRESS_IP": ip, "EGRESS_TZ": timezone,
+            "ORCA_CLI_COMMAND": mock_bin / "orca", "DASHBOARD_IP_REPUTATION_SOURCE": "fuckclaude",
+        }
+        env_file = state_dir / "env.sh"
+        profile = "".join(f"{name}={shlex.quote(str(value))}\n" for name, value in config.items())
+        env = make_isolated_env(home, mock_bin, extra={"EGRESS_TZ": timezone})
+
+        answers = {
+            "/configs": {"mode": "rule"},
+            "/rules": {"rules": [{"type": "IP-CIDR", "payload": f"{ip}/32,no-resolve", "proxy": node}]},
+            "/proxies": {"proxies": {node: {"type": "Shadowsocks"}, "DIRECT": {"type": "Direct"}}},
+            "/connections": {"connections": [{"metadata": {"destinationIP": ip}, "chains": [node]}]},
+        }
+        sock = root / "mock.sock"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(answers[self.path]).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = socketserver.UnixStreamServer(str(sock), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        ctl_source = (REPO / "host/ctl.sh").read_text()
+        reviewer = root / "reviewer.py"
+        reviewer_source = ctl_source.split('REVIEWER_PY = r"""\n', 1)[1].split('\n"""', 1)[0]
+        # Record forbidden filesystem attempts even if a collector catches the error.
+        guard = f'''
+import builtins
+import os
+from pathlib import Path
+def guarded(operation):
+    def call(path, *args, **kwargs):
+        if not isinstance(path, int) and any(part in (".claude", ".credentials.json", ".claude.json")
+                                              for part in Path(path).parts):
+            with open({str(calls)!r}, "a") as handle:
+                handle.write("forbidden-filesystem-access\\n")
+            raise AssertionError("forbidden path")
+        return operation(path, *args, **kwargs)
+    return call
+for name in ("stat", "lstat", "readlink", "access", "open"):
+    setattr(os, name, guarded(getattr(os, name)))
+builtins.open = guarded(builtins.open)
+'''
+        reviewer.write_text(guard + reviewer_source)
+        proxy_socket = 'candidates = [f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock"]'
+        assert proxy_socket in ctl_source
+        ctl_source = ctl_source.replace(proxy_socket, f"candidates = [{str(sock)!r}]")
+        ctl_source = ctl_source.replace("/usr/bin/nc", shlex.quote(str(mock_bin / "nc")))
+        ctl_source = ctl_source.replace("/usr/bin/ssh", shlex.quote(str(mock_bin / "ssh")))
+        browser_source = (REPO / "host/open-claude-browser.sh").read_text().replace(
+            "'/usr/bin/ssh'", repr(str(mock_bin / "ssh")),
+        )
+        panel_source = (REPO / "host/status-panel.py").read_text()
+        ctl = state_dir / "ctl.sh"
+        for name, source in (("ctl.sh", ctl_source), ("open-claude-browser.sh", browser_source),
+                             ("status-panel.py", panel_source)):
+            (state_dir / name).write_text(source)
+            (state_dir / name).chmod(0o700)
+        asvm = mock_bin / "asvm"
+        asvm.write_text((REPO / "templates/asvm.sh.tmpl").read_text().replace("__ASVM_CTL__", shlex.quote(str(ctl))))
+        asvm.chmod(0o700)
+
+        mock = root / "mock"
+        mock.write_text(f"""#!{sys.executable}
+import json, os, shlex, subprocess, sys, time
+from pathlib import Path
+
+mode = json.loads(Path({str(mode)!r}).read_text())
+calls = Path({str(calls)!r})
+tool = Path(sys.argv[0]).name
+print({raw_error!r}, file=sys.stderr)
+if tool == "limactl":
+    print(mode.get("vm", "Running"))
+elif tool == "launchctl":
+    print("\\tstate = running")
+elif tool == "nc":
+    sys.exit(int(mode.get("proxy_down", False)))
+elif tool == "orca":
+    runtime = {{"reachable": True, "state": "ready", "connectionState": mode.get("orca", "connected")}}
+    print(json.dumps({{"ok": True, "result": {{"runtime": runtime}}}}))
+elif tool == "systemctl":
+    assert "--user" in sys.argv, sys.argv
+    if "show-environment" in sys.argv:
+        print("PATH=" + shlex.quote(mode.get("manager_path", "/unavailable")))
+    elif mode.get("unit_path", True):
+        print(shlex.quote("PATH=" + mode.get("service_path", {str(runtime_bin)!r})))
+elif tool == "ss":
+    assert sys.argv[1:] == ["-H", "-ltn", "src 127.0.0.1 and sport = :17998"], sys.argv
+    if mode.get("listener", True):
+        print("LISTEN")
+elif tool == "ssh":
+    command = sys.argv[-1]
+    if command == "egress":
+        assert sys.argv[-2].endswith("/.local/bin/claude-browser-session.sh"), sys.argv
+        with calls.open("a") as handle:
+            handle.write("egress\\n")
+        if mode.get("egress") == "timeout":
+            sys.exit(28)
+        if mode.get("egress") == "stall":
+            time.sleep(30)
+        if mode.get("epoch_at") == "egress":
+            Path({str(lock)!r}).write_text("2\\n")
+        print(json.dumps({{"ip": mode.get("actual_ip", {ip!r}), "timezone": mode.get("actual_tz", {timezone!r})}}))
+    else:
+        assert "stage='guest'" in command and 'ss -H -ltn' in command, command
+        assert not any(domain in command for domain in ("1.1.1.1", "https://", "--status-record")), command
+        with calls.open("a") as handle:
+            handle.write("guest\\n")
+        if mode.get("stall_guest"):
+            time.sleep(30)
+        tunnel_script = command.split("\\n    service_state()", 1)[0] + '\\nexit "$rc"'
+        tunnel = subprocess.run(["/bin/sh", "-c", tunnel_script], capture_output=True, text=True)
+        print(tunnel.stdout, end="")
+        for name in ("nftables.service", "systemd-networkd.service", "mihomo.service",
+                     "orca-serve.service", "orca_usage", "firewall"):
+            print(f"check\\t{{name}}\\tpass\\t{raw_error}\\t")
+        for name in ("guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
+                     "systemd_hardening", "claude_env_hygiene"):
+            if name != mode.get("missing_check"):
+                print(f'extra\\t{{name}}\\t{{{{"status":"pass"}}}}')
+        print('extra\\tguest_mounts\\t{{"readable":true,"mounts":[]}}')
+        reviewer = subprocess.check_output([sys.executable, "-I", {str(reviewer)!r}, "0", {user!r}, "guest"], text=True)
+        binary = json.loads(reviewer.split("REVIEWER_JSON:", 1)[1])["claude_binary"]
+        print("extra\\tclaude_binary\\t" + json.dumps({{"status": binary}}))
+        if mode.get("epoch_at") == "guest":
+            Path({str(lock)!r}).write_text("2\\n")
+        sys.exit(mode.get("ssh_rc", tunnel.returncode))
+else:
+    raise AssertionError(sys.argv)
+""")
+        mock.chmod(0o700)
+        for name in ("limactl", "launchctl", "nc", "orca", "ss", "ssh", "systemctl"):
+            (mock_bin / name).symlink_to(mock)
+        executable = runtime_bin / "real-binary"
+        executable.write_text(f"#!/bin/sh\necho forbidden-execution >> {shlex.quote(str(calls))}\n")
+        executable.chmod(0o700)
+        binary = runtime_bin / "claude"
+        case_count = 0
+
+        def check(blocker=None, *, expected_calls=(), argv=None, text=False, egress_status="skipped", **settings):
+            nonlocal case_count
+            case_count += 1
+            calls.write_text("")
+            mode.write_text(json.dumps(settings))
+            if argv is None:
+                argv = [str(ctl), "ready"] + ([] if text else ["--json"])
+            result = run(argv, env=env, timeout=10)
+            assert result.returncode == int(blocker is not None), (argv, settings, result)
+            assert calls.read_text().splitlines() == list(expected_calls), (settings, calls.read_text())
+            assert result.stderr == "", result
+            for value in (ip, "203.0.113.11", timezone, "Europe/Paris", user, config["SSH_HOST"],
+                          config["ORCA_ENV"], str(state_dir), str(home), node, raw_error):
+                assert value not in result.stdout, result
+            if text:
+                assert "ready: " + ("yes" if blocker is None else "no") in result.stdout, result
+                assert "egress: " + egress_status in result.stdout, result
+                if blocker:
+                    assert blocker in result.stdout, result
+                return
+            data = json.loads(result.stdout)
+            assert set(data) == {"ready", "blockers", "checked_at", "schema_version", "egress", "checks", "unverified"}
+            assert data["schema_version"] == 1 and data["checked_at"].endswith("+00:00"), data
+            assert data["ready"] is (blocker is None), data
+            assert data["blockers"] == ([blocker] if blocker else []), data
+            assert len(data["checks"]) == 22 and not {"browser", "guest_fonts"} & data["checks"].keys(), data
+            assert set(data["checks"].values()) <= {"pass", "fail", "unknown", "stopped", "not_run", "skipped"}, data
+            assert data["unverified"] == ["claude_auth", "claude_quota_or_rate_limit", "live_dispatch", "firewall_fault_drill"]
+            egress = data["egress"]
+            assert set(egress) == {"checked", "expected_matched", "status", "reason"}, egress
+            assert egress["status"] == egress_status, egress
+            assert egress["checked"] is ("egress" in expected_calls), egress
+            assert egress["expected_matched"] is (None if egress_status == "skipped" else egress_status == "pass")
+            return data
+
+        guest_only = ("guest",)
+        both = ("guest", "egress")
+        try:
+            check("config_missing")
+            env_file.write_text(profile.replace(f"EGRESS_TZ={timezone}\n", ""))
+            check("config_invalid")
+            env_file.write_text(f"printf '%s\\n' {raw_error} >&2\n" + profile)
+            for argv in ([ctl, "ready", "--unexpected"], [asvm, "--ready", "--unexpected"],
+                         [asvm, "--ready", "--json", "extra"], [asvm, "--status", "--json"],
+                         [asvm, "--unexpected"]):
+                invalid = run(argv, env=env, timeout=10)
+                case_count += 1
+                assert invalid.returncode == 64 and not invalid.stdout and "Usage:" in invalid.stderr, invalid
+
+            check("vm_stopped", vm="Stopped")
+            with lock.open("w") as handle:
+                handle.write("1\n")
+                handle.flush()
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                check("lifecycle_busy")
+            lock.write_text("invalid\n")
+            check("lifecycle_unavailable")
+            lock.write_text("1\n")
+            check("host_proxy_fail", proxy_down=True, text=True)
+            check("orca_fail", orca="disconnected")
+            answers["/configs"]["mode"] = "direct"
+            check("clash_rules_fail")
+            answers["/configs"]["mode"] = "rule"
+            answers["/connections"]["connections"][0]["chains"] = ["DIRECT"]
+            check("clash_connections_fail")
+            answers["/connections"]["connections"][0]["chains"] = [node]
+            answers["/connections"]["connections"].append(None)
+            check("clash_connections_unknown")
+            answers["/connections"]["connections"].pop()
+
+            check("claude_binary_missing", expected_calls=guest_only)
+            binary.mkdir()
+            check("claude_binary_missing", expected_calls=guest_only)
+            binary.rmdir()
+            binary.symlink_to("absent")
+            check("claude_binary_missing", expected_calls=guest_only)
+            binary.unlink()
+            binary.symlink_to(home / ".claude" / ".credentials.json")
+            check("claude_binary_unknown", expected_calls=guest_only)
+            binary.unlink()
+            shutil.copyfile(executable, binary)
+            binary.chmod(0o600)
+            check("claude_binary_missing", expected_calls=guest_only)
+            binary.chmod(0o700)
+            success = check(expected_calls=both, egress_status="pass")
+            assert set(success["checks"].values()) == {"pass"}, success
+            binary.unlink()
+            binary.symlink_to("real-binary")
+            check(expected_calls=both, egress_status="pass", argv=[str(asvm), "--ready", "--json"])
+            check(expected_calls=both, egress_status="pass", argv=[str(asvm), "--ready"], text=True)
+            check(expected_calls=both, egress_status="pass", unit_path=False, manager_path=str(runtime_bin))
+            check("claude_binary_unknown", expected_calls=guest_only, service_path=str(home / ".claude"))
+
+            answers["/connections"]["connections"] = []
+            idle = check(expected_calls=both, egress_status="pass")
+            assert idle["checks"]["clash_connections"] == "not_run", idle
+            check("guest_tz_unknown", expected_calls=guest_only, missing_check="guest_tz")
+            check("tunnel_listener_fail", expected_calls=guest_only, listener=False)
+            check("collector_failed", expected_calls=guest_only, ssh_rc=255)
+            check("lifecycle_stale", expected_calls=guest_only, epoch_at="guest")
+            lock.write_text("1\n")
+            check("lifecycle_stale", expected_calls=both, egress_status="pass", epoch_at="egress")
+            check("egress_mismatch", expected_calls=both, egress_status="fail", actual_ip="203.0.113.11")
+            check("egress_mismatch", expected_calls=both, egress_status="fail", actual_tz="Europe/Paris")
+            check("egress_failed", expected_calls=both, egress_status="unknown", egress="timeout")
+            (state_dir / "status-panel.py").write_text(
+                panel_source.replace('("guest", READY_GUEST_CHECKS, 45)', '("guest", READY_GUEST_CHECKS, 2)')
+                .replace("timeout=22, env=env", "timeout=2, env=env")
+            )
+            check("collector_timeout", expected_calls=guest_only, stall_guest=True)
+            check("egress_failed", expected_calls=both, egress_status="unknown", egress="stall")
+            after = history.stat()
+            assert (after.st_atime_ns, after.st_mtime_ns) == (history_before.st_atime_ns, history_before.st_mtime_ns)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+    print(f"[PASS] Orca readiness ({case_count} isolated CLI cases, real Clash parser and PATH resolution)")
+
+
 def test_dashboard_local_request_boundary():
     packed = run([sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "stopped-test"],
                  input="check\tvm\tstopped\tStopped\t\ncheck\ttunnel_agent\tfail\tnot running\t\n")
@@ -1081,6 +1382,14 @@ def test_python_syntax():
             py_compile.compile(str(py_file), cfile=os.path.join(td, f"{idx}.pyc"), doraise=True)
     assert not list(REPO.rglob("__pycache__")), "Python compile check must never leave __pycache__ in repo"
     print("[PASS] host python syntax (py_compile, zero __pycache__)")
+
+
+def test_dashboard_build():
+    node = resolve_node()
+    env = {**os.environ, "PATH": str(Path(node).parent) + os.pathsep + os.environ.get("PATH", os.defpath)}
+    result = run([node, "dashboard/build.mjs", "--check"], cwd=REPO, env=env, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    print("[PASS] dashboard HTML matches React sources (build.mjs --check)")
 
 
 def test_dashboard_control_and_concurrency():
@@ -1724,7 +2033,6 @@ sys.exit(main())
                 """#!/bin/sh
 cmd="$*"
 case "$cmd" in
-  *"ss -H -ltn"*) exit 0 ;;
   *"nftables.service"*)
     printf 'check\\tnftables.service\\tpass\\tactive\\t\\n'
     printf 'check\\tsystemd-networkd.service\\tpass\\tactive\\t\\n'
@@ -1741,6 +2049,7 @@ case "$cmd" in
     printf 'extra\\tguest_mounts\\t{"readable":true,"mounts":[]}\\n'
     printf 'extra\\tguest_fonts\\t{"status":"info","value":"none","sc_hits":[],"tc_hits":[],"vendor_hits":[]}\\n'
     ;;
+  *"ss -H -ltn"*) exit 0 ;;
   *"claude-browser-session.sh"*)
     printf 'active\\ninv_e2e_99\\n'
     ;;
@@ -2143,8 +2452,7 @@ print("inv_1" if n == 1 else "inv_2")
         assert v_def["webrtc_state"] == "setup_failed", v_def
 
     # 3h. Execute rendered guest JS probeWebrtc() in Node for createOffer() and setLocalDescription() rejections
-    node_bin = shutil.which("node") or "/Users/poco/DevTools/runtimes/nodejs/current/bin/node"
-    assert Path(node_bin).is_file(), f"node binary not found for guest JS test: {node_bin}"
+    node_bin = resolve_node()
     audit_src = (REPO / "host/guest-firefox-audit.py").read_text(encoding="utf-8")
     js_m = re.search(r'<script nonce="__CSP_NONCE__">\n(.*?)\n</script>', audit_src, re.S)
     assert js_m, "Could not locate guest JS inside host/guest-firefox-audit.py"
@@ -2225,7 +2533,7 @@ settled.then(out => {
 def test_guest_isolation_decision_branches():
     """Execute ctl.sh ISOLATION_PY & REVIEWER_PY decision branches in a completely isolated mock guest filesystem."""
     ctl_text = (REPO / "host/ctl.sh").read_text(encoding="utf-8")
-    m = re.search(r"<<'\\''ISOLATION_PY'\\'' \|\| true\n(.*?)\nISOLATION_PY\n", ctl_text, re.S)
+    m = re.search(r"<<'\\''ISOLATION_PY'\\'' \|\| rc=1\n(.*?)\nISOLATION_PY\n", ctl_text, re.S)
     assert m, "Could not extract ISOLATION_PY from host/ctl.sh"
     iso_src_template = m.group(1)
 
@@ -2242,6 +2550,7 @@ def test_guest_isolation_decision_branches():
         extra_env=None,
         systemd_env="",
         unit_env="",
+        ready=False,
     ):
         with tempfile.TemporaryDirectory(prefix="sandbox-iso-py-") as td:
             root = Path(td)
@@ -2277,7 +2586,11 @@ def test_guest_isolation_decision_branches():
             (mbin / "locale").chmod(0o700)
             (mbin / "ip").write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
             (mbin / "ip").chmod(0o700)
-            (mbin / "fc-list").write_text("#!/bin/sh\necho 'DejaVu Sans'\n", encoding="utf-8")
+            fonts_marker = root / "fc-list.called"
+            (mbin / "fc-list").write_text(
+                f"#!/bin/sh\ntouch {shlex.quote(str(fonts_marker))}\necho 'DejaVu Sans'\n",
+                encoding="utf-8",
+            )
             (mbin / "fc-list").chmod(0o700)
             (mbin / "systemctl").write_text(
                 f"""#!/usr/bin/env python3
@@ -2307,14 +2620,16 @@ elif "systemd-networkd.service" in args:
 import os, subprocess, sys
 idx = sys.argv.index("--")
 cmd_args = sys.argv[idx + 1:]
-assert cmd_args[:2] == ["/bin/bash", "-lc"]
-sh_cmd = cmd_args[2]
-rest = cmd_args[4:]
 env = {{**os.environ, **{rev_env!r}}}
 for k in ("TZ", "LANG", "LC_ALL"):
     if env.get(k) == "":
         env.pop(k, None)
-p = subprocess.run(["/bin/sh", "-c", sh_cmd, "_", *rest], input=sys.stdin.read(), text=True, env=env)
+if {ready!r}:
+    assert cmd_args[:3] == ["/usr/bin/python3", "-I", "-"] and cmd_args[-1] == "guest"
+else:
+    assert cmd_args[:2] == ["/bin/bash", "-lc"]
+    cmd_args = ["/bin/sh", "-c", cmd_args[2], "_", *cmd_args[4:]]
+p = subprocess.run(cmd_args, input=sys.stdin.read(), text=True, env=env)
 sys.exit(p.returncode)
 """,
                 encoding="utf-8",
@@ -2340,11 +2655,12 @@ sys.exit(p.returncode)
                 )
 
             r = run(
-                [sys.executable, "-I", "-", "reviewer", "1000", egress_tz],
+                [sys.executable, "-I", "-", "reviewer", "1000", egress_tz, *(["guest"] if ready else [])],
                 input=patched,
                 env=make_isolated_env(home_rev, mbin),
             )
             assert r.returncode == 0, f"ISOLATION_PY failed: {r.stderr}"
+            assert fonts_marker.exists() is not ready
             out = {}
             for ln in r.stdout.splitlines():
                 parts = ln.split("\t", 2)
@@ -2356,6 +2672,8 @@ sys.exit(p.returncode)
     res_ok, _ = run_iso_case()
     assert res_ok["guest_tz"]["status"] == "pass" and res_ok["guest_tz"]["value"] == "matched", res_ok["guest_tz"]
     assert res_ok["guest_locale"]["status"] == "pass" and res_ok["guest_locale"]["value"] == "en_US.UTF-8", res_ok["guest_locale"]
+    readiness, _ = run_iso_case(ready=True, unit_env="PATH=/fixture-unavailable")
+    assert "guest_fonts" not in readiness and readiness["claude_binary"]["status"] == "fail", readiness
 
     res_no_bs, _ = run_iso_case(browser_script_present=False)
     assert res_no_bs["guest_tz"]["status"] == "unknown" and res_no_bs["guest_tz"]["value"] == "browser_script_unavailable"
@@ -3128,6 +3446,8 @@ if __name__ == "__main__":
     test_stop_failure_semantics()
     test_env_yaml_guest_consistency()
     test_clash_first_hop_offline()
+    test_orca_readiness()
+    test_dashboard_build()
     test_dashboard_local_request_boundary()
     test_dashboard_control_and_concurrency()
     test_extended_checks_and_egress_compat()

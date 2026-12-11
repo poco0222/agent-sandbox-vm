@@ -3,6 +3,21 @@ set -eu
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
 state_dir="$script_dir"
 status_format=text
+ready_stage=
+if [ "${1:-}" = ready ]; then
+  case "$#:${2:-}" in
+    1:|2:--json)
+      shift
+      exec /usr/bin/python3 -I "$script_dir/status-panel.py" --ready "$state_dir" "$@" 2>/dev/null
+      ;;
+    *) printf '%s\n' 'Usage: ctl.sh ready [--json]' >&2; exit 64 ;;
+  esac
+elif [ "${1:-}" = --ready-collect ]; then
+  case "$#:${2:-}" in
+    2:config|2:host|2:guest) ready_stage="$2"; status_format=records ;;
+    *) exit 64 ;;
+  esac
+fi
 if [ "${1:-}" = status ] && [ "${2:-}" = --json ]; then
   status_format=records
   state_dir="${SANDBOX_DIAGNOSTIC_STATE_DIR:-$script_dir}"
@@ -12,7 +27,14 @@ if [ ! -f "$env_file" ]; then
   printf 'Missing required environment config: %s\n' "$env_file" >&2
   exit 1
 fi
-. "$env_file"
+case "$ready_stage" in
+  config)
+    unset ENV_NAME LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST ORCA_ENV GUEST_USER GUEST_UID \
+          HOST_PROXY_PORT VM_TUNNEL_PORT EGRESS_IP EGRESS_TZ
+    . "$env_file" >&2
+    ;;
+  '') . "$env_file" ;;
+esac
 
 # Minimal fields required even for emergency vm-stop / tunnel-stop
 : "${ENV_NAME:?ENV_NAME required in $env_file}"
@@ -32,6 +54,9 @@ case "${1:-}" in
     : "${EGRESS_IP:?EGRESS_IP required in $env_file}"
     ;;
 esac
+if [ -n "$ready_stage" ]; then
+  : "${EGRESS_TZ:?EGRESS_TZ required in $env_file}"
+fi
 
 env_name="$ENV_NAME"
 lima="$LIMA_BIN"
@@ -68,8 +93,9 @@ vm_ssh() {
     -o ServerAliveCountMax=2 "$ssh_host" "$@"
 }
 
+tunnel_probe='ports=$(ss -H -ltn "src 127.0.0.1 and sport = :$vm_tunnel_port") || exit 2; test -n "$ports"'
 tunnel_listening() {
-  vm_ssh "ports=\$(ss -H -ltn \"src 127.0.0.1 and sport = :$vm_tunnel_port\") || exit 2; test -n \"\$ports\""
+  vm_ssh "vm_tunnel_port='$vm_tunnel_port'; $tunnel_probe"
 }
 
 status_record() {
@@ -86,12 +112,14 @@ agent_status() {
           status = state == "running" ? "pass" : state == "" ? "unknown" : "fail"
           if (state !~ /^[a-z ]+$/) state = "unavailable"
           printf "check\t%s\t%s\t%s\t%s\n", id, status, state, pid
+          exit status != "pass"
         }'
     else
       case "$?" in
         113) status_record "$2" fail unloaded ;;
         *) status_record "$2" unknown unavailable ;;
       esac
+      return 1
     fi
     return
   fi
@@ -128,8 +156,19 @@ tunnel_start() {
 
 vm_services_status() {
   safe_egress_tz=$(printf '%s' "$egress_tz" | tr -cd 'A-Za-z0-9_+/-')
-  vm_ssh "guest_user='$guest_user' guest_uid='$guest_uid' vm_tunnel_port='$vm_tunnel_port' egress_tz='$safe_egress_tz' format='$status_format'; "'
+  vm_ssh "guest_user='$guest_user' guest_uid='$guest_uid' vm_tunnel_port='$vm_tunnel_port' egress_tz='$safe_egress_tz' format='$status_format' stage='$ready_stage'; "'
     rc=0
+    if [ "$stage" = guest ]; then
+      if ('"$tunnel_probe"'); then
+        printf "check\ttunnel_listener\tpass\tlistening\t\n"
+      else
+        case "$?" in
+          1) printf "check\ttunnel_listener\tfail\tnot_listening\t\n" ;;
+          *) printf "check\ttunnel_listener\tunknown\tunavailable\t\n" ;;
+        esac
+        rc=1
+      fi
+    fi
     service_state() {
       if [ "$format" = records ]; then
         case "$2" in
@@ -244,7 +283,7 @@ except Exception:
     sys.exit(1)
 PY
     if [ "$format" = records ]; then
-      /usr/bin/python3 -I - "$guest_user" "$guest_uid" "$egress_tz" <<'\''ISOLATION_PY'\'' || true
+      /usr/bin/python3 -I - "$guest_user" "$guest_uid" "$egress_tz" "$stage" <<'\''ISOLATION_PY'\'' || rc=1
 from datetime import datetime, timezone
 import json
 import os
@@ -255,7 +294,8 @@ import sys
 import time
 from zoneinfo import ZoneInfo
 
-guest_user, _guest_uid, egress_tz = sys.argv[1:4]
+guest_user, _guest_uid, egress_tz, *stage = sys.argv[1:]
+ready = stage == ["guest"]
 now_ts = time.time()
 now_dt = datetime.fromtimestamp(now_ts, timezone.utc)
 
@@ -312,11 +352,14 @@ def same_zone(a, b):
 
 REVIEWER_PY = r"""
 import json, locale, os, re, shlex, subprocess, sys
+import stat
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
 now_ts = float(sys.argv[1])
 guest_user = sys.argv[2]
+ready = sys.argv[3:] == ["guest"]
 now_dt = datetime.fromtimestamp(now_ts, timezone.utc)
 
 out = {
@@ -389,7 +432,56 @@ watch_proxy = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_pr
 watch_all = {"ANTHROPIC_BASE_URL", *watch_proxy}
 found_names = set(os.environ.keys()) & watch_all
 
+def executable_candidate(candidate):
+    # Resolve links one component at a time so even an alias cannot enter Claude config.
+    resolved = Path("/")
+    parts = deque(candidate.parts[1:])
+    links = 0
+    while parts:
+        part = parts.popleft()
+        if part == "..":
+            resolved = resolved.parent
+            continue
+        if (part.lower() in {".claude", ".claude.json", ".credentials.json"}
+                or (resolved.name == ".config" and part.lower() == "claude")):
+            raise PermissionError
+        path = resolved / part
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            links += 1
+            if links > 40:
+                return False
+            target = path.readlink()
+            if target.is_absolute():
+                resolved = Path("/")
+                target_parts = target.parts[1:]
+            else:
+                target_parts = target.parts
+            parts.extendleft(reversed(target_parts))
+        elif not parts:
+            return stat.S_ISREG(mode) and os.access(path, os.X_OK)
+        elif not stat.S_ISDIR(mode):
+            return False
+        else:
+            resolved = path
+    return False
+
+def claude_binary_status(runtime_path):
+    for directory in runtime_path.split(os.pathsep):
+        candidate = Path(directory) / "claude"
+        if not candidate.is_absolute():
+            return "unknown"
+        try:
+            if executable_candidate(candidate):
+                return "pass"
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return "unknown"
+    return "fail"
+
 systemd_env = {**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
+runtime_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 try:
     p1 = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True, timeout=5, env=systemd_env)
     if p1.returncode != 0:
@@ -397,9 +489,15 @@ try:
     else:
         for line in p1.stdout.splitlines():
             if "=" in line:
-                k = line.split("=", 1)[0].strip()
+                k, v = line.split("=", 1)
+                k = k.strip()
                 if k in watch_all:
                     found_names.add(k)
+                elif ready and k == "PATH":
+                    values = shlex.split(v)
+                    if len(values) != 1:
+                        raise ValueError
+                    runtime_path = values[0]
 except Exception:
     out["env_query_ok"] = False
 
@@ -415,23 +513,31 @@ try:
         if raw:
             for tok in shlex.split(raw):
                 if "=" in tok:
-                    k = tok.split("=", 1)[0].strip()
+                    k, v = tok.split("=", 1)
+                    k = k.strip()
                     if k in watch_all:
                         found_names.add(k)
+                    elif ready and k == "PATH":
+                        runtime_path = v
 except Exception:
     out["env_query_ok"] = False
 
 out["anthropic_base_url_present"] = "ANTHROPIC_BASE_URL" in found_names
 out["proxy_vars_present"] = sorted(n for n in found_names if n in watch_proxy)
+if ready:
+    out["claude_binary"] = claude_binary_status(runtime_path) if out["env_query_ok"] else "unknown"
 print("REVIEWER_JSON:" + json.dumps(out, separators=(",", ":")))
 """
 
 rev = {}
 rev_ok = False
 try:
+    reviewer_cmd = ["/usr/bin/python3", "-I", "-", str(now_ts), guest_user, *stage]
+    if not ready:
+        reviewer_cmd = ["/bin/bash", "-lc", "exec /usr/bin/python3 -I - \"$1\" \"$2\"",
+                        "_", str(now_ts), guest_user]
     rp = subprocess.run(
-        ["sudo", "-n", "-u", guest_user, "-H", "--", "/bin/bash", "-lc",
-         "exec /usr/bin/python3 -I - \"$1\" \"$2\"", "_", str(now_ts), guest_user],
+        ["sudo", "-n", "-u", guest_user, "-H", "--", *reviewer_cmd],
         input=REVIEWER_PY, capture_output=True, text=True, timeout=10,
     )
     if rp.returncode == 0:
@@ -711,6 +817,10 @@ except OSError:
     mounts_readable = False
 
 emit("guest_mounts", {"readable": mounts_readable, "mounts": guest_mounts})
+
+if ready:
+    emit("claude_binary", {"status": rev.get("claude_binary", "unknown") if rev_ok else "unknown"})
+    sys.exit(0)
 
 # 8. guest_fonts (fc-list : family, always info or unknown)
 sc_hits, tc_hits, vendor_hits = [], [], []
@@ -1102,7 +1212,8 @@ try:
     runtime = response["result"]["runtime"]
     state = runtime["state"]
     connection = runtime["connectionState"]
-    healthy = response["ok"] and runtime["reachable"] and (state, connection) == ("ready", "connected")
+    healthy = (result.returncode == 0 and response["ok"] is True and runtime["reachable"] is True
+               and (state, connection) == ("ready", "connected"))
 except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
     state = connection = "unavailable"
     healthy = False
@@ -1127,8 +1238,7 @@ status_line() {
   fi
 }
 
-status_snapshot() {
-  rc=0
+vm_status() {
   state=$(vm_state) || state=unavailable
   case "$state" in
     Running) vm_result=pass ;;
@@ -1137,23 +1247,30 @@ status_snapshot() {
     *) vm_result=unknown ;;
   esac
   status_line vm "$vm_result" "$state" "VM: ${state:-unavailable}"
-  if [ "$status_format" = records ]; then
-    agent_status "$vm_label" vm_agent
-  else
-    printf '%s\n' 'VM LaunchAgent:'
-    agent_status "$vm_label" || rc=1
-  fi
-  [ "$state" = Running ] || rc=1
+  [ "$vm_result" = pass ]
+}
 
+host_proxy_status() {
   if /usr/bin/nc -z -G 2 -w 2 127.0.0.1 "$host_proxy_port" >/dev/null 2>&1; then
     status_line host_proxy pass reachable "Host Clash upstream (127.0.0.1:$host_proxy_port): reachable"
   else
     status_line host_proxy fail unreachable "Host Clash upstream (127.0.0.1:$host_proxy_port): unreachable"
-    rc=1
+    return 1
   fi
+}
 
+status_snapshot() {
+  rc=0
+  vm_status || rc=1
   if [ "$status_format" = records ]; then
-    agent_status "$label" tunnel_agent
+    agent_status "$vm_label" vm_agent || rc=1
+  else
+    printf '%s\n' 'VM LaunchAgent:'
+    agent_status "$vm_label" || rc=1
+  fi
+  host_proxy_status || rc=1
+  if [ "$status_format" = records ]; then
+    agent_status "$label" tunnel_agent || rc=1
   else
     printf 'Reverse tunnel (%s) LaunchAgent:\n' "$vm_tunnel_port"
     agent_status "$label" || rc=1
@@ -1203,7 +1320,7 @@ status_snapshot() {
 }
 
 usage() {
-  printf '%s\n' "Usage: $0 {status [--egress|--json]|dashboard|tunnel-stop|tunnel-start|vm-start|vm-stop|browser|browser-stop}" >&2
+  printf '%s\n' "Usage: $0 {status [--egress|--json]|ready [--json]|dashboard|tunnel-stop|tunnel-start|vm-start|vm-stop|browser|browser-stop}" >&2
   exit 64
 }
 
@@ -1467,6 +1584,27 @@ finally:
 sys.exit(rc)
 PY
 }
+
+case "$ready_stage" in
+  config)
+    printf '%s\0' "$ENV_NAME" "$LIMA_BIN" "$LIMA_HOME" "$LIMA_INSTANCE" "$SSH_HOST" "$ORCA_ENV" \
+      "$GUEST_USER" "$GUEST_UID" "$HOST_PROXY_PORT" "$VM_TUNNEL_PORT" "$EGRESS_IP" "$EGRESS_TZ" "$orca_cli"
+    exit
+    ;;
+  host)
+    vm_status
+    agent_status "$vm_label" vm_agent
+    host_proxy_status
+    agent_status "$label" tunnel_agent
+    orca_status
+    clash_first_hop_status
+    exit
+    ;;
+  guest)
+    vm_services_status
+    exit
+    ;;
+esac
 
 case "${1:-}" in
   status)

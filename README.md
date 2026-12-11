@@ -62,6 +62,7 @@ STATE_DIR="$HOME/DevTools/state/example-sandbox-vm"
 | --- | --- |
 | `"$STATE_DIR/ctl.sh" status` | 检查宿主机与客机内部状态，不探测公网（VM 未运行时返回非零） |
 | `"$STATE_DIR/ctl.sh" status --egress` | 从客机探测公网出口，并从宿主 Clash 控制接口（Unix socket）校验首跳规则与活跃链路 |
+| `"$STATE_DIR/ctl.sh" ready [--json]` | 检查 Orca 派单环境。宿主与客机预检通过后，每次都从客机校验公网出口 IP 和时区 |
 | `"$STATE_DIR/ctl.sh" dashboard` | 打开本机状态面板（退出命令即关闭服务；VM 运行中且未关闭自动检测时，经控制链接打开默认自动检测一次出口） |
 | `"$STATE_DIR/ctl.sh" vm-start` | 启动 VM 并建立反向隧道 |
 | `"$STATE_DIR/ctl.sh" vm-stop` | 先切断反向隧道，再停止 VM |
@@ -82,10 +83,25 @@ ASVM_COMMAND_PATH="$HOME/DevTools/containers/agent-sandbox-vm/bin/asvm"
 | --- | --- |
 | `asvm --status` | 等同 `ctl.sh status`（不探测公网） |
 | `asvm --egress` | 等同 `ctl.sh status --egress` |
+| `asvm --ready [--json]` | 等同 `ctl.sh ready [--json]` |
 | `asvm --dashboard` | 等同 `ctl.sh dashboard` |
 | `asvm --start` | 等同 `ctl.sh vm-start` |
 | `asvm --stop` | 等同 `ctl.sh vm-stop` |
 | `asvm --help` | 显示可用参数 |
+
+### Orca 派单前检查
+
+Orca 编排脚本可执行 `asvm --ready --json`，或直接执行 `"$STATE_DIR/ctl.sh" ready --json`。JSON 输出是一条脱敏记录，包含版本、UTC 检查时间、`ready`、`blockers`、`checks`、`egress` 和 `unverified`。省略 `--json` 时输出简短摘要。
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 22 项检查均无阻断，VM 生命周期在检查期间未变，且本次公网出口 IP 与时区均匹配。Clash 没有活跃连接时，连接链路项记为 `not_run`，允许继续 |
+| `1` | 检查发现阻断项或无法验证，见 `blockers` |
+| `64` | 参数无效，用法输出到 stderr |
+
+宿主预检失败会跳过客机 SSH 和公网探测。宿主预检通过后，通过一次 SSH 采集客机必检项，跳过 Firefox 状态和字体检查。客机必检通过且生命周期锁空闲、版本未变时，每次向 `ipinfo.io` 发起出口采样，结束后再次核对生命周期。采样不查询信誉源、不走备用地址，也不读写面板出口历史。
+
+`claude_binary` 按 Orca 服务的 `PATH` 验证客机用户能否执行解析到的普通文件。命令不运行 Claude、不读取或探查其凭据和配置、不请求 Claude 或 Anthropic。Claude 登录态、额度或限流、真实派单及防火墙故障演练列在 `unverified` 中。
 
 ## 状态面板
 

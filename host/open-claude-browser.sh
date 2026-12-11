@@ -10,14 +10,18 @@ if [ ! -f "$env_file" ]; then
   exit 1
 fi
 unset DASHBOARD_IP_REPUTATION_SOURCE
-. "$env_file"
+if [ "${1:-}" = --egress-sample-json ]; then
+  BROWSER_VNC_PORT=0
+else
+  . "$env_file"
+  : "${BROWSER_VNC_PORT:?BROWSER_VNC_PORT required in $env_file}"
+fi
 
 : "${LIMA_BIN:?LIMA_BIN required in $env_file}"
 : "${LIMA_HOME:?LIMA_HOME required in $env_file}"
 : "${LIMA_INSTANCE:?LIMA_INSTANCE required in $env_file}"
 : "${SSH_HOST:?SSH_HOST required in $env_file}"
 : "${GUEST_USER:?GUEST_USER required in $env_file}"
-: "${BROWSER_VNC_PORT:?BROWSER_VNC_PORT required in $env_file}"
 : "${EGRESS_IP:?EGRESS_IP required in $env_file}"
 : "${EGRESS_TZ:?EGRESS_TZ required in $env_file}"
 
@@ -282,6 +286,9 @@ def view(url):
 
 
 def main():
+    if sys.argv[1:] == ['--egress-sample-json']:
+        print(json.dumps({'status': egress_sample()['status']}))
+        return 0
     parser = argparse.ArgumentParser(prog='ctl.sh browser')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check-only', action='store_true')

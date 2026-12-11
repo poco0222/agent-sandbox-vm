@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import errno
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 HOST_FILES = Path(__file__).resolve().parent
@@ -45,6 +47,13 @@ NEW_GUEST_CHECKS = (
 CHECK_STATES = {"pass", "fail", "unknown", "stopped", "info"}
 EXTRA_CHECK_STATES = CHECK_STATES | {"not_run"}
 INVOCATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+READY_HOST_CHECKS = ("vm", "vm_agent", "host_proxy", "tunnel_agent", "orca", "clash_rules", "clash_connections")
+READY_GUEST_CHECKS = GUEST_CHECKS[:-1] + NEW_GUEST_CHECKS[:-1] + ("claude_binary",)
+READY_CONFIG = (
+    "ENV_NAME", "LIMA_BIN", "LIMA_HOME", "LIMA_INSTANCE", "SSH_HOST", "ORCA_ENV",
+    "GUEST_USER", "GUEST_UID", "HOST_PROXY_PORT", "VM_TUNNEL_PORT", "EGRESS_IP", "EGRESS_TZ",
+    "ORCA_CLI_COMMAND",
+)
 
 
 def now():
@@ -462,12 +471,12 @@ def evaluate_mount_boundary(guest_info, lima_mounts):
     }
 
 
-def pack_status(environment):
+def parse_check_records(records, *, lima_yaml=None, ready=False):
     checks = {}
     guest_mounts_info = None
     lima_mounts_override = None
 
-    for line in sys.stdin:
+    for line in records:
         columns = line.rstrip("\n").split("\t")
         if len(columns) == 5 and columns[0] == "check":
             _, name, status, value, detail = columns
@@ -489,29 +498,42 @@ def pack_status(environment):
                 obj = json.loads(raw_json)
             except ValueError:
                 continue
-            if name in NEW_GUEST_CHECKS and isinstance(obj, dict) and obj.get("status") in EXTRA_CHECK_STATES:
+            extra_checks = NEW_GUEST_CHECKS if not ready else ("claude_binary",) + NEW_GUEST_CHECKS[:-2]
+            if name in extra_checks and isinstance(obj, dict) and obj.get("status") in EXTRA_CHECK_STATES:
                 checks[name] = obj
             elif name == "guest_mounts" and isinstance(obj, dict):
                 guest_mounts_info = obj
             elif name == "lima_mounts" and isinstance(obj, list):
                 lima_mounts_override = obj
 
-    for name in HOST_CHECKS + ("clash_rules", "clash_connections"):
-        checks.setdefault(name, {"status": "unknown"})
-
-    stopped = checks["vm"]["status"] == "stopped"
-    if stopped:
-        for name in ("vm_agent", "tunnel_agent"):
-            if checks[name].get("value") in ("unloaded", "not running"):
-                checks[name]["status"] = "info"
-
-    if "mount_boundary" not in checks and not stopped and guest_mounts_info is not None:
-        if lima_mounts_override is not None:
+    if ("mount_boundary" not in checks and checks.get("vm", {}).get("status") != "stopped"
+            and guest_mounts_info is not None):
+        if ready:
+            mounts = guest_mounts_info.get("mounts")
+            if (guest_mounts_info.get("readable") is not True or not isinstance(mounts, list)
+                    or not all(isinstance(m, dict) and isinstance(m.get("mountpoint"), str)
+                               and type(m.get("rw")) is bool for m in mounts)):
+                guest_mounts_info = None
+            lima_mounts = parse_lima_mounts(lima_yaml) if lima_yaml else None
+        elif lima_mounts_override is not None:
             lima_mounts = lima_mounts_override
         else:
             yaml_env = os.environ.get("SANDBOX_LIMA_YAML", "").strip()
             lima_mounts = parse_lima_mounts(yaml_env) if yaml_env else None
         checks["mount_boundary"] = evaluate_mount_boundary(guest_mounts_info, lima_mounts)
+
+    return checks
+
+
+def pack_status(environment):
+    checks = parse_check_records(sys.stdin)
+    for name in HOST_CHECKS + ("clash_rules", "clash_connections"):
+        checks.setdefault(name, {"status": "unknown"})
+    stopped = checks["vm"]["status"] == "stopped"
+    if stopped:
+        for name in ("vm_agent", "tunnel_agent"):
+            if checks[name].get("value") in ("unloaded", "not running"):
+                checks[name]["status"] = "info"
 
     for name in GUEST_CHECKS + NEW_GUEST_CHECKS:
         checks.setdefault(name, {"status": "not_run" if stopped else "unknown"})
@@ -564,13 +586,21 @@ def _safe_stderr(msg):
             sys.stderr = None
 
 
+def read_epoch(fd, *, strict=False):
+    raw = os.read(fd, 64).decode("ascii", errors="strict" if strict else "ignore").strip()
+    if raw.isdecimal():
+        return int(raw)
+    if strict and raw:
+        raise ValueError("invalid lifecycle epoch")
+    return 0
+
+
 def read_lifecycle_epoch(lock_path):
     """Read persisted monotonic lifecycle epoch without acquiring LOCK_EX."""
     fd = None
     try:
         fd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        raw = os.read(fd, 64).decode("ascii", errors="ignore").strip()
-        return int(raw) if raw.isdecimal() else 0
+        return read_epoch(fd)
     except OSError:
         return 0
     finally:
@@ -584,13 +614,152 @@ def read_lifecycle_epoch(lock_path):
 def bump_lifecycle_epoch(lock_fd, floor=0):
     """Increment persisted monotonic lifecycle epoch while holding LOCK_EX on lock_fd."""
     os.lseek(lock_fd, 0, os.SEEK_SET)
-    raw = os.read(lock_fd, 64).decode("ascii", errors="ignore").strip()
-    cur = int(raw) if raw.isdecimal() else 0
-    nxt = max(cur, floor) + 1
+    nxt = max(read_epoch(lock_fd), floor) + 1
     os.lseek(lock_fd, 0, os.SEEK_SET)
     os.write(lock_fd, f"{nxt}\n".encode("ascii"))
     os.ftruncate(lock_fd, os.lseek(lock_fd, 0, os.SEEK_CUR))
     return nxt
+
+
+def readiness_epoch(lock_path):
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid lifecycle lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return info.st_dev, info.st_ino, read_epoch(fd, strict=True)
+    finally:
+        os.close(fd)
+
+
+def run_readiness_collector(command, timeout, env=None):
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          stdin=subprocess.DEVNULL, env=env, start_new_session=True) as proc:
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise
+    return proc.returncode, stdout.decode("utf-8", errors="replace")
+
+
+def collect_readiness(state_dir, checks, egress):
+    ctl = [str(HOST_FILES / "ctl.sh"), "--ready-collect"]
+    lock_path = state_dir / ".vm-lifecycle.lock"
+    if not (state_dir / "env.sh").is_file():
+        return ["config_missing"]
+    rc, raw = run_readiness_collector([*ctl, "config"], timeout=5)
+    values = raw.split("\0")
+    if rc or len(values) != len(READY_CONFIG) + 1 or values[-1] or not all(values[:-1]):
+        return ["config_invalid"]
+    config = dict(zip(READY_CONFIG, values[:-1]))
+    for key in ("LIMA_INSTANCE", "SSH_HOST", "GUEST_USER"):
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", config[key]):
+            return ["config_invalid"]
+    for key, limit in (("HOST_PROXY_PORT", 65535), ("VM_TUNNEL_PORT", 65535), ("GUEST_UID", 2**32 - 2)):
+        if not re.fullmatch(r"[0-9]{1,10}", config[key]) or not 0 < int(config[key]) <= limit:
+            return ["config_invalid"]
+    try:
+        ipaddress.ip_address(config["EGRESS_IP"])
+        if not re.fullmatch(r"[A-Za-z0-9_+/-]{1,100}", config["EGRESS_TZ"]):
+            return ["config_invalid"]
+        ZoneInfo(config["EGRESS_TZ"])
+    except (ValueError, ZoneInfoNotFoundError):
+        return ["config_invalid"]
+    env = {**os.environ, **config}
+    lima_yaml = Path(config["LIMA_HOME"]) / config["LIMA_INSTANCE"] / "lima.yaml"
+    try:
+        epoch = readiness_epoch(lock_path)
+    except BlockingIOError:
+        return ["lifecycle_busy"]
+    except (OSError, ValueError):
+        return ["lifecycle_unavailable"]
+
+    def lifecycle_changed():
+        try:
+            return readiness_epoch(lock_path) != epoch
+        except (OSError, ValueError):
+            return True
+
+    for stage, names, timeout in (("host", READY_HOST_CHECKS, 25), ("guest", READY_GUEST_CHECKS, 45)):
+        rc, raw = run_readiness_collector([*ctl, stage], timeout=timeout, env=env)
+        records = parse_check_records(raw.splitlines(), lima_yaml=lima_yaml, ready=True)
+        blockers = []
+        for name in names:
+            record = records.get(name, {})
+            status = record.get("status")
+            idle_clash = (name == "clash_connections" and status == "not_run"
+                          and type(record.get("value")) is int and record["value"] == 0)
+            if status == "pass" or idle_clash:
+                checks[name] = status
+            elif name == "vm" and status == "stopped":
+                checks[name] = "stopped"
+                blockers.append("vm_stopped")
+            else:
+                checks[name] = "fail" if status == "fail" else "unknown"
+                blockers.append("claude_binary_missing" if name == "claude_binary" and status == "fail"
+                                else f"{name}_{checks[name]}")
+            if stage == "host" and blockers:
+                break  # The host collector stops at the first rejected prerequisite.
+        if lifecycle_changed():
+            blockers.append("lifecycle_stale")
+        if blockers:
+            return blockers
+        if rc:
+            return ["collector_failed"]
+
+    egress.update(checked=True, expected_matched=False, status="unknown", reason="egress_failed")
+    try:
+        rc, raw = run_readiness_collector(
+            [str(HOST_FILES / "open-claude-browser.sh"), "--egress-sample-json"], timeout=22, env=env,
+        )
+        status = json.loads(raw)["status"] if rc == 0 else "unknown"
+        if status == "pass":
+            egress.update(expected_matched=True, status="pass", reason="matched")
+        elif status == "fail":
+            egress.update(status="fail", reason="egress_mismatch")
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        pass
+    blockers = [] if egress["expected_matched"] else [egress["reason"]]
+    if lifecycle_changed():
+        blockers.append("lifecycle_stale")
+    return blockers
+
+
+def report_readiness(state_dir, as_json):
+    checks = dict.fromkeys(READY_HOST_CHECKS + READY_GUEST_CHECKS, "skipped")
+    egress = {"checked": False, "expected_matched": None, "status": "skipped", "reason": "preflight_blocked"}
+    try:
+        blockers = collect_readiness(state_dir, checks, egress)
+    except subprocess.TimeoutExpired:
+        blockers = ["collector_timeout"]
+    except Exception:
+        blockers = ["collector_failed"]
+    result = {
+        "schema_version": 1,
+        "checked_at": now(),
+        "ready": not blockers,
+        "blockers": sorted(blockers),
+        "egress": egress,
+        "checks": checks,
+        "unverified": ["claude_auth", "claude_quota_or_rate_limit", "live_dispatch", "firewall_fault_drill"],
+    }
+    if as_json:
+        print(json.dumps(result))
+    else:
+        print(f"ready: {'yes' if result['ready'] else 'no'}")
+        print(f"egress: {egress['status']} ({egress['reason']})")
+        if blockers:
+            print("blockers: " + ", ".join(result["blockers"]))
+    return int(bool(blockers))
 
 
 def serve(state_dir, open_browser, write_token_file=None):
@@ -1265,8 +1434,12 @@ if __name__ == "__main__":
     parser.add_argument("--no-open", action="store_true", help="print the URL instead of opening a browser")
     parser.add_argument("--write-token-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--pack", metavar="ENVIRONMENT", help=argparse.SUPPRESS)
+    parser.add_argument("--ready", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.pack:
+    if args.ready and args.state_dir is not None:
+        sys.exit(report_readiness(args.state_dir, args.json))
+    elif args.pack:
         print(json.dumps(pack_status(args.pack)))
     elif args.state_dir is None or not (args.state_dir / "env.sh").is_file():
         parser.error("a state directory with env.sh is required")
