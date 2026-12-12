@@ -1,0 +1,15 @@
+table inet claude_egress {
+  chain output {
+    type filter hook output priority filter; policy drop;
+    meta nfproto ipv6 counter drop
+    oifname "lo" ip daddr 127.0.0.1 tcp dport __VM_TUNNEL_PORT__ meta skuid != $mihomo_uid counter reject with tcp reset
+    oifname "lo" accept
+    udp dport 53 meta skuid != $mihomo_uid counter drop
+    tcp dport 53 meta skuid != $mihomo_uid counter drop
+    oifname "tun0" meta l4proto udp counter drop
+    oifname "tun0" counter accept
+    oifname "$phy" ct direction reply ct state established,related counter accept
+    oifname "$phy" ip daddr { 192.168.5.2, 255.255.255.255 } udp sport 68 udp dport 67 meta skuid "systemd-network" counter accept
+    counter drop
+  }
+}

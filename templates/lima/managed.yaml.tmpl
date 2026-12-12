@@ -1,0 +1,75 @@
+images:
+  - location: __IMAGE_PATH__
+    arch: aarch64
+    digest: "sha256:__IMAGE_DIGEST__"
+arch: aarch64
+vmType: vz
+timezone: __TIMEZONE__
+cpus: 2
+memory: 4GiB
+disk: 20GiB
+user:
+  name: asvm-admin
+  uid: 1900
+  home: /home/asvm-admin
+mountType: virtiofs
+mounts:__MOUNTS__
+networks: []
+ssh:
+  localPort: __SSH_LOCAL_PORT__
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+hostResolver:
+  enabled: false
+dns:
+  - 127.0.0.1
+propagateProxyEnv: false
+networkOpts:
+  hostLoopback: false
+upgradePackages: false
+containerd:
+  system: false
+  user: false
+portForwards:
+  - guestIP: "127.0.0.1"
+    guestPort: __ORCA_PORT__
+    hostIP: "127.0.0.1"
+    hostPort: __ORCA_PORT__
+    proto: tcp
+  - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    proto: any
+    ignore: true
+provision:
+  - mode: boot
+    script: |
+__BOOT_FIREWALL__
+  - mode: dependency
+    skipDefaultDependencyResolution: true
+    script: |
+      #!/bin/sh
+      /usr/sbin/nft list chain inet claude_egress output >/dev/null
+  - mode: system
+    script: |
+      #!/bin/sh
+      set -eu
+      nft list chain inet claude_egress output >/dev/null
+      if ! getent -s files hosts "$(hostname)" >/dev/null; then
+        printf '127.0.1.1\t%s\n' "$(hostname)" >>/etc/hosts
+      fi
+      if ! id -u reviewer >/dev/null 2>&1; then
+        useradd --create-home --user-group --uid __GUEST_UID__ --shell /bin/bash reviewer
+      fi
+      test "$(id -u reviewer)" = __GUEST_UID__
+      chmod 0700 /home/reviewer
+      timedatectl set-timezone __TIMEZONE__
+      sed -i -E 's/^# *en_US\.UTF-8 UTF-8$/en_US.UTF-8 UTF-8/' /etc/locale.gen
+      locale-gen en_US.UTF-8
+      sed -i -E '/^(LANG|LC_ALL|TZ)=/d' /etc/environment
+      printf '%s\n' 'LANG=en_US.UTF-8' 'LC_ALL=en_US.UTF-8' 'TZ=__TIMEZONE__' >>/etc/environment
+      update-locale LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+      systemctl mask --now systemd-resolved.service
+      rm -f /etc/resolv.conf
+      printf '%s\n' 'nameserver 127.0.0.1' 'options timeout:2 attempts:1' >/etc/resolv.conf
+      install -d -m 0700 /var/lib/asvm-setup
+      install -m 0600 /dev/null /var/lib/asvm-setup/provisioned

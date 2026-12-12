@@ -63,9 +63,22 @@ def fetch(name, path):
     subprocess.run(["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error",
                     "--location", "--proto", "=https", "--proto-redir", "=https",
                     "--connect-timeout", "20", "--max-time", "900", "--output", str(path),
-                    "--", url], check=True)
+                    "--", url], check=True, capture_output=True)
     if digest:
         verify_digest(path, digest)
+
+
+def open_installer(name, directory):
+    dmg = directory / (name + ".dmg")
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        artifact = Path(temp) / dmg.name
+        fetch(name, artifact)
+        artifact.chmod(0o600)
+        # curl does not add Finder's quarantine flag. Keep normal macOS first-open checks.
+        subprocess.run(["/usr/bin/xattr", "-w", "com.apple.quarantine",
+                        "0081;00000000;ASVM;", str(artifact)], check=True, capture_output=True)
+        os.replace(artifact, dmg)
+    subprocess.run(["/usr/bin/open", str(dmg)], check=True, capture_output=True)
 
 
 def install(name):
@@ -86,25 +99,24 @@ def install(name):
             artifact = Path(temp) / "claude"
             fetch(CLI, artifact)
             artifact.chmod(0o755)
-            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(artifact)], check=True)
+            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(artifact)], check=True, capture_output=True)
             os.link(artifact, dest)  # Publish only a complete binary; never replace another installer’s file.
         return
 
     with tempfile.TemporaryDirectory() as temp:
-        dmg = Path(temp) / (name + ".dmg")
-        fetch(name, dmg)
-        # curl does not add Finder's quarantine flag. Keep normal macOS first-open checks.
-        subprocess.run(["/usr/bin/xattr", "-w", "com.apple.quarantine",
-                        "0081;00000000;ASVM;", str(dmg)], check=True)
-        subprocess.run(["/usr/bin/open", str(dmg)], check=True)
+        open_installer(name, Path(temp))
         input(f"请在安装窗口中将 {name} 拖入「应用程序」，完成后按回车继续。")
+
+
+def supported():
+    return platform.system() == "Darwin" and platform.machine() == "arm64"
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
+    if not supported():
         print("本机安装目前支持 Apple Silicon macOS。", file=sys.stderr)
         return 1
     if os.geteuid() == 0:

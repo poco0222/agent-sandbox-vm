@@ -1,0 +1,554 @@
+"""Run the VM subscription gate and proxy evidence checks with throwaway host state."""
+
+from base64 import b64encode
+from contextlib import contextmanager
+from hashlib import md5, sha256
+from http.server import BaseHTTPRequestHandler
+import json
+import os
+from pathlib import Path
+import socket
+import socketserver
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from vmsetup import ActionRequired, network, network_probe
+from vmsetup.network_catalog import LIMIT, concrete
+
+
+LANDING_IP = '203.0.113.17'
+LANDING_PORT = 1443
+NODE = '测试首跳'
+SUBSCRIPTION = {
+    'proxies': [
+        dict(name=NODE, type='http', server='192.0.2.25', port=1444, username='fixture', password='synthetic auth'),
+        {'name': 'DIRECT', 'type': 'direct'},
+        {'name': 'REJECT', 'type': 'reject'},
+        {'name': 'Remaining', 'type': 'socks5'},
+        {'name': '剩余流量 20 GB', 'type': 'http', 'server': '192.0.2.1', 'port': 80},
+        {'name': 'Cascaded', 'type': 'http', 'server': '192.0.2.1', 'port': 80, 'dialer-proxy': NODE},
+    ],
+    'proxy-groups': [{'name': 'Global Choice', 'type': 'select', 'proxies': ['DIRECT', NODE]}],
+    'rules': ['MATCH,Global Choice'],
+}
+
+
+class VMNetworkTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='avn-', dir='/tmp')
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name).resolve()
+        self.root = self.home / network.clash.CLASH_DIR
+        self.start_patch(patch.dict(os.environ, {'HOME': str(self.home), 'ASVM_APPLICATIONS_DIR': str(self.home / 'none')}))
+        self.write('profiles.yaml', 'current: fixture\nitems:\n- {uid: fixture, type: remote, file: fixture.yaml}\n')
+        self.fixture()
+        self.request = {'env': 'review', 'subscription': network.catalog()[0]['id'], 'node': NODE,
+                        'landing': {'type': 'http', 'server': LANDING_IP, 'port': LANDING_PORT, 'username': 'fixture', 'password': 'landing secret'},
+                        'egress_ip': '198.51.100.92'}
+
+    def start_patch(self, patcher):
+        result = patcher.start()
+        self.addCleanup(patcher.stop)
+        return result
+
+    def write(self, relative, value):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+        return path
+
+    def fixture(self, **changes):
+        # Candidates given to the real core in the integration test contain only valid proxies.
+        self.write('profiles/fixture.yaml', {**SUBSCRIPTION, **changes})
+
+    def snapshot(self):
+        return {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob('*.yaml')}
+
+    def test_catalog_reads_cached_nodes_only_and_keeps_source_secrets_private(self):
+        url = 'https://example.test/file?token=synthetic-subscription-token'
+        default = md5(url.encode(), usedforsecurity=False).hexdigest()
+        self.fixture(**{'proxy-providers': {'remote': {'type': 'http', 'url': url},
+                                            'nested': {'type': 'file', 'path': './nested/provider.yaml', 'filter': '^Kept'},
+                                            'missing': {'type': 'http', 'url': 'https://example.test/uncached'}}})
+        self.write(f'proxies/{default}', {'proxies': [
+            dict(name='Provider', type='ss', server='192.0.2.10', port=443, cipher='aes-128-gcm', password='sample')]})
+        self.write('nested/provider.yaml', {'proxies': [
+            dict(name=name, type='ss', server='192.0.2.10', port=443,
+                 cipher='aes-128-gcm', password='sample') for name in ('Kept', 'Filtered')]})
+        subscription = self.home / 'external.yaml'
+        subscription.write_text('proxies:\n- {name: Local, type: socks5, server: 192.0.2.10, port: 1080}\n')
+        sources = network.catalog(subscription)
+        self.assertEqual([source['nodes'] for source in sources], [[NODE, 'Provider', 'Kept'], ['Local']])
+        self.assertNotIn('token', json.dumps(sources))
+        self.assertNotIn(str(subscription), json.dumps(sources))
+
+    def test_remote_link_and_pseudo_proxies_do_not_pass_subscription_gate(self):
+        self.fixture(proxies=SUBSCRIPTION['proxies'][1:], **{'proxy-providers': {
+            'remote': {'type': 'http', 'url': 'https://example.test/?token=private'}}})
+        with self.assertRaisesRegex(ActionRequired, '重新检测'):
+            network.catalog()
+
+    def test_missing_auth_nodes_do_not_pass_catalog(self):
+        malformed = {'name': 'Incomplete SS', 'type': 'ss', 'server': '192.0.2.10', 'port': 443}
+        self.fixture(proxies=[malformed])
+        with self.assertRaisesRegex(ActionRequired, '重新检测'):
+            network.catalog()
+        self.fixture(proxies=[malformed, SUBSCRIPTION['proxies'][0]])
+        self.assertEqual(network.catalog()[0]['nodes'], [NODE])
+
+    def test_supported_protocols_require_complete_auth_and_connection_fields(self):
+        shared = dict(name='Fixture', server='192.0.2.10', port=443)
+        wg_key = b64encode(b'F' * 32).decode()
+        fixtures = [
+            ('ss', dict(cipher='aes-128-gcm', password='test'), ('cipher', 'password')),
+            ('ssr', dict(cipher='chacha20-ietf', password='test', obfs='plain', protocol='origin'),
+             ('password', 'protocol', 'obfs')),
+            ('vmess', dict(uuid='fixture-id', alterId=0, cipher='auto'), ('uuid', 'alterId', 'cipher')),
+            ('vless', dict(uuid='fixture-id'), ('uuid',)),
+            ('trojan', dict(password='test'), ('password',)),
+            ('hysteria', dict(up='10 Mbps', down='20 Mbps'), ('up', 'down')),
+            ('hysteria2', dict(password='test'), ('password',)),
+            ('tuic', dict(token='test'), ('token',)),
+            ('tuic', dict(uuid='a987fbc9-4bed-3078-cf07-9141ba07c9f3', password='test'), ('uuid', 'password')),
+            ('socks5', dict(username='tester', password='test'), ('username', 'password')),
+            ('http', dict(username='tester', password='test'), ('username', 'password')),
+            ('snell', dict(psk='test'), ('psk',)),
+            ('ssh', dict(username='tester', password='test'), ('username', 'password')),
+            ('mieru', dict(transport='TCP', username='tester', password='test'), ('transport', 'username', 'password')),
+            ('anytls', dict(password='test'), ('password',)),
+            ('wireguard', dict(ip='10.0.0.2') | {'private-key': wg_key, 'public-key': wg_key},
+             ('ip', 'private-key', 'public-key')),
+        ]
+        for kind, fields, required in fixtures:
+            row = dict(shared, type=kind, **fields)
+            with self.subTest(protocol=kind):
+                self.assertTrue(concrete(row))
+            for missing in required:
+                with self.subTest(protocol=kind, missing=missing):
+                    self.assertFalse(concrete({key: value for key, value in row.items() if key != missing}))
+        for kind in ('http', 'socks5'):
+            self.assertTrue(concrete(dict(shared, type=kind)))
+        self.assertTrue(concrete(dict(shared, type='ss', cipher='none', password='')))
+        self.assertFalse(concrete(dict(shared, type='ss', cipher='2022-blake3-aes-128-gcm', password='wrong-size')))
+
+    def test_unsafe_provider_inputs_and_large_files_fail_closed(self):
+        outside = self.home / 'secret.yaml'
+        outside.write_text('proxies: []')
+        self.write('nested/placeholder.yaml', '{}')
+        (self.root / 'nested/linked.yaml').symlink_to(outside)
+        (self.root / 'redirect').symlink_to(self.home)
+        for name in ('../secret.yaml', str(outside), 'nested/linked.yaml', 'redirect/secret.yaml', 'profiles/fixture.yaml'):
+            with self.subTest(name=name):
+                self.fixture(**{'proxy-providers': {'p': {'type': 'file', 'path': name}}})
+                with self.assertRaises(ActionRequired) as failed:
+                    network.catalog()
+                self.assertNotIn(str(self.home), str(failed.exception))
+        with outside.open('wb') as file:
+            file.truncate(LIMIT + 1)
+        with self.assertRaisesRegex(ActionRequired, '读取限制'):
+            network.catalog(outside)
+
+    def test_landing_rejects_dns_tun_dialer_group_and_invalid_endpoints(self):
+        base = self.request['landing']
+        for changes in ({'dns': {}}, {'tun': {}}, {'dialer-proxy': 'DIRECT'}, {'headers': {'routing-mark': 1}},
+                        {'type': 'direct'}, {'server': 'example.test'}, {'port': True}, {'port': 65536}):
+            with self.subTest(changes=changes), self.assertRaises(ActionRequired):
+                network.validate_landing({**base, **changes})
+
+    def test_preview_requires_confirmation_and_reload_applies_only_profile_overlay(self):
+        self.write('config.yaml', {'mixed-port': 7890, 'mode': 'rule'})
+        self.fixture(proxies=SUBSCRIPTION['proxies'][:1])
+        before = self.snapshot()
+        validates = self.start_patch(patch.object(network.clash, 'offline_validate'))
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+        verify = self.start_patch(patch.object(network, 'verify_connection'))
+        plan = network.preview(self.request)
+        self.assertTrue(plan['requires_maintenance'])
+        self.assertTrue(plan['requires_relaunch'])
+        self.assertEqual(plan['port'], 7890)
+        self.assertNotIn('secret', json.dumps(plan))
+        self.assertNotIn(LANDING_IP, json.dumps(plan))
+        self.assertEqual(self.snapshot(), before)
+        validates.assert_called_once()
+        with self.assertRaisesRegex(ActionRequired, '维护窗口'):
+            network.ensure_first_hop(self.request)
+        self.assertEqual(self.snapshot(), before)
+        self.request['maintenance'] = True
+        with self.assertRaisesRegex(ActionRequired, '自确认后发生变化'):
+            network.ensure_first_hop(self.request, expected_fingerprint='outdated')
+        self.assertEqual(self.snapshot(), before)
+        with self.assertRaisesRegex(ActionRequired, '重新打开'):
+            network.ensure_first_hop(self.request, expected_fingerprint=plan['fingerprint'])
+        verify.assert_not_called()
+        self.assertEqual((self.root / 'profiles/fixture.yaml').read_bytes(), before[Path('profiles/fixture.yaml')])
+        overlay = next((self.root / 'profiles').glob('m-asvm-*.yaml')).read_text()
+        self.assertIn(f'IP-CIDR,{LANDING_IP}/32,', overlay)
+        self.assertNotIn(self.request['egress_ip'], overlay)
+        self.assertFalse(network.preview(self.request)['changed'])
+        with self.assertRaisesRegex(ActionRequired, '规则冲突'):
+            network.preview(dict(self.request, env='another'))
+        self.assertEqual(network.ensure_first_hop(self.request), 7890)
+        verify.assert_called_once()
+        backups = list((self.home / 'DevTools/state/claude-env-kit/clash-backups').glob('*/profiles.yaml'))
+        self.assertEqual([path.read_bytes() for path in backups], [before[Path('profiles.yaml')]])
+
+    def test_existing_exact_rule_reuses_real_node_and_leaves_global_group_intact(self):
+        self.write('config.yaml', {'mixed-port': 7890, 'mode': 'rule'})
+        self.fixture(rules=[f'IP-CIDR,{LANDING_IP}/32,{NODE},no-resolve', 'MATCH,Global Choice'])
+        plan = network.preview(self.request)
+        self.assertFalse(plan['changed'])
+        self.assertEqual(plan['first_hop_sha256'], sha256(NODE.encode()).hexdigest())
+        self.fixture(rules=[f'IP-CIDR,{LANDING_IP}/32,Global Choice,no-resolve', 'MATCH,Global Choice'])
+        with self.assertRaisesRegex(ActionRequired, '规则冲突'):
+            network.preview(self.request)
+
+    def test_authenticated_overlay_is_private_at_atomic_publish_and_backup(self):
+        self.write('profiles.yaml', 'current: fixture\nitems:\n'
+                   '- {uid: fixture, type: remote, file: fixture.yaml, option: {merge: local}}\n'
+                   '- {uid: local, type: merge, file: local.yaml}\n')
+        original = 'log-level: warning\n'
+        overlay = self.write('profiles/local.yaml', original)
+        overlay.chmod(0o644)
+        self.write('config.yaml', {'mixed-port': 7890, 'mode': 'rule'})
+        self.fixture(proxies=SUBSCRIPTION['proxies'][:1])
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        plan = network.preview(self.request)
+        self.assertTrue(plan['requires_maintenance'])
+        self.assertEqual(stat.S_IMODE(overlay.stat().st_mode), 0o644)
+        self.assertNotIn('synthetic auth', json.dumps(plan))
+        swap = network.clash.swap_paths
+        modes = []
+
+        def record_publish(left, right):
+            modes.append(stat.S_IMODE(left.stat().st_mode))
+            swap(left, right)
+            modes.append(stat.S_IMODE(right.stat().st_mode))
+
+        with patch.object(network.clash, 'swap_paths', side_effect=record_publish):
+            with self.assertRaisesRegex(ActionRequired, '重新加载') as pending:
+                network.ensure_first_hop(dict(self.request, maintenance=True))
+        self.assertNotIn('synthetic auth', str(pending.exception))
+        self.assertEqual(modes, [0o600, 0o600])
+        self.assertIn('synthetic auth', overlay.read_text())
+        backup = (self.home / 'DevTools/state/claude-env-kit/clash-backups')
+        copies = list(backup.glob('*/profiles/local.yaml'))
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(stat.S_IMODE(copies[0].stat().st_mode), 0o600)
+        self.assertEqual(copies[0].read_text(), original)
+
+        # Reinstall over the original public content and fail after publication.
+        overlay.write_text(original)
+        overlay.chmod(0o644)
+        check = network.clash.check_snapshots
+        interrupted = False
+
+        def fail_after_write(root, snapshots):
+            nonlocal interrupted
+            check(root, snapshots)
+            if not interrupted and overlay.read_text() != original:
+                self.assertEqual(stat.S_IMODE(overlay.stat().st_mode), 0o600)
+                interrupted = True
+                raise network.clash.SetupError('fixture post-write check failed')
+
+        with patch.object(network.clash, 'check_snapshots', side_effect=fail_after_write):
+            with self.assertRaisesRegex(ActionRequired, '写入未完成') as failed:
+                network.ensure_first_hop(dict(self.request, maintenance=True))
+        self.assertTrue(interrupted)
+        self.assertEqual(overlay.read_text(), original)
+        self.assertEqual(stat.S_IMODE(overlay.stat().st_mode), 0o644)
+        self.assertNotIn('synthetic auth', str(failed.exception))
+        self.assertTrue(all(stat.S_IMODE(copy.stat().st_mode) == 0o600 for copy in backup.glob('*/profiles/local.yaml')))
+        self.assertFalse(list(overlay.parent.glob('.asvm-listener-*')))
+
+    def test_shared_lock_blocks_vm_and_native_publication(self):
+        self.write('config.yaml', {'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+        before = self.snapshot()
+        with network.clash.network_lock(self.root):
+            with self.assertRaisesRegex(ActionRequired, '其他修改'):
+                network.ensure_first_hop(dict(self.request, maintenance=True))
+        self.assertEqual(self.snapshot(), before)
+
+    @contextmanager
+    def fake_core(self, scenario):
+        observed = {}
+        source_ready = threading.Event()
+
+        class Listener(socketserver.BaseRequestHandler):
+            def handle(self):
+                observed['source'] = self.client_address[1]
+                observed['connect'] = self.request.recv(4096)
+                self.request.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+                source_ready.set()
+                self.request.recv(1)
+
+        class Controller(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get('Authorization') != 'Bearer fixture-auth':
+                    self.send_error(401)
+                    return
+                port = listener.server_address[1]
+                values = {
+                    '/configs': {'mode': 'rule', 'mixed-port': port},
+                    '/rules': {'rules': [{'type': 'IPCIDR', 'payload': f'{LANDING_IP}/32',
+                                          'proxy': 'Global Choice' if scenario == 'global' else NODE}]},
+                    '/proxies': {'proxies': {NODE: {'type': 'Http'},
+                                             'Global Choice': {'type': 'Selector', 'now': NODE, 'all': [NODE, 'DIRECT']}}},
+                }
+                if self.path == '/connections':
+                    source_ready.wait(2)
+                    metadata = {'sourceIP': '127.0.0.1', 'sourcePort': str(observed['source']),
+                                'destinationIP': LANDING_IP, 'destinationPort': str(LANDING_PORT),
+                                'inboundIP': '127.0.0.1', 'inboundPort': str(port),
+                                'network': 'tcp', 'type': 'HTTPS'}
+                    if scenario == 'old':
+                        metadata['sourcePort'] = str(observed['source'] - 1)
+                    if scenario == 'wrong-port':
+                        metadata['destinationPort'] = '443'
+                    record = {'metadata': metadata, 'rule': 'IPCIDR', 'rulePayload': f'{LANDING_IP}/32',
+                              'chains': ['DIRECT'] if scenario == 'direct' else [NODE]}
+                    values['/connections'] = {'connections': [] if scenario == 'absent' else [record]}
+                body = json.dumps(values[self.path]).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        sock_path = self.home / 'control.sock'
+        with socketserver.TCPServer(('127.0.0.1', 0), Listener) as listener, \
+                socketserver.UnixStreamServer(str(sock_path), Controller) as controller:
+            configured = SUBSCRIPTION['proxies'][:1]
+            if scenario == 'stale-profile':
+                configured = [dict(configured[0], server='192.0.2.26')]
+            self.write('clash-verge.yaml', {'external-controller-unix': str(sock_path), 'secret': 'fixture-auth',
+                                            'proxies': configured})
+            port = listener.server_address[1]
+            self.write('config.yaml', {'mixed-port': port, 'mode': 'rule'})
+            self.fixture(rules=[f'IP-CIDR,{LANDING_IP}/32,{NODE},no-resolve', 'MATCH,Global Choice'])
+            servers = (listener, controller)
+            threads = [threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}) for server in servers]
+            for thread in threads:
+                thread.start()
+            try:
+                yield port, observed
+            finally:
+                for server in servers:
+                    server.shutdown()
+                for thread in threads:
+                    thread.join(timeout=3)
+                sock_path.unlink()
+
+    def test_configured_controller_is_exclusive_for_deployment_and_diagnostics(self):
+        from test_suite import isolated_controller
+        ctl = (Path(__file__).resolve().parents[1] / 'host/ctl.sh').read_text()
+        block = ctl.split('clash_first_hop_status() {', 1)[1].split("\nPY\n}", 1)[0].split("<<'PY'\n", 1)[1]
+        default, private = self.home / 'default.sock', self.home / 'private.sock'
+        temp = self.home / 'system-temp'
+        temp.mkdir(mode=0o700)
+        placeholder = temp / 'verge-mihomo.sock'
+        other = self.home / 'other'
+        other.mkdir(mode=0o700)
+        getconf = self.home / 'getconf'
+        getconf.write_text(f'#!/bin/sh\n[ "$1" = DARWIN_USER_TEMP_DIR ] || exit 1\necho "{temp}/"\n')
+        getconf.chmod(0o700)
+        self.assertEqual(block.count('"/usr/bin/getconf"'), 1)
+        script = isolated_controller(block, default).replace('"/usr/bin/getconf"', repr(str(getconf)))
+        minimal = {'HOME':str(self.home), 'PATH':'/usr/bin:/bin', 'TMPDIR':str(other)}
+        calls = []
+
+        class Controller(BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls.append((self.server.server_address, self.headers.get('Authorization') == 'Bearer fixture-auth'))
+                data = {'/configs': {'mode':'rule'},
+                        '/rules': {'rules':[dict(type='IPCIDR', payload=f'{LANDING_IP}/32', proxy=NODE)]},
+                        '/proxies': {'proxies':{NODE:{'type':'Http'}}}, '/connections': {'connections':[]}}
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(data[self.path]).encode())
+
+            def log_message(self, *_args):
+                pass
+
+        def serve(path):
+            server = socketserver.UnixStreamServer(str(path), Controller)
+            self.addCleanup(server.server_close)
+            threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+            self.addCleanup(server.shutdown)
+
+        serve(default)
+        serve(private)
+        link = self.home / 'link'
+        link.symlink_to(default)
+        regular = self.home / 'regular'
+        regular.touch()
+        proxy = SUBSCRIPTION['proxies'][0]
+        settings = {'proxies': [proxy], 'secret': 'fixture-auth'}
+        key = 'external-controller-unix'
+        self.start_patch(patch.object(network_probe, 'DEFAULT_CONTROLLER', str(default)))
+        self.start_patch(patch.object(network_probe, 'GETCONF', str(getconf)))
+        self.start_patch(patch.dict(os.environ, minimal, clear=True))
+
+        def check(config, expected):
+            self.write('clash-verge.yaml', config)
+            with self.subTest(expected=expected, stage='deploy'):
+                if expected is None:
+                    with self.assertRaises(ActionRequired):
+                        network_probe.controller_endpoint(self.root, proxy)
+                else:
+                    path, headers = network_probe.controller_endpoint(self.root, proxy)
+                    self.assertEqual(path, expected)
+                    calls.clear()
+                    network_probe.api_get(path, headers, '/configs')
+                    self.assertEqual(calls, [(str(expected), True)])
+            with self.subTest(expected=expected, stage='status'):
+                calls.clear()
+                result = subprocess.run(['/usr/bin/python3', '-I', '-', LANDING_IP, 'records'], input=script,
+                                        capture_output=True, text=True, timeout=8, env=minimal)
+                self.assertNotIn('fixture-auth', result.stdout + result.stderr)
+                self.assertEqual(calls, [(str(expected), True)] * 4 if expected else [])
+                self.assertEqual(result.returncode, int(expected is None))
+                checks = json.loads(result.stdout.split('\t', 1)[1])
+                self.assertEqual(checks['clash_rules']['status'], 'pass' if expected else 'unknown')
+
+        check(settings, default)
+        check({**settings, key:str(private)}, private)
+        check(f'"{key}": "{private}" # private\nsecret: fixture-auth\nproxies: {json.dumps([proxy])}', private)
+        check(f'{key}: {private}\nsecret: fixture-auth\nproxies: {json.dumps([proxy])}\ndns: [https://example.test]', private)
+        for value in (str(self.home / 'gone'), str(other / placeholder.name), str(link), str(regular),
+                      'relative', str(self.home / '..' / 'x'), None, ''):
+            with self.subTest(value=value):
+                check({**settings, key:value}, None)
+        check('external-controller-unix: [', None)
+        service = {**settings, key:str(placeholder)}
+        check(service, default)
+        temp.chmod(0o755)
+        check(service, None)
+        temp.chmod(0o700)
+        getconf.unlink()
+        check(service, None)
+        placeholder.symlink_to(default)
+        check(service, None)
+        placeholder.unlink()
+        serve(placeholder)
+        check(service, placeholder)
+
+    def test_live_probe_binds_connection_evidence_to_listener_source_and_landing_port(self):
+        with self.fake_core('good') as (port, observed):
+            plan = network.preview(self.request)
+            with self.assertRaisesRegex(ActionRequired, '首跳节点自确认后'):
+                network.ensure_first_hop(self.request, expected_first_hop_sha256='0' * 64)
+            self.assertEqual(observed, {})
+            self.assertEqual(network.ensure_first_hop(self.request, expected_fingerprint=plan['fingerprint'],
+                                                      expected_first_hop_sha256=plan['first_hop_sha256']), port)
+            self.assertTrue(observed['connect'].startswith(f'CONNECT {LANDING_IP}:{LANDING_PORT} '.encode()))
+            self.assertNotIn(b'secret', observed['connect'])
+        with patch.object(network_probe, 'VERIFY_SECONDS', 0.23):
+            for scenario in ('global', 'old', 'wrong-port', 'direct', 'absent', 'stale-profile'):
+                with self.subTest(scenario=scenario), self.fake_core(scenario) as (_, observed):
+                    with self.assertRaises(ActionRequired) as failed:
+                        network.ensure_first_hop(self.request)
+                    self.assertNotIn('fixture-auth', str(failed.exception))
+                    if scenario in ('global', 'stale-profile'):
+                        self.assertEqual(observed, {})
+
+    @unittest.skipUnless(os.environ.get('ASVM_TEST_MIHOMO'), 'optional isolated Mihomo binary')
+    def test_real_core_offline_validation_and_outbound_connect(self):
+        core = Path(os.environ['ASVM_TEST_MIHOMO']).resolve()
+        control = self.home / 'real-control.sock'
+        with socket.socket() as reserve:
+            reserve.bind(('127.0.0.1', 0))
+            port = reserve.getsockname()[1]
+        requests = []
+        reached_landing = threading.Event()
+
+        class Landing(socketserver.BaseRequestHandler):
+            def handle(self):
+                reached_landing.set()
+                self.request.recv(1)
+
+        class Upstream(socketserver.BaseRequestHandler):
+            def handle(self):
+                request = self.request.recv(4096).splitlines()[0]
+                requests.append(request)
+                if request != f'CONNECT {LANDING_IP}:{landing_port} HTTP/1.1'.encode():
+                    self.request.sendall(b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
+                    return
+                with socket.create_connection(('127.0.0.1', landing_port), timeout=2):
+                    self.request.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+                    self.request.recv(1)
+
+        with socketserver.TCPServer(('127.0.0.1', 0), Landing) as landing, \
+                socketserver.TCPServer(('127.0.0.1', 0), Upstream) as upstream:
+            landing_port = landing.server_address[1]
+            for server in (landing, upstream):
+                worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+                worker.start()
+                self.addCleanup(worker.join, 3)
+                self.addCleanup(server.shutdown)
+            settings = {'mode': 'rule', 'mixed-port': port, 'external-controller-unix': str(control),
+                        'allow-lan': False, 'geo-auto-update': False, 'find-process-mode': 'off'}
+            self.write('config.yaml', settings)
+            self.write('clash-verge.yaml', settings)
+            self.fixture(proxies=[{'name': NODE, 'type': 'http', 'server': '127.0.0.1',
+                                   'port': upstream.server_address[1]}])
+            self.start_patch(patch.object(network.clash, 'installed_mihomo', return_value=core))
+            self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+            request = dict(self.request, maintenance=True, landing=dict(self.request['landing'], port=landing_port))
+            self.assertTrue(network.preview(request)['requires_maintenance'])
+            with self.assertRaisesRegex(ActionRequired, '已备份并写入'):
+                network.ensure_first_hop(request)
+            profile = self.root / 'profiles/fixture.yaml'
+            overlay = next((self.root / 'profiles').glob('m-asvm-*.yaml'))
+            candidate = network.helper('parse', profile.read_bytes()) | settings | network.helper('parse', overlay.read_bytes())
+            config = self.home / 'runtime.yaml'
+            config.write_text(json.dumps(candidate))
+            self.write('clash-verge.yaml', candidate)
+            policy = '(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip "localhost:*"))'
+            with (self.home / 'core-test.log').open('w+') as report:
+                process = subprocess.Popen(['/usr/bin/sandbox-exec', '-p', policy, str(core), '-d', str(self.home), '-f', str(config)],
+                                           env={'HOME': str(self.home)}, stdout=report, stderr=report)
+                try:
+                    for _ in range(100):
+                        if control.exists() or process.poll() is not None:
+                            break
+                        time.sleep(0.03)
+                    report.seek(0)
+                    self.assertTrue(control.exists(), report.read())
+                    self.assertEqual(network.ensure_first_hop(request), port)
+                    self.assertTrue(reached_landing.wait(2))
+                    self.assertEqual(requests, [f'CONNECT {LANDING_IP}:{landing_port} HTTP/1.1'.encode()])
+                    wrong_port = 18443 if landing_port != 18443 else 18444
+                    with patch.object(network_probe, 'VERIFY_SECONDS', 0.45), self.assertRaises(ActionRequired):
+                        network.ensure_first_hop(dict(request, landing=dict(request['landing'], port=wrong_port)))
+                finally:
+                    process.terminate()
+                    process.wait(timeout=5)
+
+    def test_ctl_uses_landing_ip_and_old_env_falls_back_to_egress_ip(self):
+        ctl = Path(__file__).resolve().parents[1] / 'host/ctl.sh'
+        script = ctl.read_text().split('\nlabel=', 1)[0] + '\nprintf "%s\\n" "$vds_ip"\n'
+        script_path = self.home / 'ctl-fixture.sh'
+        script_path.write_text(script)
+        env = ('ENV_NAME=fixture\nLIMA_BIN=/bin/false\nLIMA_HOME=/unused\nLIMA_INSTANCE=fixture\n'
+               'SSH_HOST=fixture\nORCA_ENV=fixture\nGUEST_USER=fixture\nGUEST_UID=1000\n'
+               'HOST_PROXY_PORT=7890\nVM_TUNNEL_PORT=7080\nEGRESS_IP=198.51.100.92\nEGRESS_TZ=UTC\n')
+        env_path = self.home / 'env.sh'
+        base_env = {line.split('=', 1)[0]: line.split('=', 1)[1] for line in env.splitlines()}
+        for given, expected in (('', '198.51.100.92'), (f'LANDING_IP={LANDING_IP}\n', LANDING_IP)):
+            env_path.write_text(env + given)
+            output = subprocess.check_output(['/bin/sh', str(script_path), 'status'], text=True,
+                                             env={**os.environ, **base_env, 'LANDING_IP': '198.51.100.100'})
+            self.assertEqual(output.strip(), expected)
+
+
+if __name__ == '__main__':
+    unittest.main()

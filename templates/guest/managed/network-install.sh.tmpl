@@ -1,0 +1,31 @@
+set -eu
+umask 077
+cd __INCOMING__
+work=$(mktemp -d)
+trap 'rm -rf "$work"; rm -f core.gz proxy.json network.service' EXIT
+printf '%s  %s\n' '__CORE_SHA__' core.gz | sha256sum -c --status
+mkdir -m 0755 -p /usr/local/libexec
+install -d -m 0750 -o root -g mihomo /etc/mihomo
+install -d -m 0700 -o mihomo -g mihomo /var/lib/asvm-mihomo
+gzip -dc core.gz >"$work/mihomo"
+chmod 0700 "$work/mihomo"
+"$work/mihomo" -t -d "$work" -f "$PWD/proxy.json" >/dev/null 2>&1
+config=/etc/mihomo/config.yaml
+binary=/usr/local/libexec/asvm-mihomo
+unit=/etc/systemd/system/mihomo.service
+if [ -e "$config" ] && ! cmp -s "$config" proxy.json && [ __MAINTENANCE__ = 0 ]; then
+  exit 1
+fi
+if ! cmp -s "$binary" "$work/mihomo" || ! cmp -s "$config" proxy.json || ! cmp -s "$unit" network.service; then
+  install -m 0755 "$work/mihomo" "$binary.new"
+  install -m 0640 -o root -g mihomo proxy.json "$config.new"
+  install -m 0644 network.service "$unit.new"
+  mv -f "$binary.new" "$binary"
+  mv -f "$config.new" "$config"
+  mv -f "$unit.new" "$unit"
+  systemctl daemon-reload
+  systemctl enable mihomo.service
+  systemctl restart mihomo.service
+else
+  systemctl enable --now mihomo.service
+fi

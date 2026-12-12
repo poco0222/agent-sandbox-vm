@@ -1,19 +1,9 @@
 #!/bin/sh
+# Development harness for the same Web UI used by the installed launcher.
 set -eu
-case "${1:-}" in
-  local)
-    shift
-    exec python3 -E -s -B "$(dirname "$0")/native/install.py" "$@"
-    ;;
-  vm)
-    printf '%s\n' '从零部署 VM 尚未接入。已有实例请使用 bin/deploy.sh。' >&2
-    exit 2
-    ;;
-  -h|--help|'')
-    printf '%s\n' '用法：./setup local [--dry-run]' '      ./setup local doctor --environment [--chrome-dir DIR] [--claude-dir DIR]'
-    ;;
-  *)
-    printf '%s\n' '用法：./setup local [--dry-run]' '      ./setup local doctor --environment [--chrome-dir DIR] [--claude-dir DIR]' >&2
-    exit 2
-    ;;
-esac
+[ "${1:-}" = web ] || { echo '仅支持网页部署，请使用 asvm。' >&2; exit 2; }
+shift
+root="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
+exec python3 -I -B -c 'import runpy, sys
+sys.path.insert(0, sys.argv.pop(1))
+runpy.run_module("vmsetup.web", run_name="__main__", alter_sys=True)' "$root" "$@"

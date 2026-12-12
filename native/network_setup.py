@@ -21,7 +21,10 @@ import tempfile
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from runtime import CLASH_DIR, SetupError, clean_path, contains, home_dir, own_path
+if __package__:
+    from .runtime import CLASH_DIR, SetupError, clean_path, contains, home_dir, own_path
+else:
+    from runtime import CLASH_DIR, SetupError, clean_path, contains, home_dir, own_path
 
 
 SOURCE = Path(__file__).resolve().parent
@@ -48,6 +51,10 @@ class NetworkPlan:
     snapshots: tuple
     changes: tuple
     summary: str
+    reuse_port: bool = False
+    private_paths: tuple = ()
+    inherited: bool = False
+    cloned: bool = False
 
     @property
     def changed(self):
@@ -59,7 +66,7 @@ class NetworkPlan:
 
     @property
     def preview_digest(self):
-        payload = (str(self.root), self.port, self.group, self.snapshots,
+        payload = (str(self.root), self.port, self.group, self.snapshots, self.private_paths,
                    [(path, digest(data)) for path, data in self.changes])
         return digest(json.dumps(payload).encode())
 
@@ -88,7 +95,11 @@ def snapshot(path):
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise SetupError(f'Clash 文件类型或归属异常：{path.name}')
-        return file.read(), stat.S_IMODE(info.st_mode)
+        limit = 64 * 1024 * 1024
+        data = file.read(limit + 1)
+        if len(data) > limit:
+            raise SetupError('Clash 配置或缓存文件过大')
+        return data, stat.S_IMODE(info.st_mode)
 
 
 def check_snapshots(root, snapshots):
@@ -184,7 +195,8 @@ def preview_network(clash_dir, port, group, *, ruby, mihomo):
             summary += '请在所选维护窗口手动完全退出 Clash Verge，确认写入后自行重新打开。'
         else:
             summary += '请在所选维护窗口确认写入，再在 Clash Verge 重新加载当前订阅的本地配置。'
-    return NetworkPlan(root, port, group, snapshots, changes, summary)
+    return NetworkPlan(root, port, group, snapshots, changes, summary,
+                       inherited=metadata['inherited'], cloned=metadata['cloned'])
 
 
 def require_verge_closed():
@@ -245,6 +257,13 @@ def publish(path, data, expected, mode):
     return digest(data)
 
 
+def write_backup(path, data):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'wb') as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
 def apply_network(plan, backup_dir, *, maintenance_confirmed=False):
     if not plan.changed:
         check_snapshots(plan.root, plan.snapshots)
@@ -263,7 +282,8 @@ def apply_network(plan, backup_dir, *, maintenance_confirmed=False):
     applied = []
     try:
         check_snapshots(root, plan.snapshots)
-        check_port(plan.port)
+        if not plan.reuse_port:
+            check_port(plan.port)
         if plan.requires_relaunch:
             require_verge_closed()
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -281,22 +301,21 @@ def apply_network(plan, backup_dir, *, maintenance_confirmed=False):
                 if data is not None:
                     target = backup / relative
                     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-                    target.write_bytes(data)
-                    target.chmod(0o600)
+                    write_backup(target, data)
                     if digest(snapshot(target)[0]) != before[relative]:
                         raise SetupError('Clash 备份哈希校验失败')
             receipt = {path: {'before': before[path], 'after': after[path], 'mode': originals[path][1]}
                        for path, _ in plan.changes}
             manifest = backup / 'manifest.json'
-            manifest.write_text(json.dumps({'clash_dir': str(root), 'files': receipt}, indent=2), encoding='utf-8')
-            manifest.chmod(0o600)
+            write_backup(manifest, json.dumps({'clash_dir': str(root), 'files': receipt}, indent=2).encode())
             try:
                 for relative, data in plan.changes:
                     if relative == 'profiles.yaml':
                         require_verge_closed()
                     check_snapshots(root, ((path, after[path] if path in applied else checksum)
                                            for path, checksum in plan.snapshots))
-                    publish(root / relative, data, before[relative], originals[relative][1])
+                    mode = originals[relative][1]
+                    publish(root / relative, data, before[relative], mode & 0o600 if relative in plan.private_paths else mode)
                     applied.append(relative)
                 check_snapshots(root, ((path, after.get(path, checksum)) for path, checksum in plan.snapshots))
             except (OSError, SetupError, KeyboardInterrupt):

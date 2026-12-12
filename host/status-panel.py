@@ -700,6 +700,9 @@ def collect_readiness(state_dir, checks, egress):
                           and type(record.get("value")) is int and record["value"] == 0)
             if status == "pass" or idle_clash:
                 checks[name] = status
+            elif name == "orca" and status == "fail" and record.get("value") == "unpaired" and rc == 1:
+                checks[name] = "fail"
+                blockers.append("orca_unpaired")
             elif name == "vm" and status == "stopped":
                 checks[name] = "stopped"
                 blockers.append("vm_stopped")
@@ -762,31 +765,91 @@ def report_readiness(state_dir, as_json):
     return int(bool(blockers))
 
 
-def serve(state_dir, open_browser, write_token_file=None):
-    writable = HOST_FILES.resolve() == state_dir.resolve()
-    mode = "control" if writable else "readonly"
-    nonce = secrets.token_urlsafe(24)
-    write_token = secrets.token_urlsafe(32) if writable else None
-
-    if write_token_file is not None and writable:
-        fd = os.open(
-            write_token_file,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, (write_token + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-
-    page = (
-        (HOST_FILES / "status-panel.html")
-        .read_bytes()
+def render_page(nonce, mode):
+    return (
+        (HOST_FILES / "status-panel.html").read_bytes()
         .replace(b"__PANEL_NONCE__", nonce.encode())
         .replace(b"__PANEL_MODE__", mode.encode())
     )
 
+
+def content_security_policy(nonce):
+    return (
+        "default-src 'none'; "
+        f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+        "img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    )
+
+
+def firefox_webrtc(audit, online):
+    """Use the same redacted interpretation for the standalone panel and VM acceptance."""
+    attempts = audit.get("webrtc_attempts")
+    def result(state, title, detail):
+        if online and isinstance(attempts, list) and len(attempts) == 2:
+            detail = "首轮 UDP 计数受干扰，已独立补测一次。" + detail
+        return {"state": state, "title": title, "detail": detail}
+
+    unknown = result("unknown", "无法确认", "采样失败、数据不完整或来自旧版，请重新检测。")
+    if (audit.get("status") != "ok" or audit.get("stale")
+            or audit.get("mode") != ("stun" if online else "local")):
+        return unknown
+    rtc = audit.get("webrtc_state")
+    scope = audit.get("webrtc_scope")
+    udp = audit.get("udp_evidence")
+    scopes = {"private_ip": "内网 IP", "public_ip": "公网 IP", "both": "内网及公网 IP"}
+    if (rtc in ("ip_exposed", "ip_exposed_incomplete", "stun_timeout_with_local_ip",
+                "stun_error_with_local_ip", "local_only_ip")
+            or scope in ("private_ip", "public_ip", "both", "unspecified")):
+        name = scopes.get(scope, "IP") if isinstance(scope, str) else "IP"
+        return result("fail", "发现 IP 暴露" if online else "本地发现 IP",
+                      ("发现" if online else "未测公网 STUN。本地发现") + name +
+                      " 候选。可能来自代理，不能据此认定为宿主机地址。")
+    if not online:
+        return result("untested", "未测公网 STUN", "仅检查浏览器配置，未验证联网隔离。")
+    signals = audit.get("signals")
+    if scope != "none" or not isinstance(signals, list):
+        return unknown
+    signal = [s for s in signals if isinstance(s, dict) and s.get("id") == "webrtcLeak"]
+    if len(signal) != 1:
+        return unknown
+    if signal[0].get("status") == "hit":
+        return result("fail", "发现 IP 暴露", "检测到 IP 候选，来源无法确认。")
+    if udp == "drift" or rtc == "isolation_changed":
+        return result("unknown", "无法确认", "客机隔离规则、接口或计数异常，请核对后重测。")
+    if udp not in ("stun_retry_pattern", "inconclusive", "unavailable"):
+        return unknown
+    if rtc == "isolated" and udp == "stun_retry_pattern" and signal[0].get("status") == "unknown":
+        return result("pass", "本次隔离生效",
+                      "ICE 超时，未见 IP。客机规则一致，采样前未见同型小包，采样期间 tun0 的 UDP 丢弃计数符合 48 字节小包成对重传的节奏。计数由客机共享，无法归属到具体数据包。")
+    if rtc in ("complete_no_ip", "complete_mdns_only") and signal[0].get("status") == "clear":
+        seen = "仅见 mDNS 名称" if rtc == "complete_mdns_only" else "零候选"
+        return result("observed", "完成，未见 IP 暴露", f"ICE 采集完成，{seen}。无法据此确认 STUN 可达或 UDP 已阻断。")
+    reasons = {
+        "stun_timeout_no_ip": "ICE 超时，未见 IP。未取得足够的本轮 UDP 阻断证据。",
+        "api_unavailable": "Firefox 无法使用 WebRTC 接口。",
+        "probe_error": "STUN 探测出错或候选格式异常。",
+        "error": "WebRTC 初始化、协商或采样失败。",
+        "setup_failed": "ICE 未进入有效采集状态。",
+    }
+    return result("unknown", "无法确认", reasons[rtc]) if isinstance(rtc, str) and rtc in reasons else unknown
+
+
+def auto_egress_allowed(payload):
+    checks = payload.get("checks")
+    required = ("vm", "vm_agent", "host_proxy", "tunnel_agent", "tunnel_listener", "firewall",
+                "nftables.service", "systemd-networkd.service", "mihomo.service", "clash_rules",
+                "dns_isolation", "ipv6_isolation", "guest_tz")
+    if not isinstance(checks, dict) or not all(
+            isinstance(checks.get(k), dict) and checks[k].get("status") == "pass" for k in required):
+        return False
+    live = checks.get("clash_connections")
+    return (isinstance(live, dict) and (live.get("status") == "pass" or
+            (live.get("status") == "not_run" and type(live.get("value")) is int and live["value"] == 0)))
+
+
+def create_panel(state_dir, *, writable, host_files=HOST_FILES, observe=None, environment=None):
+    """One instance's collectors, lifecycle supervisor and locks, independent of HTTP."""
+    mode = "control" if writable else "readonly"
     env = {**os.environ, "SANDBOX_DIAGNOSTIC_STATE_DIR": str(state_dir)}
     lock_path = state_dir / ".vm-lifecycle.lock"
     manual_egress = state_dir / ".dashboard-egress-manual"
@@ -804,14 +867,14 @@ def serve(state_dir, open_browser, write_token_file=None):
     }
 
     diag_commands = {
-        "/api/egress": ((HOST_FILES / "open-claude-browser.sh", "--egress-json"), 45),
+        "/api/egress": ((host_files / "open-claude-browser.sh", "--egress-json"), 45),
         "/api/firefox-audit": (
-            (sys.executable, "-I", str(HOST_FILES / "guest-firefox-audit.py"), "--mode", "local", str(state_dir)),
+            (sys.executable, "-I", str(host_files / "guest-firefox-audit.py"), "--mode", "local", str(state_dir)),
             65,
         ),
         "/api/firefox-audit-stun": (
-            (sys.executable, "-I", str(HOST_FILES / "guest-firefox-audit.py"), "--mode", "stun", str(state_dir)),
-            65,
+            (sys.executable, "-I", str(host_files / "guest-firefox-audit.py"), "--mode", "stun", str(state_dir)),
+            85,
         ),
     }
 
@@ -864,7 +927,7 @@ def serve(state_dir, open_browser, write_token_file=None):
             op_pub = _public_operation(op_state["operation"])
         return gen, op_pub, ext_lock
 
-    def run_lifecycle_waiter(op, proc, action, lock_fd, lock_rdonly=False, initial_epoch_err=False):
+    def run_lifecycle_waiter(op, proc, action, lock_fd, lock_rdonly, initial_epoch_err, lease):
         timed_out = False
         canceled = False
         stderr_chunks = []
@@ -1005,69 +1068,54 @@ def serve(state_dir, open_browser, write_token_file=None):
                     op["error"] = _map_op_error(action, rc, stderr_out, timed_out)
                 op_state["generation"] = max(op_state["generation"], end_gen)
                 op_state["proc"] = None
+                if lease is not None:
+                    lease.close()
                 op_state["active_thread"] = None
 
-    class Handler(BaseHTTPRequestHandler):
-        def setup(self):
-            self.request.settimeout(5)
-            super().setup()
+    class Panel:
+        can_probe = staticmethod(auto_egress_allowed)
 
-        def log_message(self, *_args):
-            pass
+        def shutdown(self):
+            with op_lock:
+                op_state["shutting_down"] = True
+                active_thread = op_state["active_thread"]
+                active_action = op_state["operation"]["action"] if op_state["operation"] else None
+                active_proc = op_state["proc"]
+                if active_action == "vm_start":
+                    cancel_event.set()
+            if active_action == "vm_start" and active_proc is not None and active_proc.returncode is None:
+                try:
+                    os.killpg(active_proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, OSError):
+                    pass
+            return active_thread
 
-        def send_payload(self, status, content_type, content):
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(content)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'none'; "
-                f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-                "img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-            )
-            self.end_headers()
-            self.wfile.write(content)
+        def operation(self):
+            gen, op_pub, ext_lock = snapshot_control_state()
+            return {"generation": gen, "operation": op_pub, "external_lock": ext_lock}
 
-        def send_json(self, status, payload):
-            self.send_payload(status, "application/json; charset=utf-8", json.dumps(payload).encode())
+        def running(self):
+            with op_lock:
+                return op_state["active_thread"] is not None
 
-        def do_GET(self):
-            if self.headers.get_all("Host") != [host]:
-                self.send_json(403, {"error": "forbidden"})
-            elif self.path == "/":
-                self.send_payload(200, "text/html; charset=utf-8", page)
-            else:
-                self.send_json(404, {"error": "not_found"})
-
-        def has_write_token(self):
-            tokens = self.headers.get_all("X-Panel-Write-Token") or []
-            return len(tokens) == 1 and bool(write_token) and secrets.compare_digest(tokens[0], write_token)
-
-        def handle_vm_lifecycle(self, action):
+        def handle_vm_lifecycle(self, action, authorized, lease):
             if not writable:
-                self.send_json(403, {"error": "read_only"})
-                return
-            if not self.has_write_token():
-                self.send_json(403, {"error": "write_forbidden"})
-                return
+                return 403, {"error": "read_only"}
+            if not authorized:
+                return 403, {"error": "write_forbidden"}
 
             cli_arg = "vm-start" if action == "vm_start" else "vm-stop"
             with op_lock:
                 if op_state["shutting_down"]:
-                    self.send_json(503, {"error": "shutting_down"})
-                    return
+                    return 503, {"error": "shutting_down"}
                 cur = op_state["operation"]
                 if cur is not None and cur["state"] == "running":
-                    self.send_json(409, {
+                    return 409, {
                         "error": "operation_in_progress",
                         "operation": _public_operation(cur),
                         "external_lock": False,
                         "generation": op_state["generation"],
-                    })
-                    return
+                    }
 
                 lock_fd = None
                 lock_rdonly = False
@@ -1085,11 +1133,9 @@ def serve(state_dir, open_browser, write_token_file=None):
                         except FileNotFoundError:
                             st_path = None
                         except OSError:
-                            self.send_json(503, {"error": "lock_unavailable"})
-                            return
+                            return 503, {"error": "lock_unavailable"}
                         if st_path is not None and not stat.S_ISREG(st_path.st_mode):
-                            self.send_json(503, {"error": "lock_unavailable"})
-                            return
+                            return 503, {"error": "lock_unavailable"}
                         _safe_stderr(f"status-panel warning: lock open failed ({open_err}); continuing emergency vm-stop")
                         initial_epoch_err = True
                         if st_path is not None:
@@ -1099,16 +1145,14 @@ def serve(state_dir, open_browser, write_token_file=None):
                             except OSError:
                                 lock_fd = None
                     else:
-                        self.send_json(503, {"error": "lock_unavailable"})
-                        return
+                        return 503, {"error": "lock_unavailable"}
 
                 if lock_fd is not None:
                     try:
                         st = os.fstat(lock_fd)
                         if not stat.S_ISREG(st.st_mode):
                             os.close(lock_fd)
-                            self.send_json(503, {"error": "lock_unavailable"})
-                            return
+                            return 503, {"error": "lock_unavailable"}
                         if not lock_rdonly:
                             try:
                                 os.fchmod(lock_fd, 0o600)
@@ -1134,20 +1178,18 @@ def serve(state_dir, open_browser, write_token_file=None):
                             file_ep = read_lifecycle_epoch(lock_path)
                             if file_ep > op_state["generation"]:
                                 op_state["generation"] = file_ep
-                            self.send_json(409, {
+                            return 409, {
                                 "error": "operation_in_progress",
                                 "operation": _public_operation(cur),
                                 "external_lock": True,
                                 "generation": op_state["generation"],
-                            })
-                            return
+                            }
                     except OSError:
                         try:
                             os.close(lock_fd)
                         except OSError:
                             pass
-                        self.send_json(503, {"error": "lock_unavailable"})
-                        return
+                        return 503, {"error": "lock_unavailable"}
 
                 if lock_fd is not None and not lock_rdonly:
                     try:
@@ -1199,95 +1241,69 @@ def serve(state_dir, open_browser, write_token_file=None):
                         except OSError:
                             pass
                         os.close(lock_fd)
-                    self.send_json(503, {"error": "start_failed" if action == "vm_start" else "stop_failed"})
-                    return
+                    return 503, {"error": "start_failed" if action == "vm_start" else "stop_failed"}
 
                 op_state["generation"] = gen
                 op_state["operation"] = op
                 op_state["proc"] = proc
                 waiter = threading.Thread(
                     target=run_lifecycle_waiter,
-                    args=(op, proc, action, lock_fd, lock_rdonly, initial_epoch_err),
+                    args=(op, proc, action, lock_fd, lock_rdonly, initial_epoch_err,
+                          lease.pop_all() if lease is not None else None),
                     daemon=False,
                 )
                 op_state["active_thread"] = waiter
                 waiter.start()
-                self.send_json(202, {"operation": _public_operation(op), "generation": gen})
+                return 202, {"operation": _public_operation(op), "generation": gen}
 
-        def do_POST(self):
-            if (
-                self.headers.get_all("Host") != [host]
-                or self.headers.get_all("Origin") != [origin]
-                or self.headers.get_all("X-Panel-Nonce") != [nonce]
-            ):
-                self.send_json(403, {"error": "forbidden"})
-                return
-            if self.headers.get_all("Content-Length") not in (None, ["0"]) or self.headers.get("Transfer-Encoding"):
-                self.send_json(400, {"error": "invalid_request"})
-                return
+        def dispatch(self, path, *, authorized, lease=None):
+            code, data = self._dispatch(path, authorized=authorized, lease=lease)
+            if observe and (path in diag_commands or path in ("/api/status", "/api/egress/auto")):
+                observe(path, code, data)
+            return code, data
 
-            if self.path == "/api/operation":
-                gen, op_pub, ext_lock = snapshot_control_state()
-                self.send_json(200, {"generation": gen, "operation": op_pub, "external_lock": ext_lock})
-                return
+        def _dispatch(self, path, *, authorized, lease):
+            if path == "/api/operation":
+                return 200, self.operation()
 
-            if self.path == "/api/vm/start":
-                self.handle_vm_lifecycle("vm_start")
-                return
-            if self.path == "/api/vm/stop":
-                self.handle_vm_lifecycle("vm_stop")
-                return
+            if path == "/api/vm/start":
+                return self.handle_vm_lifecycle("vm_start", authorized, lease)
+            if path == "/api/vm/stop":
+                return self.handle_vm_lifecycle("vm_stop", authorized, lease)
 
-            if self.path in ("/api/egress/auto/on", "/api/egress/auto/off"):
-                if not writable or not self.has_write_token():
-                    self.send_json(403, {"error": "write_forbidden"})
-                    return
-                auto = self.path.endswith("/on")
+            if path in ("/api/egress/auto/on", "/api/egress/auto/off"):
+                if not writable or not authorized:
+                    return 403, {"error": "write_forbidden"}
+                auto = path.endswith("/on")
                 try:
                     if auto:
                         manual_egress.unlink(missing_ok=True)
                     else:
                         os.close(os.open(manual_egress, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
                 except OSError:
-                    self.send_json(503, {"error": "preference_failed"})
-                    return
-                self.send_json(200, {"auto_egress": auto})
-                return
+                    return 503, {"error": "preference_failed"}
+                return 200, {"auto_egress": auto}
 
-            if self.path == "/api/status":
+            if path == "/api/status":
                 start_epoch, _, _ = snapshot_control_state()
-                try:
-                    result = subprocess.run(
-                        (HOST_FILES / "ctl.sh", "status", "--json"),
-                        capture_output=True, text=True, env=env, timeout=35, check=True,
-                    )
-                    payload = json.loads(result.stdout)
-                    if not isinstance(payload, dict):
-                        raise ValueError("invalid collector response")
-                except subprocess.TimeoutExpired:
-                    self.send_json(504, {"error": "timeout"})
-                    return
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    self.send_json(503, {"error": "collector_unavailable"})
-                    return
-                end_epoch, end_op, end_ext = snapshot_control_state()
-                if end_epoch != start_epoch and not (end_op is not None and end_op["state"] == "running") and not end_ext:
-                    start_epoch = end_epoch
+                for attempt in range(2):
                     try:
                         result = subprocess.run(
-                            (HOST_FILES / "ctl.sh", "status", "--json"),
+                            (host_files / "ctl.sh", "status", "--json"),
                             capture_output=True, text=True, env=env, timeout=35, check=True,
                         )
                         payload = json.loads(result.stdout)
                         if not isinstance(payload, dict):
                             raise ValueError("invalid collector response")
                     except subprocess.TimeoutExpired:
-                        self.send_json(504, {"error": "timeout"})
-                        return
+                        return 504, {"error": "timeout"}
                     except (OSError, ValueError, subprocess.SubprocessError):
-                        self.send_json(503, {"error": "collector_unavailable"})
-                        return
+                        return 503, {"error": "collector_unavailable"}
                     end_epoch, end_op, end_ext = snapshot_control_state()
+                    if (attempt or end_epoch == start_epoch or end_ext
+                            or (end_op is not None and end_op["state"] == "running")):
+                        break
+                    start_epoch = end_epoch
                 payload.setdefault("checked_at", now())
                 payload["stale"] = end_epoch != start_epoch
                 payload["panel"] = {
@@ -1306,60 +1322,79 @@ def serve(state_dir, open_browser, write_token_file=None):
                     pass
                 payload["operation"] = end_op
                 payload["external_lock"] = end_ext
-                self.send_json(200, payload)
-                return
+                return 200, payload
 
-            diag_spec = diag_commands.get(self.path)
+            automatic = path == "/api/egress/auto"
+            if automatic:
+                if not writable or not authorized:
+                    return 403, {"error": "write_forbidden"}
+                path = "/api/egress"
+            diag_spec = diag_commands.get(path)
             if diag_spec is None:
-                self.send_json(404, {"error": "not_found"})
-                return
+                return 404, {"error": "not_found"}
 
             start_epoch, op_pub, ext_lock = snapshot_control_state()
             if (op_pub is not None and op_pub["state"] == "running") or ext_lock:
-                self.send_json(409, {
+                return 409, {
                     "error": "operation_in_progress",
                     "stale": False,
                     "operation": op_pub,
                     "external_lock": ext_lock,
                     "generation": start_epoch,
-                })
-                return
+                }
             if not diag_lock.acquire(blocking=False):
-                self.send_json(409, {"error": "busy"})
-                return
+                return 409, {"error": "busy"}
             try:
                 start_epoch, op_pub, ext_lock = snapshot_control_state()
                 if (op_pub is not None and op_pub["state"] == "running") or ext_lock:
-                    self.send_json(409, {
+                    return 409, {
                         "error": "operation_in_progress",
                         "stale": False,
                         "operation": op_pub,
                         "external_lock": ext_lock,
                         "generation": start_epoch,
-                    })
-                    return
+                    }
+                stun = path == "/api/firefox-audit-stun"
+                launch = writable and authorized and (stun or path == "/api/firefox-audit")
+                if automatic or stun or launch:
+                    code, status = self.dispatch("/api/status", authorized=authorized)
+                    if (code != 200 or status["stale"] or status["external_lock"]
+                            or (environment is not None and status.get("environment") != environment)
+                            or (status["operation"] or {}).get("state") == "running"
+                            or status["panel"]["generation"] != start_epoch
+                            or (automatic and not status["panel"]["auto_egress"]) or not auto_egress_allowed(status)):
+                        if automatic or stun:
+                            return 409, {"error": "isolation_unverified"}
+                        # Even a local audit would check the public exit before a temporary launch.
+                        launch = False
                 command, cmd_timeout = diag_spec
-                if self.path in ("/api/firefox-audit", "/api/firefox-audit-stun") and writable and self.has_write_token():
+                if launch:
                     command = (*command, "--start-if-needed")
-                    cmd_timeout = 195
+                    # STUN: config + VM + existing session + egress + temporary session, plus cleanup.
+                    cmd_timeout = 215 if stun else 195
                 result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=cmd_timeout, check=True)
                 payload = json.loads(result.stdout)
                 if not isinstance(payload, dict):
                     raise ValueError("invalid collector response")
                 end_epoch, end_op, end_ext = snapshot_control_state()
                 if end_epoch != start_epoch or (end_op is not None and end_op["state"] == "running") or end_ext:
-                    self.send_json(409, {
+                    return 409, {
                         "error": "operation_in_progress",
                         "stale": True,
                         "generation": end_epoch,
                         "operation": end_op,
                         "external_lock": end_ext,
-                    })
-                    return
+                    }
+                if path in ("/api/firefox-audit", "/api/firefox-audit-stun"):
+                    payload["webrtc"] = firefox_webrtc(payload, path == "/api/firefox-audit-stun")
                 payload["checked_at"] = now()
                 payload["generation"] = start_epoch
-                if self.path == "/api/egress":
-                    if writable and self.has_write_token() and payload.get("status") != "not_run":
+                if path == "/api/egress":
+                    actual, expected = payload.get("actual"), payload.get("expected")
+                    if isinstance(actual, dict) and isinstance(expected, dict) and any(
+                            actual.get(k) and expected.get(k) and actual[k] != expected[k] for k in ("ip", "timezone")):
+                        payload.update(status="fail", reason="mismatch")
+                    if writable and authorized and payload.get("status") != "not_run":
                         try:
                             with tempfile.NamedTemporaryFile(mode="w", dir=state_dir, delete=False) as tmp:
                                 try:
@@ -1371,13 +1406,85 @@ def serve(state_dir, open_browser, write_token_file=None):
                         except OSError:
                             payload["history_saved"] = False
             except subprocess.TimeoutExpired:
-                self.send_json(504, {"error": "timeout"})
+                return 504, {"error": "timeout"}
             except (OSError, ValueError, subprocess.SubprocessError):
-                self.send_json(503, {"error": "collector_unavailable"})
+                return 503, {"error": "collector_unavailable"}
             else:
-                self.send_json(200, payload)
+                return 200, payload
             finally:
                 diag_lock.release()
+
+    return Panel()
+
+
+def serve(state_dir, open_browser, write_token_file=None):
+    writable = HOST_FILES.resolve() == state_dir.resolve()
+    mode = "control" if writable else "readonly"
+    nonce = secrets.token_urlsafe(24)
+    write_token = secrets.token_urlsafe(32) if writable else None
+
+    if write_token_file is not None and writable:
+        fd = os.open(
+            write_token_file,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (write_token + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+
+    page = render_page(nonce, mode)
+    panel = create_panel(state_dir, writable=writable)
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(5)
+            super().setup()
+
+        def log_message(self, *_args):
+            pass
+
+        def send_payload(self, status, content_type, content):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", content_security_policy(nonce))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def send_json(self, status, payload):
+            self.send_payload(status, "application/json; charset=utf-8", json.dumps(payload).encode())
+
+        def do_GET(self):
+            if self.headers.get_all("Host") != [host]:
+                self.send_json(403, {"error": "forbidden"})
+            elif self.path == "/":
+                self.send_payload(200, "text/html; charset=utf-8", page)
+            else:
+                self.send_json(404, {"error": "not_found"})
+
+        def has_write_token(self):
+            tokens = self.headers.get_all("X-Panel-Write-Token") or []
+            return len(tokens) == 1 and bool(write_token) and secrets.compare_digest(tokens[0], write_token)
+
+        def do_POST(self):
+            if (
+                self.headers.get_all("Host") != [host]
+                or self.headers.get_all("Origin") != [origin]
+                or self.headers.get_all("X-Panel-Nonce") != [nonce]
+            ):
+                self.send_json(403, {"error": "forbidden"})
+                return
+            if self.headers.get_all("Content-Length") not in (None, ["0"]) or self.headers.get("Transfer-Encoding"):
+                self.send_json(400, {"error": "invalid_request"})
+                return
+
+            self.send_json(*panel.dispatch(self.path, authorized=self.has_write_token()))
 
     stop_event = threading.Event()
 
@@ -1410,18 +1517,7 @@ def serve(state_dir, open_browser, write_token_file=None):
         except KeyboardInterrupt:
             pass
         finally:
-            with op_lock:
-                op_state["shutting_down"] = True
-                active_thread = op_state["active_thread"]
-                active_action = op_state["operation"]["action"] if op_state["operation"] else None
-                active_proc = op_state["proc"]
-                if active_action == "vm_start":
-                    cancel_event.set()
-            if active_action == "vm_start" and active_proc is not None and active_proc.returncode is None:
-                try:
-                    os.killpg(active_proc.pid, signal.SIGTERM)
-                except (ProcessLookupError, OSError):
-                    pass
+            active_thread = panel.shutdown()
             server.shutdown()
             srv_thread.join(timeout=5)
             if active_thread is not None:

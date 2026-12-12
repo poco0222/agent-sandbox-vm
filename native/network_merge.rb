@@ -142,27 +142,27 @@ def same_filename?(left, right)
   left.is_a?(String) && left.unicode_normalize(:nfd).casecmp?(right.unicode_normalize(:nfd))
 end
 
-root, stage, local_port, group = ARGV
-port = Integer(local_port, 10)
-snapshots = {}
+def build_plan(root, stage, port, group, vm: nil)
+  snapshots = {}
 
-read = lambda do |relative, required = false|
-  begin
-    data = File.open(File.join(root, relative), File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
-      info = file.stat
-      require_config(info.file? && info.nlink == 1 && info.uid == Process.uid, 'Clash 文件类型或归属异常')
-      file.read.force_encoding(Encoding::UTF_8)
+  read = lambda do |relative, required = false|
+    begin
+      data = File.open(File.join(root, relative), File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+        info = file.stat
+        require_config(info.file? && info.nlink == 1 && info.uid == Process.uid, 'Clash 文件类型或归属异常')
+        data = file.read(16 * 1024 * 1024 + 1)
+        require_config(data.bytesize <= 16 * 1024 * 1024, 'Clash 配置文件过大')
+        data.force_encoding(Encoding::UTF_8)
+      end
+    rescue Errno::ENOENT
+      require_config(!required, 'Clash 订阅或扩展文件缺失')
     end
-  rescue Errno::ENOENT
-    require_config(!required, 'Clash 订阅或扩展文件缺失')
+    digest = data && Digest::SHA256.hexdigest(data)
+    require_config(!snapshots.key?(relative) || snapshots[relative] == digest, 'Clash 文件在预览期间改变')
+    snapshots[relative] = digest
+    data
   end
-  digest = data && Digest::SHA256.hexdigest(data)
-  require_config(!snapshots.key?(relative) || snapshots[relative] == digest, 'Clash 文件在预览期间改变')
-  snapshots[relative] = digest
-  data
-end
 
-begin
   profiles = Document.new(read.call('profiles.yaml', true))
   items = sequence(profiles.value['items']).map { |item| mapping(item) }
   by_uid = items.map { |item| [item['uid'], item] }.to_h
@@ -220,24 +220,30 @@ begin
     candidate['dns'] = mapping(candidate['dns']).merge(values.reject { |_, value| value.nil? || value == false || (value.respond_to?(:empty?) && value.empty?) })
   end
 
-  groups = sequence(candidate['proxy-groups']).map { |row| mapping(row)['name'] }
-  require_config(groups.count(group) == 1, '找不到唯一的指定代理组，请核对当前订阅中的组名')
-  endpoints = %w[external-controller external-controller-tls].map { |key| candidate[key] }
-  endpoints << mapping(candidate['dns'])['listen'] if mapping(candidate['dns'])['enable']
-  require_config(!ports.any? { |key| port_in?(candidate[key], port) } &&
-                 !endpoints.compact.any? { |addr| addr.to_s.end_with?(":#{port}") }, '专用端口与现有 Clash 端口冲突')
-  listeners = sequence(candidate['listeners']).map { |row| mapping(row) }
-  conflicts = listeners.select { |row| port_in?(row['port'], port) }
-  matches = conflicts.size == 1 && conflicts.first.values_at('listen', 'proxy') == ['127.0.0.1', group] &&
-    %w[http mixed].include?(conflicts.first['type']) && conflicts.first['port'].to_s == port.to_s
-  require_config(matches || conflicts.empty?, '专用端口与已有监听器冲突')
+  if vm
+    changes, vm_result = vm.call(candidate, uid)
+  else
+    groups = sequence(candidate['proxy-groups']).map { |row| mapping(row)['name'] }
+    require_config(groups.count(group) == 1, '找不到唯一的指定代理组，请核对当前订阅中的组名')
+    endpoints = %w[external-controller external-controller-tls].map { |key| candidate[key] }
+    endpoints << mapping(candidate['dns'])['listen'] if mapping(candidate['dns'])['enable']
+    require_config(!ports.any? { |key| port_in?(candidate[key], port) } &&
+                   !endpoints.compact.any? { |addr| addr.to_s.end_with?(":#{port}") }, '专用端口与现有 Clash 端口冲突')
+    listeners = sequence(candidate['listeners']).map { |row| mapping(row) }
+    conflicts = listeners.select { |row| port_in?(row['port'], port) }
+    matches = conflicts.size == 1 && conflicts.first.values_at('listen', 'proxy') == ['127.0.0.1', group] &&
+      %w[http mixed].include?(conflicts.first['type']) && conflicts.first['port'].to_s == port.to_s
+    require_config(matches || conflicts.empty?, '专用端口与已有监听器冲突')
+    listener = {'name' => "asvm-local-#{port}", 'type' => 'mixed', 'listen' => '127.0.0.1', 'port' => port, 'proxy' => group}
+    require_config(matches || listeners.none? { |row| row['name'] == listener['name'] },
+                   '专用监听器名称与已有监听器冲突')
+    changes = matches ? {} : {'listeners' => [listener] + listeners}
+  end
 
   files = []
   inherited = false
   cloned = false
-  unless matches
-    listener = {'name' => "asvm-local-#{port}", 'type' => 'mixed', 'listen' => '127.0.0.1', 'port' => port, 'proxy' => group}
-    require_config(listeners.none? { |row| row['name'] == listener['name'] }, '专用监听器名称与已有监听器冲突')
+  unless changes.empty?
     entry = by_uid[merge_id]
     shared = merge_id == 'Merge' || items.any? do |other|
       other['uid'] != uid && other['uid'] != merge_id &&
@@ -270,18 +276,22 @@ begin
     else
       relative = profile_file(entry)
     end
-    old_list = overlay.root && overlay.field(overlay.root, 'listeners', ignore_case: true)
-    inherited = !old_list && !listeners.empty?
-    candidate['listeners'] = [listener] + listeners
-    updated = if old_list.is_a?(Psych::Nodes::Sequence)
-      overlay.edit(overlay.add(old_list, JSON.generate(listener)))
-    elsif overlay.root.is_a?(Psych::Nodes::Mapping)
-      overlay.edit(overlay.put(overlay.root, 'listeners', candidate['listeners'], ignore_case: true))
-    else
-      require_config(overlay.value.empty?, '合并扩展 YAML 无法安全编辑')
-      "#{raw_overlay.empty? ? '' : raw_overlay.chomp + "\n"}listeners: #{JSON.generate(candidate['listeners'])}\n"
+    updated = raw_overlay
+    changes.each do |name, values|
+      document = Document.new(updated)
+      old_list = document.root && document.field(document.root, name, ignore_case: true)
+      inherited ||= !old_list && !sequence(candidate[name]).empty?
+      updated = if old_list.is_a?(Psych::Nodes::Sequence) && values.drop(1) == candidate[name]
+        document.edit(document.add(old_list, JSON.generate(values.first)))
+      elsif document.root.is_a?(Psych::Nodes::Mapping)
+        document.edit(document.put(document.root, name, values, ignore_case: true))
+      else
+        require_config(document.value.empty?, '合并扩展 YAML 无法安全编辑')
+        "#{updated.empty? ? '' : updated.chomp + "\n"}#{name}: #{JSON.generate(values)}\n"
+      end
+      candidate[name] = values
     end
-    require_config(normalized(Document.new(updated).value) == normalized(overlay.value).merge('listeners' => candidate['listeners']),
+    require_config(normalized(Document.new(updated).value) == normalized(overlay.value).merge(changes),
                    '无法安全编辑 Clash 合并扩展')
     files << [relative, updated]
     files << ['profiles.yaml', registry] if registry
@@ -295,11 +305,21 @@ begin
     end
     File.write(File.join(stage, 'candidate.yaml'), YAML.dump(candidate), perm: 0600)
   end
-  puts JSON.generate(files: files.map(&:first), snapshots: snapshots, inherited: inherited, cloned: cloned, providers: paths || [])
+  result = {files: files.map(&:first), snapshots: snapshots, inherited: inherited, cloned: cloned, providers: paths || []}
+  JSON.generate(result.merge(vm_result || {}))
+end
+
+def run_merge
+  puts yield
 rescue ConfigError => error
   abort "ASVM: #{error.message}"
 rescue Psych::SyntaxError => error
   abort "ASVM: Clash YAML 第 #{error.line} 行无法解析"
 rescue Psych::Exception, SystemCallError, TypeError, ArgumentError, NoMethodError, IndexError
   abort 'ASVM: 无法安全构建 Clash 候选，请检查订阅和扩展格式'
+end
+
+if $PROGRAM_NAME == __FILE__
+  root, stage, local_port, group = ARGV
+  run_merge { build_plan(root, stage, Integer(local_port, 10), group) }
 end

@@ -1,0 +1,168 @@
+"""Offline Clash preflight and live first-hop verification shared by VM entry points."""
+
+from hashlib import sha256
+from ipaddress import IPv4Address
+import json
+from pathlib import Path
+import re
+import tempfile
+
+from native import network_setup as clash
+
+from . import ActionRequired, SetupError
+from .network_catalog import catalog_sources, helper, valid_auth
+from .network_probe import verify_connection
+
+
+PROXY_OPTIONS = {
+    'http': {'username', 'password', 'headers'},
+    'socks5': {'username', 'password'},
+    'ss': {'cipher', 'password', 'plugin', 'plugin-opts'},
+    'ssr': {'cipher', 'password', 'obfs', 'obfs-param', 'protocol', 'protocol-param'},
+    'trojan': {'password', 'network', 'ws-opts', 'grpc-opts', 'reality-opts'},
+    'vmess': {'uuid', 'alterId', 'cipher', 'network', 'ws-opts', 'grpc-opts', 'h2-opts', 'http-opts',
+              'global-padding', 'authenticated-length', 'packet-encoding'},
+    'vless': {'uuid', 'flow', 'network', 'ws-opts', 'grpc-opts', 'h2-opts', 'http-opts',
+              'reality-opts', 'packet-encoding', 'encryption'},
+    'snell': {'psk', 'version', 'obfs-opts'},
+    'anytls': {'password', 'idle-session-check-interval', 'idle-session-timeout', 'min-idle-session'},
+}
+COMMON_PROXY_OPTIONS = {'name', 'type', 'server', 'port', 'udp', 'tls', 'sni', 'servername', 'alpn',
+                        'skip-cert-verify', 'fingerprint', 'client-fingerprint', 'ip-version', 'tfo'}
+FORBIDDEN_PROXY_OPTIONS = {'dialer-proxy', 'interface-name', 'routing-mark', 'routing-table',
+                           'tun', 'dns', 'rules', 'rule-providers', 'proxy-providers', 'proxy-groups',
+                           'listeners', 'proxies', 'external-controller', 'mptcp'}
+
+
+def _text(value, limit=512):
+    return isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() and bool(value.strip())
+
+
+def _ipv4(value, label):
+    if not isinstance(value, str):
+        raise ActionRequired(f'{label}须填写 IPv4 地址。')
+    try:
+        address = IPv4Address(value)
+    except ValueError:
+        raise ActionRequired(f'{label}须填写 IPv4 地址。') from None
+    if address.is_unspecified or address.is_loopback or address.is_multicast or address.is_link_local \
+            or address.is_reserved:
+        raise ActionRequired(f'{label}须填写可连接的 IPv4 地址。')
+    return str(address)
+
+
+def _proxy_value(value, depth=0):
+    if depth > 8:
+        return False
+    if isinstance(value, dict):
+        return all(_text(key, 128) and key.lower() not in FORBIDDEN_PROXY_OPTIONS and
+                   _proxy_value(child, depth + 1) for key, child in value.items())
+    if isinstance(value, list):
+        return all(_proxy_value(child, depth + 1) for child in value)
+    return _text(value, 8192) or value == '' or type(value) in (bool, int)
+
+
+def validate_landing(value):
+    if not isinstance(value, dict) or not isinstance(value.get('type'), str) or value['type'] not in PROXY_OPTIONS:
+        raise ActionRequired('落地配置须是单个支持 TCP 拨号链的 Mihomo 代理对象。')
+    if value.keys() - (COMMON_PROXY_OPTIONS | PROXY_OPTIONS[value['type']]) or not _proxy_value(value):
+        raise ActionRequired('落地配置包含不支持的代理字段或连接选项。')
+    if not valid_auth(value, value['type']):
+        raise ActionRequired('请核对落地协议的必填项、加密方式及密钥格式。')
+    port = value.get('port')
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ActionRequired('落地端口须为 1 至 65535 的整数。')
+    return {**value, 'server': _ipv4(value.get('server'), '落地连接地址')}
+
+
+def catalog(subscription_file=None) -> list[dict]:
+    return [{'id': source, 'label': label, 'nodes': list(nodes)}
+            for source, label, nodes, _ in catalog_sources(subscription_file)]
+
+
+def _plan(request):
+    if not isinstance(request, dict):
+        raise ActionRequired('部署配置须为一个 JSON 对象。')
+    sources = catalog_sources(request.get('subscription_file'))
+    selection, node = request.get('subscription'), request.get('node')
+    match = next(((source, nodes[node], snapshots) for source, _, nodes, snapshots in sources
+                  if selection == source and isinstance(node, str) and node in nodes), None)
+    if match is None:
+        raise ActionRequired('请选择当前订阅中可用的具体首跳节点，然后重新预览。')
+    source, proxy, source_snapshots = match
+    landing = validate_landing(request.get('landing'))
+    environment = request.get('env')
+    if not isinstance(environment, str) or re.fullmatch(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*', environment) is None or len(environment) > 40:
+        raise ActionRequired('请填写有效的实例名。')
+    # A changed provider endpoint or credential has a different runtime identity.
+    options = json.dumps([source, proxy], ensure_ascii=False, sort_keys=True).encode()
+    alias = f'asvm-vm-{environment}-{sha256(options).hexdigest()[:20]}'
+    payload = {'active': source if source.startswith('clash-') else None,
+               'ip': landing['server'], 'alias': alias, 'node': proxy}
+    home = Path.home().resolve()
+    try:
+        root = clash.clash_root(home / clash.CLASH_DIR)
+    except (OSError, clash.SetupError):
+        raise ActionRequired('请在 Clash Verge 导入并选中订阅，启用普通 mixed 或 HTTP 监听。') from None
+    try:
+        with tempfile.TemporaryDirectory(prefix='asvm-clash-vm-') as directory:
+            stage = Path(directory).resolve()
+            metadata = helper('plan', json.dumps(payload, ensure_ascii=False).encode(), root, stage, cwd=stage)
+            snapshots = dict(metadata['snapshots'])
+            for path, checksum in source_snapshots:
+                if snapshots.setdefault(path, checksum) != checksum:
+                    raise ActionRequired('订阅或缓存在预览期间发生变化，请重新检测。')
+            changes = tuple((file, (stage / 'output' / file).read_bytes()) for file in metadata['files'])
+            if changes:
+                clash.offline_validate(root, stage, metadata['providers'], clash.installed_mihomo(home))
+            clash.check_snapshots(root, snapshots.items())
+    except clash.SetupError:
+        raise ActionRequired('未能离线校验 Clash 首跳候选，请检查附带的 Mihomo、订阅缓存和配置是否发生变化。') from None
+    except OSError:
+        raise ActionRequired('无法安全读取 Clash 候选，请检查配置目录和文件权限。') from None
+
+    chain = metadata['chain']
+    port = metadata['port']
+    if not changes:
+        summary = 'Clash 磁盘配置已包含固定首跳规则，部署时将实测当前生效的连接。'
+    else:
+        summary = '已离线校验候选。将备份并更新当前订阅的落地接入地址规则，需要确认维护窗口。'
+        if metadata['inherited']:
+            summary += '覆写保留了当前继承的规则或节点，订阅刷新后请重新核对。'
+        if any(file == 'profiles.yaml' for file, _ in changes):
+            summary += '请在写入前完全退出 Clash Verge，写入后再打开。'
+        else:
+            summary += '写入后请在 Clash Verge 重新加载当前订阅。'
+    private_paths = tuple(file for file, _ in changes if file != 'profiles.yaml')
+    plan = clash.NetworkPlan(root, port, chain[0], tuple(sorted(snapshots.items())), changes, summary,
+                             reuse_port=True, private_paths=private_paths)
+    return plan, chain, dict(proxy, name=chain[-1]), landing
+
+
+def preview(request) -> dict:
+    plan, chain, _, _ = _plan(request)
+    return {'port': plan.port, 'changed': plan.changed, 'requires_maintenance': plan.changed,
+            'requires_relaunch': plan.requires_relaunch, 'summary': plan.summary, 'fingerprint': plan.preview_digest,
+            'first_hop_sha256': sha256(chain[-1].encode('utf-8')).hexdigest()}
+
+
+def ensure_first_hop(request, *, expected_fingerprint=None, expected_first_hop_sha256=None) -> int:
+    plan, chain, proxy, landing = _plan(request)
+    if expected_fingerprint is not None and plan.preview_digest != expected_fingerprint:
+        raise ActionRequired('Clash 配置自确认后发生变化，请重新预览并确认维护影响。')
+    if expected_first_hop_sha256 is not None and sha256(chain[-1].encode('utf-8')).hexdigest() != expected_first_hop_sha256:
+        raise ActionRequired('Clash 首跳节点自确认后发生变化，请重新预览并选择节点。')
+    if plan.changed and request.get('maintenance') is not True:
+        raise ActionRequired(plan.summary)
+    if plan.changed:
+        try:
+            backup = Path.home().resolve() / 'DevTools/state/claude-env-kit/clash-backups'
+            clash.apply_network(plan, backup, maintenance_confirmed=True)
+        except (OSError, clash.SetupError) as error:
+            if plan.requires_relaunch and str(error).startswith('更新扩展引用前'):
+                raise ActionRequired('请在维护窗口完全退出 Clash Verge，再继续部署。') from None
+            raise ActionRequired('Clash 写入未完成，请检查是否有其他修改后重新预览。已生成的备份位于本机 Clash 安装备份目录。') from None
+        action = '重新打开 Clash Verge' if plan.requires_relaunch else '在 Clash Verge 重新加载当前订阅'
+        raise ActionRequired(f'Clash 首跳规则已备份并写入。请{action}，然后继续部署。')
+    verify_connection(plan.root, plan.port, landing['server'], landing['port'], chain, proxy)
+    return plan.port

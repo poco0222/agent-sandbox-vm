@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+umask 077
+cd __INCOMING__
+unit=agentspeed-claude-projects.service
+if [ __AGENTSPEED__ = 0 ]; then
+  if [ -e /etc/systemd/system/"$unit" ]; then
+    rm -f /etc/ssh/authorized_keys_agentspeed
+    systemctl disable --now "$unit"
+  fi
+  exit 0
+fi
+if ! id agentspeed >/dev/null 2>&1; then
+  useradd --create-home --user-group --shell /bin/sh agentspeed
+fi
+runuser -u reviewer -- mkdir -p -m 0700 /home/reviewer/.claude/projects
+install -d -m 0700 -o agentspeed -g agentspeed /home/agentspeed /home/agentspeed/.claude
+if ! mountpoint -q /home/agentspeed/.claude/projects; then
+  install -d -m 0700 -o agentspeed -g agentspeed /home/agentspeed/.claude/projects
+fi
+install -m 0755 agentspeed-exec /usr/local/bin/agentspeed-nnp-exec
+install -m 0755 agentspeed-mount /usr/local/sbin/mount-agentspeed-claude-projects.sh
+install -m 0644 agentspeed.service /etc/systemd/system/"$unit"
+install -m 0644 agentspeed-sshd /etc/ssh/sshd_config.d/90-agentspeed.conf
+install -m 0644 agentspeed.pub /etc/ssh/authorized_keys_agentspeed
+/usr/sbin/sshd -t
+systemctl daemon-reload
+systemctl enable --now "$unit"
+systemctl reload ssh.service

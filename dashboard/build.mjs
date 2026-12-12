@@ -2,7 +2,7 @@
 // Keep the locked development toolchain in a temporary directory.
 import { execFileSync } from "node:child_process";
 import {
-  copyFileSync,
+  cpSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -18,41 +18,55 @@ const source = dirname(fileURLToPath(import.meta.url));
 const output = resolve(source, "../host/status-panel.html");
 const temp = mkdtempSync(join(tmpdir(), "sandbox-panel-build-"));
 try {
-  for (const file of ["package.json", "package-lock.json"]) {
-    copyFileSync(join(source, file), join(temp, file));
-  }
+  cpSync(source, temp, {
+    recursive: true,
+    filter: (path) => path !== join(source, "node_modules"),
+  });
   execFileSync(
     "npm",
     ["ci", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"],
     { cwd: temp, stdio: "inherit" },
   );
-  const require = createRequire(join(temp, "package.json"));
-  const { outputFiles } = require("esbuild").buildSync({
-    entryPoints: [join(source, "Dashboard.jsx")],
-    outfile: join(temp, "bundle.js"),
-    nodePaths: [join(temp, "node_modules")],
-    bundle: true,
-    format: "iife",
-    write: false,
-    loader: { ".webp": "dataurl", ".png": "dataurl", ".svg": "dataurl" },
-    minify: true,
-    legalComments: "inline",
-    charset: "utf8",
-    define: { "process.env.NODE_ENV": '"production"' },
+  execFileSync(process.execPath, ["node_modules/typescript/bin/tsc"], {
+    cwd: temp, stdio: "inherit",
   });
-  const js = outputFiles
-    .find((f) => f.path.endsWith(".js"))
-    .text.replace(/<\/script/gi, "<\\/script");
-  const css = outputFiles.find((f) => f.path.endsWith(".css")).text;
+  const require = createRequire(join(temp, "package.json"));
+  const { build } = await import(require.resolve("vite"));
+  const [{ output: files }] = await build({
+    root: temp,
+    configFile: false,
+    envDir: false,
+    publicDir: false,
+    logLevel: "warn",
+    define: { "process.env.NODE_ENV": '"production"' },
+    css: { modules: { generateScopedName: "[name]_[local]" } },
+    build: {
+      write: false,
+      target: "es2022",
+      lib: { entry: "main.tsx", formats: ["iife"], name: "SandboxPanel" },
+      rolldownOptions: {
+        output: { codeSplitting: false },
+        onwarn(warning, warn) {
+          if (warning.code !== "MODULE_LEVEL_DIRECTIVE") warn(warning);
+        },
+      },
+    },
+  });
+  const scripts = files.filter((f) => f.type === "chunk");
+  const styles = files.filter((f) => f.fileName.endsWith(".css"));
+  if (scripts.length !== 1 || styles.length !== 1 || files.length !== 2)
+    throw new Error("Expected one self-contained script and stylesheet");
+  const js = scripts[0].code.replace(/<\/script/gi, "<\\/script");
+  const css = styles[0].source;
   const notices =
     readFileSync(join(source, "assets/NOTICE"), "utf8") +
     "\n" +
-    ["react", "react-dom", "scheduler"]
+    ["react", "react-dom", "scheduler", "react-router", "@remix-run/route-pattern", "cookie-es", "lucide-react"]
       .map(
         (name) =>
           name +
           "\n" +
-          readFileSync(join(temp, "node_modules", name, "LICENSE"), "utf8"),
+          readFileSync(join(temp, "node_modules", name, name === "react-router" ? "LICENSE.md" : "LICENSE"), "utf8"),
       )
       .join("\n");
   const html = `<!doctype html>
@@ -60,7 +74,8 @@ try {
 ${notices.replaceAll("--", "—")}
 -->
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="panel-mode" content="__PANEL_MODE__"><title>Sandbox VM · 状态面板</title>
+<meta name="panel-mode" content="__PANEL_MODE__">
+<meta name="control-token" content="__PANEL_NONCE__"><title>Sandbox VM · 状态面板</title>
 <style nonce="__PANEL_NONCE__">${css}</style></head><body><div id="root"></div><script nonce="__PANEL_NONCE__">${js}</script></body></html>
 `;
   if (process.argv.includes("--check")) {

@@ -1,0 +1,615 @@
+import copy
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from vmsetup import SetupError, engine, web
+
+
+CATALOG_VALUE = secrets.token_hex(12)
+LANDING_VALUE = secrets.token_hex(12)
+
+
+def ready_report(ready):
+    checks = dict.fromkeys(web.panel.READY_HOST_CHECKS + web.panel.READY_GUEST_CHECKS, "pass" if ready else "skipped")
+    if not ready:
+        checks.update(vm="pass", vm_agent="pass", host_proxy="pass", tunnel_agent="pass", orca="fail")
+    return {"schema_version": 1, "checked_at": web.panel.now(), "ready": ready,
+            "blockers": [] if ready else ["orca_unpaired"], "checks": checks,
+            "egress": {"checked": ready, "expected_matched": True if ready else None,
+                       "status": "pass" if ready else "skipped", "reason": "matched" if ready else "preflight_blocked"},
+            "unverified": ["claude_auth", "claude_quota_or_rate_limit", "live_dispatch", "firewall_fault_drill"]}
+
+
+class FakeEngine:
+    available = True
+    maintenance = True
+    fingerprint = "a" * 64
+    fail_once = False
+
+    def __init__(self):
+        self.calls = []
+        self.records = {}
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def catalog(self, source):
+        self.calls.append(("catalog", source))
+        if not self.available:
+            raise SetupError("未找到可用节点，请准备本地缓存后重新检测。")
+        return [{"id": "saved", "label": "合成订阅", "nodes": ["首跳测试"], "token": CATALOG_VALUE}]
+
+    def preview(self, request):
+        candidates = self.catalog(request.get("subscription_file"))
+        if not any(s["id"] == request["subscription"] and request["node"] in s["nodes"] for s in candidates):
+            raise SetupError("所选首跳已不可用。")
+        self.calls.append(("preview", copy.deepcopy(request)))
+        return {"requires_maintenance": self.maintenance, "fingerprint": self.fingerprint,
+                "mounts": request["mounts"], "host_port": 18080, "host_requires_maintenance": self.maintenance,
+                "guest": {"ports": dict(SSH_LOCAL_PORT=20022, ORCA_PORT=21000, BROWSER_VNC_PORT=20080),
+                          "requires_maintenance": False},
+                "summary": "宿主首跳监听端口 18080，维护共享 Clash 配置。"}
+
+    def status(self, env):
+        return self.records.get(env, {"env": env, "state": "idle", "steps": []})
+
+    def run(self, request, *, expected_plan=None):
+        self.calls.append(("run", copy.deepcopy(request)))
+        env = request["env"]
+        before_write = {"env": env, "state": "action_required", "steps": [
+            {"id": "preview", "label": "核对部署预览", "state": "action_required", "message": "请重新预览。"}
+        ]}
+        try:
+            if expected_plan != self.preview(request):
+                return before_write
+        except SetupError:
+            return before_write
+        self.records[env] = {"env": env, "state": "running", "steps": []}
+        self.entered.set()
+        if not self.release.wait(4):
+            raise RuntimeError("release timed out")
+        if self.fail_once:
+            self.fail_once = False
+            state, message = "failed", "首跳未通过，请修正后继续。\npassword: output-secret\nhttps://test.invalid/private-link"
+        else:
+            state, message = "complete", "客机基础验收通过。"
+        self.records[env] = {"env": env, "state": state, "steps": [
+            {"id": "first_hop", "label": "实测宿主首跳", "state": state, "message": message}
+        ], "private": "record-secret"}
+        return self.records[env]
+
+
+def request_body():
+    return {"env": "review-test", "subscription": "saved", "node": "首跳测试", "egress_ip": "198.51.100.2",
+            "timezone": "America/Los_Angeles", "mounts": ["/tmp/synthetic-project"], "agentspeed": False,
+            "subscription_file": "/tmp/test-subscription.yaml",
+            "landing": {"type": "socks5", "server": "192.0.2.33", "port": 1080, "password": LANDING_VALUE}}
+
+
+class ConsoleTestCase(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        isolated = patch.dict(os.environ, HOME=str(self.home))
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        self.root = self.home / "DevTools/state"
+        self.engine = FakeEngine()
+        self.server = web.Server(self.engine)
+        self.listener = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
+        self.listener.start()
+        self.addCleanup(self.stop_server)
+        self.control = parse_qs(urlsplit(self.server.launch_url).fragment)["write"][0]
+        self.nonce = self.get_nonce()
+
+    def stop_server(self):
+        self.engine.release.set()
+        if self.server.thread is not None:
+            self.server.thread.join(5)
+        self.server.shutdown()
+        self.listener.join(5)
+        self.server.server_close()
+
+    def call(self, method, path, data=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+        try:
+            connection.request(method, path, data, headers or {})
+            result = connection.getresponse()
+            return result.status, result.read(), result.headers
+        finally:
+            connection.close()
+
+    def get_nonce(self):
+        code, body, headers = self.call("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertNotIn(b"__PANEL_NONCE__", body)
+        self.assertNotIn(b"__PANEL_MODE__", body)
+        self.assertIn(b'name="panel-mode" content="console"', body)
+        self.assertFalse(self.control.encode() in body, "ordinary GET exposed the independent control credential")
+        nonce = re.search(rb'name="control-token" content="([\w-]+)"', body)[1].decode()
+        self.assertIn(f'<script nonce="{nonce}">'.encode(), body)
+        self.assertIn(f"script-src 'nonce-{nonce}'", headers["Content-Security-Policy"])
+        self.assertIn(f"style-src 'nonce-{nonce}'", headers["Content-Security-Policy"])
+        return nonce
+
+    def post(self, api, body=None, *, headers=None, raw=None, expected=200):
+        data = raw if raw is not None else json.dumps({} if body is None else body).encode()
+        default_headers = {"Origin": self.server.origin, "Content-Type": "application/json",
+                           "X-Panel-Nonce": self.nonce, "X-Panel-Write-Token": self.control}
+        code, payload, _ = self.call("POST", "/api/" + api, data, {**default_headers, **(headers or {})})
+        self.assertEqual(code, expected, payload)
+        return json.loads(payload)
+
+
+class WebTests(ConsoleTestCase):
+    def test_loopback_origin_and_independent_control(self):
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+        self.assertEqual(self.call("GET", "/", headers={"Host": "fake.test"})[0], 403)
+        self.assertEqual(self.call("GET", "/", headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+        self.assertEqual(self.call("GET", "/api/status")[0], 404)
+        for path in ("/setup.js", "/setup.css", "/api/panel/status"):
+            self.assertEqual(self.call("GET", path)[0], 404)
+        self.post("dashboard", {"env": "review-test"}, expected=404)
+        for header in ({"Origin": "null"}, {"Origin": "https://evil.test"}, {"X-Panel-Nonce": "bad"},
+                       {"Host": "fake.test"}, {"Sec-Fetch-Site": "cross-site"}):
+            with self.subTest(header=header):
+                self.post("catalog", headers=header, expected=403)
+        nonce_only = {"Origin": self.server.origin, "Content-Type": "application/json", "X-Panel-Nonce": self.nonce}
+        for path in ("catalog", "preview", "run", "status", "instances", "ready", "panel/status", "panel/vm/start",
+                     "panel/summary", "panel/egress", "panel/firefox-audit", "panel/egress/auto/on"):
+            with self.subTest(path=path):
+                code, _, _ = self.call("POST", f"/api/{path}", b"{}", nonce_only)
+                self.assertEqual(code, 403)
+        self.post("status", headers={"X-Panel-Write-Token": self.nonce}, expected=403)
+        self.assertEqual(self.engine.calls, [])
+        self.assertEqual(self.post("catalog")["subscriptions"][0]["nodes"], ["首跳测试"])
+        self.assertEqual(self.post("status")["state"], "idle")
+
+    def test_body_limits_malformed_json_and_duplicate_headers(self):
+        self.post("catalog", raw=b"{}" + b" " * web.MAX_BODY, expected=413)
+        for invalid in (b'{"bad":NaN}', b'{"x":1,"x":2}', b'\xff', b"[", b"[]"):
+            with self.subTest(invalid=invalid):
+                self.post("catalog", raw=invalid, expected=400)
+        self.post("catalog", headers={"Content-Type": "text/plain"}, expected=400)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/api/catalog")
+        conn.putheader("Host", self.server.host)
+        conn.putheader("Origin", self.server.origin)
+        conn.putheader("X-Panel-Nonce", self.nonce)
+        conn.putheader("X-Panel-Write-Token", self.control)
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", "2")
+        conn.endheaders(b"{}")
+        self.assertEqual(conn.getresponse().status, 403)
+        self.assertEqual(self.engine.calls, [])
+
+    def test_subscription_gate_and_offline_preview(self):
+        self.engine.available = False
+        failure = self.post("catalog", expected=422)
+        self.assertIn("本地缓存", failure["error"])
+        self.post("preview", request_body(), expected=422)
+        self.post("run", {"ticket": "forged", "maintenance": True}, expected=409)
+        self.assertTrue(all(call[0] == "catalog" for call in self.engine.calls))
+        self.engine.available = True
+        catalog = self.post("catalog", {"subscription_file": "/tmp/test-subscription.yaml"})
+        self.assertEqual(catalog["subscriptions"][0]["nodes"], ["首跳测试"])
+        self.assertNotIn(CATALOG_VALUE, json.dumps(catalog))
+        preview = self.post("preview", request_body())
+        self.assertTrue(preview["requires_maintenance"])
+        self.assertIn("18080", preview["summary"])
+        self.assertEqual(preview["landing_server"], "192.0.2.33")
+        self.assertNotIn(LANDING_VALUE, json.dumps(preview))
+        self.assertNotIn("fingerprint", preview)
+        self.assertEqual(self.engine.calls[-1][0], "preview")
+        self.assertFalse(self.engine.calls[-1][1]["maintenance"])
+        self.assertEqual(self.engine.records, {})
+
+    def test_hold_confirm_progress_refresh_idempotency_and_safe_retry(self):
+        self.engine.fail_once = True
+        preview = self.post("preview", request_body())
+        confirm = {"ticket": preview["ticket"], "maintenance": True}
+        self.post("run", {**confirm, "maintenance": False}, expected=409)
+        self.assertEqual(self.post("run", confirm, expected=202), {"env": "review-test"})
+        self.assertTrue(self.engine.entered.wait(2))
+        self.assertEqual(self.post("status")["state"], "running")
+        self.assertTrue(self.get_nonce() == self.nonce)
+        self.assertEqual(self.post("status")["env"], "review-test")
+        self.post("run", confirm, expected=202)
+        another = self.post("preview", request_body())
+        self.post("run", {**confirm, "ticket": another["ticket"]}, expected=409)
+        self.engine.release.set()
+        self.server.thread.join(2)
+        failed = self.post("status")
+        self.assertEqual(failed["state"], "failed")
+        self.assertIn("首跳未通过", failed["steps"][0]["message"])
+        for secret in ("output-secret", "private-link", "record-secret", LANDING_VALUE):
+            self.assertNotIn(secret, json.dumps(failed))
+        self.post("run", confirm, expected=202)
+        self.assertEqual(sum(call[0] == "run" for call in self.engine.calls), 1)
+        retry = self.post("preview", request_body())
+        self.post("run", {**confirm, "ticket": retry["ticket"]}, expected=202)
+        self.server.thread.join(2)
+        complete = self.post("status", {"env": "review-test"})
+        self.assertEqual(complete["state"], "complete")
+        self.assertTrue(complete["deployed"])
+        self.assertEqual(complete["pairing"], "unverified")
+        self.assertEqual(complete["login"], "unverified")
+
+    def test_confirmed_preview_drift_with_previous_deployment_record(self):
+        env = request_body()["env"]
+        self.engine.records[env] = {"state": "complete", "steps": []}
+        preview = self.post("preview", request_body())
+        self.engine.fingerprint = "b" * 64
+        self.post("run", {"ticket": preview["ticket"], "maintenance": True}, expected=202)
+        self.server.thread.join(2)
+        status = self.post("status")
+        self.assertEqual(status["state"], "action_required")
+        self.assertIn("重新预览", status["steps"][0]["message"])
+        self.assertFalse(status["deployed"])
+        self.assertFalse(self.engine.entered.is_set())
+
+    def test_existing_vm_maintenance_can_be_confirmed_without_clash_change(self):
+        self.engine.maintenance = False
+        self.engine.release.set()
+        preview = self.post("preview", request_body())
+        self.assertFalse(preview["requires_maintenance"])
+        self.post("run", {"ticket": preview["ticket"], "maintenance": True}, expected=202)
+        self.server.thread.join(2)
+        started = next(call[1] for call in self.engine.calls if call[0] == "run")
+        self.assertTrue(started["maintenance"])
+        self.assertEqual(self.post("status")["state"], "complete")
+
+    def test_recover_persisted_progress_by_instance(self):
+        env = request_body()["env"]
+        self.engine.records[env] = {"state": "action_required", "steps": [
+            {"id": "network", "label": "配置网络", "state": "action_required", "message": "上次部署已中断。"}
+        ]}
+        self.assertIsNone(self.server.job)
+        self.assertEqual(self.post("status", {"env": env})["state"], "action_required")
+        self.post("status", {"env": "../other"}, expected=400)
+
+    def test_unexpected_errors_and_routes_use_fixed_messages(self):
+        log = io.StringIO()
+        with redirect_stderr(log), patch.object(self.engine, "preview", side_effect=RuntimeError("preview-secret")):
+            returned = self.post("preview", request_body(), expected=422)
+            self.assertNotIn("preview-secret", json.dumps(returned))
+            self.assertEqual(self.call("INVALID-request-secret", "/url-secret")[0], 501)
+            self.assertEqual(self.call("GET", "/../url-secret")[0], 404)
+        self.assertEqual(log.getvalue(), "")
+
+    def deploy(self, env, name=None, *, ready=False):
+        directory = self.root / (name or env + "-vm")
+        directory.mkdir(mode=0o700, parents=True)
+        config = directory / "env.sh"
+        config.write_text(
+            f'ENV_NAME="{env}" # synthetic\nSTATE_DIR="$HOME/DevTools/state/{directory.name}"\n'
+            f'LIMA_BIN="${{HOME}}/DevTools/state/{directory.name}/asvm-limactl"\n'
+            f'LIMA_HOME="$HOME/.lima"\nLIMA_INSTANCE={env}-lima\n'
+        )
+        config.chmod(0o600)
+        report = dict(ready_report(ready), private="hidden")
+        self.script(directory / "ctl.sh", f"""
+case "$*" in
+    "status --json") echo '{{"environment":"{env}","checks":{{}}}}' ;;
+    "ready --json") echo '{json.dumps(report)}'; exit {0 if ready else 1} ;;
+    vm-start) exec /bin/sleep 30 ;;
+    vm-stop) exit 0 ;;
+    *) exit 2 ;;
+esac
+""")
+        self.script(directory / "asvm-limactl", f"""
+[ "$*" = 'list --format {{{{.Status}}}} {env}-lima' ] || exit 1
+echo Running
+""")
+        self.script(directory / "open-claude-browser.sh", f"""
+[ "$*" = '--egress-json' ] || exit 1
+echo '{{"status":"pass","source":"{env}"}}'
+""")
+        return directory
+
+    def script(self, path, body):
+        path.write_text("#!/bin/sh\nset -eu\n" + body)
+        path.chmod(0o700)
+
+    def test_discover_and_control_legacy_without_wizard_or_pairing(self):
+        old = self.deploy("legacy", "custom folder")
+        new = self.deploy("review-test")
+        self.script(new / "pair-orca", "exit 1")
+        self.engine.records["review-test"] = {"state": "complete", "steps": []}
+        with patch.object(web.subprocess, "Popen", side_effect=AssertionError):
+            rows = self.post("instances")["instances"]
+        self.assertEqual(rows, [
+            {"env": "legacy", "state": "idle", "deployed": True, "can_pair": False,
+             "pairing": "unverified", "login": "unverified"},
+            {"env": "review-test", "state": "complete", "deployed": True, "can_pair": True,
+             "pairing": "unverified", "login": "unverified"},
+        ])
+        self.assertEqual(self.engine.calls, [])
+        target = {"env": "legacy"}
+        self.assertEqual(self.post("panel/status", target)["environment"], "legacy")
+        (old / "guest-firefox-audit.py").write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            "assert sys.argv[1:] == ['--mode', 'local', str(Path(__file__).parent)]\n"
+            "print(json.dumps({'status': 'pass'}))\n"
+        )
+        self.assertEqual(self.post("panel/firefox-audit", target)["status"], "pass")
+        self.assertEqual(self.post("ready", target)["pairing"], "pending")
+        self.assertEqual(self.post("status", target)["pairing"], "pending")
+        self.assertEqual(self.post("instances")["instances"][0]["pairing"], "pending")
+        self.assertEqual(self.post("instances")["instances"][1]["pairing"], "unverified")
+        self.post("panel/pair-orca", target, expected=404)
+        self.post("ready", {**target, "path": str(old)}, expected=400)
+        self.post("instances", target, expected=400)
+        self.post("panel/vm/start", {**target, "command": "vm-stop"}, expected=400)
+        self.post("panel/status", {"env": "../legacy"}, expected=400)
+        self.post("panel/status", {"env": "other"}, expected=409)
+        self.post("panel/status?env=other", target, expected=404)
+
+    def test_instance_locks_history_and_shutdown_are_isolated(self):
+        first = self.deploy("first")
+        second = self.deploy("second")
+        a, b = {"env": "first"}, {"env": "second"}
+        self.post("panel/egress/auto/off", a)
+        self.assertTrue((first / ".dashboard-egress-manual").exists())
+        self.assertEqual(self.post("panel/egress", a)["source"], "first")
+        self.assertEqual(self.post("panel/status", a)["last_egress"]["source"], "first")
+        other = self.post("panel/status", b)
+        self.assertTrue(other["panel"]["auto_egress"])
+        self.assertNotIn("last_egress", other)
+        self.assertFalse((second / ".dashboard-egress-last.json").exists())
+        with (second / ".vm-lifecycle.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertTrue(self.post("panel/summary", b)["external_lock"])
+            self.post("panel/vm/stop", b, expected=409)
+            op = self.post("panel/vm/start", a, expected=202)["operation"]
+            self.post("panel/vm/start", a, expected=409)
+            self.assertEqual(self.post("panel/summary", a)["operation"]["id"], op["id"])
+            self.post("panel/egress", a, expected=409)
+            self.assertIsNone(self.post("panel/operation", b)["operation"])
+        self.post("panel/vm/stop", b, expected=202)
+        self.server.shutdown()
+        self.server.server_close()
+        states = {env: controller.operation()["operation"]["state"]
+                  for (env, _), controller in self.server.panels.items()}
+        self.assertEqual(states, {"first": "failed", "second": "succeeded"})
+        for directory in (first, second):
+            with (directory / ".vm-lifecycle.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_summary_only_calls_local_lima_and_degrades_without_disabling_detail(self):
+        directory = self.deploy("summary")
+        target = {"env": "summary"}
+        with patch.object(web.subprocess, "run", wraps=subprocess.run) as run:
+            self.assertEqual(self.post("panel/summary", target),
+                             {"vm": "Running", "operation": None, "external_lock": False, "pairing": "unverified"})
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0], [str(directory / "asvm-limactl"), "list",
+                                                     "--format", "{{.Status}}", "summary-lima"])
+        self.script(directory / "asvm-limactl", "echo private-value")
+        self.assertEqual(self.post("panel/summary", target)["vm"], "unknown")
+        (directory / "asvm-limactl").unlink()
+        self.assertEqual(self.post("panel/summary", target)["vm"], "unknown")
+        self.assertEqual(self.post("panel/status", target)["environment"], "summary")
+        config = directory / "env.sh"
+        fixed = self.home / "DevTools/containers/lima/2.3.0/bin/limactl"
+        fixed.parent.mkdir(parents=True)
+        self.script(fixed, "echo Stopped")
+        current = fixed.parents[2] / "current"
+        current.symlink_to(fixed.parents[1])
+        prefix = config.read_text().replace("${HOME}/DevTools/state/summary-vm/asvm-limactl", str(current / "bin/limactl"))
+        config.write_text(prefix)
+        self.assertEqual(self.post("panel/summary", target)["vm"], "Stopped")
+        config.write_text(prefix.replace(str(current / "bin/limactl"), "/bin/sh"))
+        with patch.object(web.subprocess, "run", side_effect=AssertionError):
+            self.assertEqual(self.post("panel/summary", target)["vm"], "unknown")
+
+    def test_ready_is_bound_to_target_and_external_lifecycle(self):
+        directory = self.deploy("old", ready=True)
+        self.deploy("other", ready=True)
+        target = {"env": "old"}
+        lock = directory / ".vm-lifecycle.lock"
+        self.engine.records["old"] = {"state": "complete", "steps": [], "pairing": "ready"}
+        self.assertEqual(self.post("status", target)["pairing"], "unverified")
+        lock.write_text("2\n")
+        with patch.object(web.subprocess, "run", side_effect=AssertionError):
+            self.assertEqual(self.post("status", target)["pairing"], "unverified")
+            self.assertEqual(self.post("instances")["instances"][0]["pairing"], "unverified")
+        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
+        for name in ("old", "other"):
+            self.assertEqual(self.post("ready", {"env": name})["pairing"], "ready")
+        self.assertEqual(self.post("panel/summary", target)["pairing"], "ready")
+        lock.write_text("6\n")
+        self.assertEqual(self.post("status", target)["pairing"], "unverified")
+        self.assertEqual([i["pairing"] for i in self.post("instances")["instances"]], ["unverified", "ready"])
+        self.assertEqual(self.post("ready", target)["pairing"], "ready")
+        with lock.open() as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            summary = self.post("panel/summary", target)
+            self.assertTrue(summary["external_lock"])
+            self.assertEqual(summary["pairing"], "unverified")
+            with patch.object(web.subprocess, "run", side_effect=AssertionError):
+                self.assertEqual(self.post("ready", target)["pairing"], "unverified")
+        self.assertEqual(self.post("ready", target)["pairing"], "ready")
+        config = directory / "env.sh"
+        config.write_text(config.read_text().replace("old-lima", "replacement"))
+        self.assertEqual(self.post("instances")["instances"][0]["pairing"], "unverified")
+
+    def test_observed_stop_invalidates_readiness_even_without_an_epoch(self):
+        directory = self.deploy("legacy", ready=True)
+        target = {"env": "legacy"}
+        self.assertEqual(self.post("ready", target)["pairing"], "ready")
+        self.script(directory / "asvm-limactl", "echo Stopped")
+        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
+        self.assertEqual(self.post("ready", target)["pairing"], "unverified")
+        self.script(directory / "asvm-limactl", "echo Running")
+        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
+        (directory / "asvm-limactl").unlink()
+        self.assertEqual(self.post("ready", target)["pairing"], "unverified")
+        summary = self.post("panel/summary", target)
+        self.assertEqual((summary["vm"], summary["pairing"]), ("unknown", "unverified"))
+        self.script(directory / "ctl.sh", """echo '{"checks":{"vm":{"status":"stopped"}}}'""")
+        self.post("panel/status", target)
+        self.assertEqual(self.post("instances")["instances"][0]["pairing"], "unverified")
+
+    def test_stop_does_not_wait_for_or_accept_late_readiness(self):
+        self.deploy("first", ready=True)
+        target = {"env": "first"}
+        entered, release = threading.Event(), threading.Event()
+        run = subprocess.run
+
+        def delay_ready(command, **kwargs):
+            result = run(command, **kwargs)
+            if command[1] == "ready":
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return result
+
+        with patch.object(web.subprocess, "run", side_effect=delay_ready), ThreadPoolExecutor(1) as worker:
+            late = worker.submit(self.post, "ready", target)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.post("panel/vm/stop", target, expected=202)
+            finally:
+                release.set()
+            self.assertEqual(late.result(timeout=2), {"pairing": "unverified"})
+        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
+        self.assertEqual(self.post("instances")["instances"][0]["pairing"], "unverified")
+
+    def test_external_restart_during_ready_discards_the_result(self):
+        directory = self.deploy("first", ready=True)
+        target = {"env": "first"}
+        lock = directory / ".vm-lifecycle.lock"
+        lock.write_text("2\n")
+        run = subprocess.run
+
+        def restart(command, **kwargs):
+            result = run(command, **kwargs)
+            if command[1] == "ready":
+                lock.write_text("6\n")
+            return result
+
+        with patch.object(web.subprocess, "run", side_effect=restart):
+            self.assertEqual(self.post("ready", target)["pairing"], "unverified")
+        self.assertEqual(self.post("status", target)["pairing"], "unverified")
+        self.assertEqual(self.post("ready", target)["pairing"], "ready")
+        self.post("panel/vm/start", target, expected=202)
+        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
+
+    def test_revalidate_and_reject_ambiguous_or_unsafe_targets(self):
+        directory = self.deploy("legacy", "original")
+        target = {"env": "legacy"}
+        self.post("panel/operation", target)
+        duplicate = self.deploy("legacy", "duplicate")
+        self.post("panel/vm/start", target, expected=409)
+        alias = duplicate / "env.sh"
+        alias.write_text(alias.read_text().replace('ENV_NAME="legacy"', 'ENV_NAME="alias"'))
+        self.assertEqual(self.post("instances")["instances"], [])
+        (duplicate / "ctl.sh").unlink()
+        (self.root / "linked").symlink_to(directory)
+        self.post("panel/operation", target)
+        directory.chmod(0o777)
+        self.post("panel/status", target, expected=409)
+        directory.chmod(0o700)
+        self.root.chmod(0o777)
+        self.post("ready", target, expected=409)
+        self.root.chmod(0o700)
+        for name in ("env.sh", "ctl.sh", "status-panel.py", "open-claude-browser.sh", "guest-firefox-audit.py"):
+            with self.subTest(name=name):
+                path = directory / name
+                saved = directory / "saved"
+                if path.exists():
+                    path.rename(saved)
+                path.symlink_to("/bin/sh")
+                self.post("panel/status", target, expected=409)
+                path.unlink()
+                if saved.exists():
+                    saved.rename(path)
+        config = directory / "env.sh"
+        original = config.read_text()
+        for extra in ("ENV_NAME=other", f'VALUE="$(touch {self.home}/executed)"', "exec /bin/false"):
+            config.write_text(original + extra + "\n")
+            self.assertEqual(self.post("instances")["instances"], [])
+            self.post("ready", target, expected=409)
+        self.assertFalse((self.home / "executed").exists())
+        config.write_text(original.replace("original", "different"))
+        self.post("panel/status", target, expected=409)
+
+    def test_persisted_unfinished_task_and_active_deployment_block_controls(self):
+        self.server.engine = engine
+        directory = engine._directory("interrupted", create=True)
+        engine._write_progress(directory, engine._progress("interrupted", "running"))
+        saved = self.post("instances")["instances"]
+        self.assertEqual([(row["env"], row["state"], row["deployed"]) for row in saved],
+                         [("interrupted", "action_required", False)])
+        self.server.engine = self.engine
+        self.deploy("review-test")
+        self.deploy("other")
+        ticket = self.post("preview", request_body())["ticket"]
+        self.post("run", {"ticket": ticket, "maintenance": True}, expected=202)
+        self.assertTrue(self.engine.entered.wait(2))
+        rows = self.post("instances")["instances"]
+        self.assertFalse(next(row["deployed"] for row in rows if row["env"] == "review-test"))
+        for path in ("panel/vm/start", "panel/egress", "ready"):
+            self.post(path, {"env": "review-test"}, expected=409)
+        self.post("panel/status", {"env": "other"})
+
+    def test_install_lock_covers_command_line_deploy_and_asynchronous_lifecycle(self):
+        env = "review-test"
+        target = {"env": env}
+        self.deploy(env)
+        ledger = engine._directory(env, create=True)
+        with engine._instance_lock(ledger, create=True) as acquired:
+            self.assertTrue(acquired)
+            self.post("panel/vm/start", target, expected=409)
+        self.post("panel/vm/start", target, expected=202)
+        with engine._instance_lock(ledger, create=True) as acquired:
+            self.assertFalse(acquired)
+        ticket = self.post("preview", request_body())["ticket"]
+        self.post("run", {"ticket": ticket, "maintenance": True}, expected=409)
+        self.server.shutdown()
+        self.server.server_close()
+        with engine._instance_lock(ledger, create=True) as acquired:
+            self.assertTrue(acquired)
+
+    def test_landing_yaml_and_json_import_and_assets_contract(self):
+        body = request_body()
+        del body["landing"]
+        body["landing_import"] = f"proxies:\n  - type: socks5\n    server: 192.0.2.33\n    port: 1080\n    password: {LANDING_VALUE}\n"
+        body["assets"] = {"mihomo": {"path": "/tmp/generated-package", "sha256": "0" * 64}}
+        self.post("preview", body)
+        self.assertEqual(self.engine.calls[-1][1]["landing"]["password"], LANDING_VALUE)
+        self.assertEqual(self.engine.calls[-1][1]["assets"], body["assets"])
+        body["landing_import"] = json.dumps([request_body()["landing"]])
+        self.post("preview", body)
+        self.post("preview", {**body, "assets": {"mihomo": "/tmp/wrong-shape"}}, expected=400)
+        self.post("preview", {**body, "landing_import": "---\ntype: socks5\n---\ntype: http\n"}, expected=400)
+        for bad in ("dialer-proxy", "rules", "tun", "mptcp"):
+            landing = dict(request_body()["landing"], **{bad: "forbidden-secret"})
+            result = self.post("preview", {**request_body(), "landing": landing}, expected=400)
+            self.assertNotIn("forbidden-secret", json.dumps(result))
+        for bad in (body["landing_import"] * 2, "type: &a socks5\nother: *a\n", "type: socks5\ntype: http\n"):
+            self.post("preview", {**body, "landing_import": bad}, expected=400)
+
+
+if __name__ == "__main__":
+    unittest.main()

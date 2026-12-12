@@ -4,7 +4,6 @@ import React, {
   useState,
   useSyncExternalStore,
 } from "react";
-import { createRoot } from "react-dom/client";
 import { Clock, Icon, Rows, State } from "./components.jsx";
 import {
   ExitArea,
@@ -14,25 +13,18 @@ import {
 } from "./Diagnostics.jsx";
 import {
   allCheckIds,
-  askStop,
+  createPanel,
   buildCheckDetails,
-  cancelStop,
   checkScopeText,
-  dismissOperationError,
   gatedGuestIds,
   gatedRuntimeIds,
-  getSnapshot,
   guestIds,
   isolationIds,
   isIssueStatus,
   label,
   labels,
   networkIds,
-  refresh,
-  runFirefoxAudit,
   runtimeIds,
-  startVmOperation,
-  subscribe,
 } from "./panel.js";
 import "./panel.css";
 
@@ -77,7 +69,7 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
         <h2 id="checks-heading">本机与客机检查</h2>
         <div className="check-tools">
           {(expanded !== null || issues.length > 0 || onlyIssues) && (
-            <div className="check-filter" aria-label="检查项筛选">
+            <div className="check-filter segmented" role="group" aria-label="检查项筛选">
               {[
                 [false, "全部"],
                 [true, "异常 / 未知"],
@@ -136,7 +128,7 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
               <div id={"group-" + i} hidden={expanded !== i}>
                 {expanded === i &&
                   displayed.map((id) => {
-                    const d = buildCheckDetails(id);
+                    const d = buildCheckDetails(id, state.local);
                     return (
                       <button
                         key={id}
@@ -169,7 +161,7 @@ function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
     ref.current?.focus({ preventScroll: true });
     ref.current?.scrollIntoView({ block: "start" });
   }, [kind]);
-  const check = allCheckIds.includes(kind) ? buildCheckDetails(kind) : null;
+  const check = allCheckIds.includes(kind) ? buildCheckDetails(kind, state.local) : null;
   const title = check
     ? check.name
     : kind === "firefox"
@@ -201,7 +193,7 @@ function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
             className="secondary"
             disabled={disabled}
             title="查看语言、时区等浏览器配置，跳过公网 STUN 探测"
-            onClick={() => runFirefoxAudit("local")}
+            onClick={() => state.runFirefoxAudit("local")}
           >
             {state.busy === "firefox-local" ? "正在检查配置…" : "仅检查浏览器配置"}
           </button>
@@ -284,7 +276,7 @@ function Lifecycle({ state, cancel, closeConfirm }) {
               )
             )}
           </div>
-          <button onClick={dismissOperationError}>关闭</button>
+          <button onClick={state.dismissOperationError}>关闭</button>
         </div>
       )}
       {confirmingStop && (
@@ -301,7 +293,7 @@ function Lifecycle({ state, cancel, closeConfirm }) {
             <button
               id="confirm-stop"
               className="confirm-stop"
-              onClick={() => startVmOperation("vm_stop")}
+              onClick={() => state.startVmOperation("vm_stop")}
             >
               确认停止
             </button>
@@ -311,9 +303,16 @@ function Lifecycle({ state, cancel, closeConfirm }) {
     </>
   );
 }
-function Dashboard() {
+/** @param {{env?: string, Pairing?: React.ComponentType<{env: string, state: import("./api").PairingState}>}} props */
+export default function Dashboard({ env = "", Pairing }) {
+  const [panel] = useState(() => createPanel(env));
+  const { subscribe, getSnapshot, refresh, askStop, cancelStop } = panel;
+  useEffect(() => {
+    refresh();
+    return panel.dispose;
+  }, [panel]);
   const state = useSyncExternalStore(subscribe, getSnapshot),
-    { local, localError, canControl, confirmingStop } = state;
+    { local, localError, recordError, canControl, confirmingStop } = state;
   const [report, setReport] = useState(null),
     [onlyIssues, setOnlyIssues] = useState(false);
   const opener = useRef(null),
@@ -374,7 +373,7 @@ function Dashboard() {
   );
   return (
     <>
-      <header className="appbar">
+      {!env && <header className="appbar">
         <div className="wrap bar-inner">
           <div className="brand">
             <Icon name="stack" />
@@ -391,7 +390,7 @@ function Dashboard() {
               : "源码预览 · 只读"}
           </span>
         </div>
-      </header>
+      </header>}
       <main className="wrap">
         <div className="page-head">
           <div>
@@ -439,6 +438,7 @@ function Dashboard() {
             </span>
             <button
               id="refresh"
+              aria-busy={state.busy === "refresh"}
               className="quiet"
               disabled={Boolean(
                 state.busy || state.opSubmitting || confirmingStop,
@@ -448,15 +448,15 @@ function Dashboard() {
               <Icon name="refresh" />
               {state.busy === "refresh" ? "正在刷新…" : "刷新状态"}
             </button>
-            {canControl && (local || localError || state.opRunning) && (
+            {canControl && !(recordError && stopped) && (local || localError || state.opRunning) && (
               <button
                 ref={power}
                 id="vm-action"
-                className="power"
+                className={stopped ? "quiet" : "power"}
                 disabled={busy && !confirmingStop}
                 title={stopped ? "随 VM 一并启动反向隧道" : undefined}
                 onClick={() =>
-                  stopped ? startVmOperation("vm_start") : askStop()
+                  stopped ? state.startVmOperation("vm_start") : askStop()
                 }
               >
                 <Icon name="power" />
@@ -469,6 +469,13 @@ function Dashboard() {
             )}
           </div>
         </div>
+        {recordError && (
+          <div className="incident" role="alert">
+            <Icon name="alert" />
+            <strong>部署记录无法读取</strong>
+            <span>仅可查看状态和停机。请从可信备份恢复本实例的 status.json 并核对权限后刷新。</span>
+          </div>
+        )}
         {(localError || state.probeError) && (
           <div className="incident" role="alert">
             <Icon name="alert" />
@@ -487,7 +494,7 @@ function Dashboard() {
             </strong>
             <span>
               {labels[issue][0]} ·{" "}
-              {buildCheckDetails(issue).glance || "未取得完整证据"}
+              {buildCheckDetails(issue, local).glance || "未取得完整证据"}
             </span>
             <button onClick={(e) => open(issue, e.currentTarget)}>
               查看证据
@@ -495,10 +502,13 @@ function Dashboard() {
             </button>
           </div>
         )}
-        <div className="workspace">
-          <ExitArea state={state} disabled={disabled} open={open} />
-          <FirefoxArea state={state} disabled={disabled} open={open} />
-        </div>
+        {!recordError && (!env || local) && <>
+          {Pairing && <Pairing env={env} state={state.pairing} />}
+          <div className="workspace">
+            <ExitArea state={state} disabled={disabled} open={open} />
+            <FirefoxArea state={state} disabled={disabled} open={open} />
+          </div>
+        </>}
         {report && (
           <Report
             kind={report}
@@ -527,5 +537,3 @@ function Dashboard() {
     </>
   );
 }
-createRoot(document.getElementById("root")).render(<Dashboard />);
-refresh();

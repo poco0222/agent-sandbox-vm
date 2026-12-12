@@ -27,6 +27,7 @@ if [ ! -f "$env_file" ]; then
   printf 'Missing required environment config: %s\n' "$env_file" >&2
   exit 1
 fi
+unset LANDING_IP FIRST_HOP_SHA256
 case "$ready_stage" in
   config)
     unset ENV_NAME LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST ORCA_ENV GUEST_USER GUEST_UID \
@@ -68,7 +69,8 @@ guest_user="${GUEST_USER:-}"
 guest_uid="${GUEST_UID:-}"
 host_proxy_port="${HOST_PROXY_PORT:-}"
 vm_tunnel_port="${VM_TUNNEL_PORT:-}"
-vds_ip="${EGRESS_IP:-}"
+vds_ip="${LANDING_IP:-${EGRESS_IP:-}}"
+export FIRST_HOP_SHA256
 egress_tz="${EGRESS_TZ:-}"
 
 label="local.$env_name.proxy-tunnel"
@@ -870,7 +872,10 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import socket
+import stat
+import subprocess
 import sys
 
 vds_ip = sys.argv[1]
@@ -883,23 +888,95 @@ def unavailable(code, text):
         print(f"Host Clash first-hop ({vds_ip}): unavailable ({text})")
     sys.exit(1)
 
-target_addr = ipaddress.ip_address(vds_ip)
-cfg_path = Path.home() / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
+try:
+    target_addr = ipaddress.ip_address(vds_ip)
+except ValueError:
+    vds_ip = "unknown"
+    unavailable("invalid_landing_ip", "invalid landing address")
+expected_hop = os.environ.get("FIRST_HOP_SHA256")
+if expected_hop is not None and re.fullmatch(r"[0-9a-f]{64}", expected_hop) is None:
+    unavailable("invalid_route", "invalid first-hop node binding")
+cfg_path = Path.home().resolve() / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
 
-candidates = [f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock"]
-secret = ""
-if cfg_path.is_file():
-    for raw in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if raw.startswith("external-controller-unix:"):
-            val = raw.split(":", 1)[1].strip().strip("'\"")
-            if val and val not in candidates:
-                candidates.append(val)
-        elif raw.startswith("secret:"):
-            secret = raw.split(":", 1)[1].strip().strip("'\"")
+def controller_config():
+    # Deployed ctl.sh runs without vmsetup. Use the same system YAML parser, including JSON-form configs.
+    if cfg_path.resolve() != cfg_path:
+        raise ValueError
+    try:
+        fd = os.open(cfg_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError
+        limit = 8 * 1024 * 1024
+        raw = file.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError
+    parser = r"""
+source = STDIN.read
+begin
+  abort if Psych.parse_stream(source).children.size > 1
+rescue Psych::SyntaxError => error
+  # Match the macOS Psych flow URL workaround in native/network_merge.rb.
+  raise unless error.problem == "found unexpected ':'"
+  lines = source.lines
+  line = lines.fetch(error.line - 1)
+  start = error.column - 1
+  url = line[start..-1][/\A[a-z][a-z0-9+.-]*:\/\/[^\s,\[\]{}]+/i]
+  raise unless url
+  line[start, url.length] = "'#{url.gsub("'", "''")}'"
+  source = lines.join
+  retry
+end
+config = YAML.safe_load(source, permitted_classes: [Date, Time, Symbol], aliases: true)
+abort unless config.is_a?(Hash)
+print JSON.generate(config.slice("external-controller-unix", "secret"))
+"""
+    result = subprocess.run(["/usr/bin/ruby", "-ryaml", "-rdate", "-rjson", "-e", parser],
+                            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=5,
+                            env={"HOME": "/", "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"})
+    return json.loads(result.stdout)
 
-sock_path = next((p for p in candidates if os.path.exists(p)), None)
-if not sock_path:
-    unavailable("no_socket", "control socket not found")
+def service_placeholder(path):
+    # Verge service mode leaves only this exact macOS per-user placeholder absent. Ignore TMPDIR.
+    if path.name != "verge-mihomo.sock":
+        return False
+    temp = Path(subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True, timeout=2,
+                                       stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}).strip())
+    if not temp.is_absolute() or path.parent not in (temp, temp.resolve()):
+        return False
+    info = temp.lstat()
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
+try:
+    config = controller_config()
+    secret = config.get("secret") or ""
+    if not isinstance(secret, str) or len(secret) > 4096 or not secret.isascii() or (secret and not secret.isprintable()):
+        raise ValueError
+    default = f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock"
+    sock_path = config.get("external-controller-unix", default)
+    if (not isinstance(sock_path, str) or re.search(r"[\x00-\x1f\x7f]", sock_path)
+            or not Path(sock_path).is_absolute() or ".." in Path(sock_path).parts):
+        raise ValueError
+    sock_path = Path(sock_path)
+    try:
+        socket_info = sock_path.lstat()
+    except FileNotFoundError:
+        if sock_path == Path(default) or not service_placeholder(sock_path):
+            raise
+        sock_path = Path(default)
+        socket_info = sock_path.lstat()
+    if not stat.S_ISSOCK(socket_info.st_mode) or socket_info.st_uid not in (0, os.getuid()) or socket_info.st_nlink != 1:
+        raise ValueError
+    for parent in sock_path.parents:
+        entry = parent.lstat()
+        if entry.st_uid not in (0, os.getuid()) or (stat.S_ISLNK(entry.st_mode) and entry.st_uid != 0):
+            raise ValueError
+except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+    unavailable("no_socket", "control socket or configuration unavailable")
 
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path):
@@ -908,7 +985,13 @@ class UnixHTTP(http.client.HTTPConnection):
     def connect(self):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(self.timeout)
-        s.connect(self._path)
+        try:
+            s.connect(os.fspath(self._path))
+            if not os.path.samestat(socket_info, self._path.lstat()):
+                raise OSError
+        except OSError:
+            s.close()
+            raise
         self.sock = s
 
 headers = {"Authorization": f"Bearer {secret}"} if secret else {}
@@ -937,7 +1020,9 @@ try:
         or not isinstance(proxies_resp, dict)
         or not isinstance(proxies_resp.get("proxies"), dict)
         or not isinstance(conns_resp, dict)
-        or not isinstance(conns_resp.get("connections"), list)
+        or "connections" not in conns_resp
+        or not (isinstance(conns_resp["connections"], list)
+                or (expected_hop is not None and conns_resp["connections"] is None))
     ):
         raise RuntimeError("malformed Clash API response")
     raw_mode = cfg_resp.get("mode")
@@ -946,9 +1031,9 @@ try:
     mode = raw_mode.strip().lower()
     rules = rules_resp["rules"]
     proxies = proxies_resp["proxies"]
-    conns = conns_resp["connections"]
-except Exception as err:
-    unavailable("controller_unavailable", str(err))
+    conns = conns_resp["connections"] or []
+except Exception:
+    unavailable("controller_unavailable", "control request failed")
 
 DOMAIN_ONLY_RULES = {
     "DOMAIN", "DOMAINSUFFIX", "DOMAINKEYWORD",
@@ -956,6 +1041,10 @@ DOMAIN_ONLY_RULES = {
 }
 FORBIDDEN_PROXY_TYPES = {"DIRECT", "REJECT", "REJECTDROP", "COMPATIBLE", "PASS"}
 GROUP_PROXY_TYPES = {"SELECTOR", "URLTEST", "FALLBACK", "LOADBALANCE", "RELAY"}
+CONCRETE_PROXY_TYPES = {
+    "SHADOWSOCKS", "SHADOWSOCKSR", "VMESS", "VLESS", "TROJAN", "HYSTERIA", "HYSTERIA2",
+    "TUIC", "SOCKS5", "HTTP", "SNELL", "SSH", "MIERU", "ANYTLS", "WIREGUARD",
+}
 is_non_lan_ip = not (
     target_addr.is_private
     or target_addr.is_loopback
@@ -1057,6 +1146,10 @@ def resolve_chain(name):
         return chain, None
     return chain, "proxy resolution exceeded max depth"
 
+def matches_binding(name, proxy_type):
+    return (proxy_type.strip().upper().replace("-", "") in CONCRETE_PROXY_TYPES
+            and sha256(name.encode("utf-8", errors="surrogatepass")).hexdigest() == expected_hop)
+
 ok = True
 reasons = []
 if mode != "rule":
@@ -1094,6 +1187,9 @@ else:
     if resolve_err:
         ok = False
         reasons.append(resolve_err)
+    elif expected_hop is not None and not matches_binding(*chain[-1]):
+        ok = False
+        reasons.append("Clash first-hop rule differs from the bound node")
 
 rules_ok = ok
 vds_conns = []
@@ -1114,7 +1210,7 @@ if malformed_conns:
     reasons.append(f"{malformed_conns} malformed connection entry(s)")
 
 chain_counts = Counter()
-forbidden_count = unknown_count = mismatch_count = 0
+forbidden_count = unknown_count = mismatch_count = binding_mismatch = 0
 if not vds_conns:
     conn_desc = "none (live chain unknown)"
 else:
@@ -1134,6 +1230,8 @@ else:
                 forbidden_count += 1
             elif "unknown" in statuses:
                 unknown_count += 1
+            elif expected_hop is not None and not matches_binding(ordered[-1], proxies[ordered[-1]]["type"]):
+                binding_mismatch += 1
         if expected_entry and (not ordered or ordered[0] != expected_entry):
             mismatch_count += 1
     summary = ", ".join(f"{cnt}/{len(vds_conns)} via {lbl}" for lbl, cnt in chain_counts.most_common())
@@ -1147,6 +1245,9 @@ else:
     if mismatch_count > 0:
         ok = False
         reasons.append(f"{mismatch_count} connection(s) entry != {expected_entry}")
+    if binding_mismatch > 0:
+        ok = False
+        reasons.append(f"{binding_mismatch} connection(s) differ from the bound first-hop node")
 
 if records:
     def fingerprint(value):
@@ -1158,7 +1259,7 @@ if records:
         return "".join(char for char in value if char.isprintable())[:90]
 
     live_status = "not_run"
-    if forbidden_count or mismatch_count:
+    if forbidden_count or mismatch_count or binding_mismatch:
         live_status = "fail"
     elif malformed_conns or unknown_count:
         live_status = "unknown"
@@ -1209,6 +1310,14 @@ try:
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=5 if format == "records" else None)
     response = json.loads(result.stdout)
+    error = response.get("error") if isinstance(response, dict) else None
+    missing = (f"Unknown Orca server in --environment {environment}: "
+               f"no paired Orca server is named or has id {environment}.")
+    if (result.returncode > 0 and isinstance(error, dict) and response.get("ok") is False
+            and response.get("result") is None and error.get("code") == "invalid_argument"
+            and error.get("message") == missing):
+        print("check\torca\tfail\tunpaired\t" if format == "records" else "unpaired")
+        sys.exit(1)
     runtime = response["result"]["runtime"]
     state = runtime["state"]
     connection = runtime["connectionState"]
@@ -1597,7 +1706,12 @@ case "$ready_stage" in
     host_proxy_status
     agent_status "$label" tunnel_agent
     orca_status
-    clash_first_hop_status
+    (
+      . "$env_file" >&2
+      vds_ip="${LANDING_IP:-$EGRESS_IP}"
+      export FIRST_HOP_SHA256
+      clash_first_hop_status
+    )
     exit
     ;;
   guest)

@@ -1,33 +1,13 @@
-const nonce = document.currentScript.nonce;
-const panelModeMeta = document.querySelector('meta[name="panel-mode"]')?.getAttribute("content") || "readonly";
-const WRITE_STORAGE_KEY = "sandbox_panel_write_token";
-let writeCredential = "";
-(() => {
-  const rawHash = location.hash.startsWith("#") ? location.hash.slice(1) : "";
-  if (rawHash) {
-    const params = new URLSearchParams(rawHash);
-    const fromHash = params.get("write") || "";
-    if (fromHash) {
-      writeCredential = fromHash;
-      try { sessionStorage.setItem(WRITE_STORAGE_KEY, fromHash); } catch {}
-      try { history.replaceState(null, "", location.pathname + location.search); } catch {}
-      return;
-    }
-  }
-  try {
-    writeCredential = sessionStorage.getItem(WRITE_STORAGE_KEY) || "";
-  } catch {
-    writeCredential = "";
-  }
-})();
+import { summaryPairing, api, forgetToken, instances, mode, panelRequest, writeToken } from "./api.ts";
 
 const badgeText = {
   pass: "通过", fail: "未通过", unknown: "未知", not_run: "未检测",
   info: "状态", stopped: "已停止", warn: "待重测"
 };
 const text = {
+  isolation_unverified: "网络隔离未通过或无法确认，已暂停自动出口检测和 Firefox 公网探测。请核对隔离规则后重测。",
   Running: "运行中", Stopped: "已停止", Broken: "异常", running: "运行中", unloaded: "未加载", "not running": "未运行",
-  unavailable: "数据不可用", reachable: "端口可达", unreachable: "端口不可达",
+  unpaired: "未配对", unavailable: "数据不可用", reachable: "端口可达", unreachable: "端口不可达",
   listening: "正在监听", not_listening: "未监听", active: "运行中", inactive: "未启动",
   failed: "服务失败", activating: "启动中", deactivating: "停止中", reloading: "重新加载中",
   disabled: "已关闭", masked: "已屏蔽", static: "静态", loaded: "已加载", "not-found": "未安装", not_found: "未安装",
@@ -76,11 +56,11 @@ const text = {
   reputation_degraded: "原站信誉源暂不可用",
   reputation_no_score: "原站数据不足，暂无评分",
   webrtc_local_only: "仅本地模式未测公网 STUN",
-  webrtc_stun_timeout: "WebRTC STUN 超时（可能已被防火墙阻断 UDP）",
-  webrtc_stun_error: "WebRTC STUN 探测出错（可能已被防火墙阻断 UDP）",
-  stun_timeout: "WebRTC STUN 超时（可能已被防火墙阻断 UDP）",
-  stun_timeout_with_local_ip: "WebRTC STUN 超时（已观测到本地 IP，公网 STUN 未完成）",
-  complete_udp_blocked: "出站 UDP 已阻断（STUN 无回包，未观测到 IP 暴露）",
+  webrtc_stun_timeout: "WebRTC STUN 超时，无法确认",
+  webrtc_stun_error: "WebRTC STUN 探测出错，无法确认",
+  stun_timeout: "WebRTC STUN 超时，无法确认",
+  stun_timeout_with_local_ip: "发现 IP 候选，STUN 未完成",
+  complete_udp_blocked: "旧版样本无法确认 UDP 阻断，请重测",
   browser_script_unavailable: "无法读取浏览器脚本时区（证据不完整）",
   stale_due_to_lifecycle: "采样期间 VM 状态已变化，结果已丢弃",
   stale_snapshot: "状态采样期间发生 VM 启停，尚未取得最新状态，请点击「刷新状态」",
@@ -202,27 +182,6 @@ const gatedGuestIds = [
   "systemd_hardening", "claude_env_hygiene", "mount_boundary"
 ];
 
-let local = null;
-let lastSample = null;
-let openingEgress = true;
-let sampleExpiryTimer;
-let firefoxAudit = null;
-let busy = "";
-let localError = "";
-let probeError = "";
-let panelGeneration = null;
-let activeOperation = null;
-let externalLock = false;
-let externalLockSeenAt = 0;
-let opSubmitting = false;
-let confirmingStop = false;
-let opError = null;
-let opPollTimer = null;
-let opTickTimer = null;
-let opPollFailures = 0;
-let opFloorElapsed = 0;
-let pendingRefreshAfterOp = false;
-let pendingPreserveProbeError = false;
 function label(value) {
   if (value === undefined || value === null || value === "") return "—";
   return Object.hasOwn(text, value) ? text[value] : String(value);
@@ -231,18 +190,6 @@ function time(value) {
   if (!value) return "—";
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toLocaleString("zh-CN", {hour12: false});
-}
-function isServerWritable() {
-  if (local?.panel && typeof local.panel.writable === "boolean") {
-    return local.panel.writable;
-  }
-  return panelModeMeta === "control";
-}
-function canControlVm() {
-  return isServerWritable() && Boolean(writeCredential);
-}
-function isOpRunning() {
-  return Boolean(activeOperation?.state === "running" || externalLock);
 }
 function safeStr(value) {
   if (value === undefined || value === null || value === "") return "";
@@ -398,7 +345,7 @@ function checkValueText(id, check) {
   return label(raw);
 }
 
-function buildCheckDetails(id) {
+function buildCheckDetails(id, local) {
   const [name, source, expected] = labels[id];
   const check = local?.checks?.[id] || {status: "unknown"};
   let evidence = checkValueText(id, check);
@@ -522,37 +469,24 @@ function checkScopeText(id) {
 
 function routeContext(snapshot) {
   const checks = snapshot.checks || {};
-  const ids = ["vm", "vm_agent", ...networkIds.filter(id => id !== "clash_connections"), "dns_isolation", "ipv6_isolation"];
+  const ids = ["vm", "vm_agent", ...networkIds.filter(id => id !== "clash_connections"), "dns_isolation", "ipv6_isolation", "guest_tz"];
   const active = checks.clash_connections;
+  const blocker = ids.find(id => checks[id]?.status !== "pass") ||
+    (active?.status === "pass" || (active?.status === "not_run" && active.value === 0) ? null : "clash_connections");
   return {
     basis: JSON.stringify(ids.map(id => {
       const {status, value, pid, fingerprint} = checks[id] || {};
       return [status, value, pid, fingerprint];
     })),
     observed: active?.fingerprint,
-    known: checks.vm?.status === "pass" && ["pass", "not_run"].includes(active?.status) &&
-      networkIds.filter(id => id !== "clash_connections").every(id => checks[id] && checks[id].status !== "unknown")
+    blocker, known: !blocker
   };
-}
-function currentOpElapsed() {
-  if (activeOperation) {
-    const startedMs = activeOperation.started_at ? Date.parse(activeOperation.started_at) : NaN;
-    const wall = Number.isFinite(startedMs) ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000)) : 0;
-    const server = typeof activeOperation.elapsed_sec === "number" ? Math.max(0, Math.floor(activeOperation.elapsed_sec)) : 0;
-    opFloorElapsed = Math.max(opFloorElapsed, server);
-    return Math.max(opFloorElapsed, wall);
-  }
-  if (externalLock) {
-    if (!externalLockSeenAt) externalLockSeenAt = Date.now();
-    return Math.max(0, Math.floor((Date.now() - externalLockSeenAt) / 1000));
-  }
-  return 0;
 }
 function formatEgressRegion(meta) {
   if (!meta || typeof meta !== "object") return "";
   return [meta.country, meta.region, meta.city].filter(v => typeof v === "string" && v.trim()).join(" · ");
 }
-function computeTriTimezoneStatus(sample) {
+function computeTriTimezoneStatus(sample, local) {
   const expectedTz = sample.expected?.timezone;
   const actualTz = sample.actual?.timezone;
   const guestCheck = local?.checks?.guest_tz;
@@ -659,448 +593,647 @@ function egressTitle(sample) {
 }
 
 
-const listeners = new Set();
-let snapshot;
-function render() {
-  snapshot = {local, lastSample, firefoxAudit, busy, localError, probeError, opError,
-    activeOperation, externalLock, opSubmitting, confirmingStop, elapsed: currentOpElapsed(),
-    writable: isServerWritable(), canControl: canControlVm(), opRunning: isOpRunning()};
-  for (const listener of listeners) listener();
-}
-render();
-
-export function subscribe(listener) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-export function getSnapshot() { return snapshot; }
-
-export function askStop() {
-  if (!canControlVm() || isOpRunning() || opSubmitting || busy) return;
-  confirmingStop = true;
-  render();
-}
-export function cancelStop() { confirmingStop = false; render(); }
-export function dismissOperationError() { opError = null; render(); }
-async function request(path, extraHeaders = {}) {
-  const response = await fetch(path, {
-    method: "POST",
-    headers: {"X-Panel-Nonce": nonce, ...extraHeaders}
-  });
-  let data = null;
-  try {
-    data = await response.json();
-  } catch {
-    throw Object.assign(new Error("collector_unavailable"), {status: response.status, payload: null});
-  }
-  if (!response.ok) {
-    throw Object.assign(new Error(data?.error || "collector_unavailable"), {status: response.status, payload: data});
-  }
-  return data;
-}
-
-function updateGeneration(nextGen) {
-  if (typeof nextGen !== "number" || !Number.isFinite(nextGen)) return false;
-  if (panelGeneration === null) {
-    panelGeneration = nextGen;
-    return false;
-  }
-  if (nextGen <= panelGeneration) return false;
-  panelGeneration = nextGen;
-  if (lastSample) lastSample.stale = true;
-  if (firefoxAudit) firefoxAudit.stale = true;
-  return true;
-}
-
-function handleOperationInProgress(payload) {
-  updateGeneration(payload?.generation);
-  if (payload?.stale === true) {
-    if (lastSample) lastSample.stale = true;
-    if (firefoxAudit) firefoxAudit.stale = true;
-  }
-  const opRunningNow = Boolean(payload?.operation?.state === "running" || payload?.external_lock);
-  if (opRunningNow) {
-    probeError = "operation_in_progress";
-    activeOperation = payload?.operation || activeOperation;
-    externalLock = Boolean(payload?.external_lock);
-    if (externalLock && !externalLockSeenAt) externalLockSeenAt = Date.now();
-    startOpMonitoring();
-  } else if (payload?.stale === true) {
-    probeError = "stale_due_to_lifecycle";
-    pendingRefreshAfterOp = true;
-    pendingPreserveProbeError = true;
-  } else {
-    probeError = "operation_in_progress";
-    pendingRefreshAfterOp = true;
-  }
-}
-
-function stopOpTimers() {
-  if (opPollTimer) {
-    clearTimeout(opPollTimer);
-    opPollTimer = null;
-  }
-  if (opTickTimer) {
-    clearInterval(opTickTimer);
-    opTickTimer = null;
-  }
-}
-
-function startOpMonitoring() {
-  if (!opTickTimer) {
-    opTickTimer = setInterval(() => {
-      if (isOpRunning()) render();
-    }, 1000);
-  }
-  if (!opPollTimer) {
-    opPollTimer = setTimeout(pollOperation, 1500);
-  }
-}
-
-async function pollOperation() {
-  opPollTimer = null;
-  if (!isOpRunning()) {
-    stopOpTimers();
-    return;
-  }
-  try {
-    const data = await request("/api/operation");
-    opPollFailures = 0;
-    updateGeneration(data.generation);
-    const op = data.operation || null;
-    const ext = Boolean(data.external_lock);
-    if (op?.state === "running" || ext) {
-      activeOperation = op;
-      externalLock = ext;
-      if (ext && !externalLockSeenAt) externalLockSeenAt = Date.now();
-      render();
-      opPollTimer = setTimeout(pollOperation, 1500);
-      return;
-    }
-
-    stopOpTimers();
-    activeOperation = null;
-    externalLock = false;
-    externalLockSeenAt = 0;
-    opFloorElapsed = 0;
-    if (lastSample) lastSample.stale = true;
-    if (firefoxAudit) firefoxAudit.stale = true;
-    if (op && op.state === "failed") {
-      opError = {
-        code: op.error || (op.action === "vm_stop" ? "stop_failed" : "start_failed"),
-        action: op.action,
-        finished_at: op.finished_at
-      };
-    } else if (op && op.state === "succeeded") {
-      opError = null;
-    }
-    await refresh({forceAfterOp: true});
-  } catch {
-    opPollFailures += 1;
-    if (opPollFailures < 5 && isOpRunning()) {
-      opPollTimer = setTimeout(pollOperation, 2000);
-      return;
-    }
-    stopOpTimers();
-    const failedAction = activeOperation?.action || "vm_start";
-    activeOperation = null;
-    externalLock = false;
-    externalLockSeenAt = 0;
-    opFloorElapsed = 0;
-    opError = {code: "op_poll_lost", action: failedAction};
-    render();
-  }
-}
-
-async function startVmOperation(action) {
-  if (!canControlVm() || isOpRunning() || busy || opSubmitting) return;
-  confirmingStop = false;
-  opError = null;
-  probeError = "";
-  opSubmitting = true;
-  render();
-
-  const endpoint = action === "vm_stop" ? "/api/vm/stop" : "/api/vm/start";
-  try {
-    const data = await request(endpoint, {"X-Panel-Write-Token": writeCredential});
-    updateGeneration(data.generation);
-    if (data.operation?.state === "running" || data.external_lock) {
-      activeOperation = data.operation || null;
-      externalLock = Boolean(data.external_lock);
-      externalLockSeenAt = externalLock ? Date.now() : 0;
-      opFloorElapsed = 0;
-      opPollFailures = 0;
-      startOpMonitoring();
-    } else {
-      if (lastSample) lastSample.stale = true;
-      if (firefoxAudit) firefoxAudit.stale = true;
-      if (data.operation?.state === "failed") {
-        opError = {code: data.operation.error || (action === "vm_stop" ? "stop_failed" : "start_failed"), action};
-      }
-      await refresh({forceAfterOp: true});
-    }
-  } catch (error) {
-    const payload = error.payload;
-    if (error.status === 409 && payload?.error === "operation_in_progress") {
-      updateGeneration(payload.generation);
-      if (payload?.operation?.state === "running" || payload?.external_lock) {
-        activeOperation = payload.operation || null;
-        externalLock = Boolean(payload.external_lock);
-        externalLockSeenAt = externalLock ? Date.now() : 0;
-        opFloorElapsed = 0;
-        opPollFailures = 0;
-        startOpMonitoring();
-      } else {
-        pendingRefreshAfterOp = true;
-      }
-    } else {
-      if (payload?.error === "write_forbidden") {
-        writeCredential = "";
-        try { sessionStorage.removeItem(WRITE_STORAGE_KEY); } catch {}
-      }
-      const code = Object.hasOwn(text, error.message)
-        ? error.message
-        : (action === "vm_stop" ? "stop_failed" : "start_failed");
-      opError = {code, action};
-    }
-  } finally {
-    opSubmitting = false;
-    render();
-    if (pendingRefreshAfterOp && !busy) {
-      pendingRefreshAfterOp = false;
-      const preserve = pendingPreserveProbeError;
-      pendingPreserveProbeError = false;
-      refresh({forceAfterOp: true, preserveProbeError: preserve});
-    }
-  }
-}
-
-async function refresh({forceAfterOp = false, staleRetries = 0, preserveProbeError = false} = {}) {
-  if (busy) {
-    if (forceAfterOp) {
-      pendingRefreshAfterOp = true;
-      if (preserveProbeError) pendingPreserveProbeError = true;
-    }
-    return;
-  }
-  const prevGen = panelGeneration;
-  let retryStaleCount = null;
-  busy = "refresh";
-  if (!local) localError = "";
-  if (!preserveProbeError) probeError = "";
-  render();
-  try {
-    const next = await request("/api/status");
-    const sampleGen = next.panel?.generation;
-    const curGen = next.panel?.current_generation ?? sampleGen;
-    const isStale = next.stale === true ||
-      (typeof sampleGen === "number" && prevGen !== null && sampleGen < prevGen) ||
-      (typeof sampleGen === "number" && panelGeneration !== null && sampleGen < panelGeneration);
-
-    updateGeneration(curGen);
-
-    if (next.operation?.state === "running" || next.external_lock) {
-      activeOperation = next.operation || null;
-      externalLock = Boolean(next.external_lock);
-      if (externalLock && !externalLockSeenAt) externalLockSeenAt = Date.now();
-      confirmingStop = false;
-      opPollFailures = 0;
-      startOpMonitoring();
-    }
-
-    if (isStale) {
-      if (lastSample) lastSample.stale = true;
-      if (firefoxAudit) firefoxAudit.stale = true;
-      if (!isOpRunning()) {
-        if (staleRetries < 2) {
-          retryStaleCount = staleRetries + 1;
-        } else {
-          localError = "stale_snapshot";
-        }
-      }
-    } else {
-      const current = routeContext(next);
-      if (!lastSample && next.last_egress) {
-        lastSample = {...next.last_egress, context: current, stale: true};
-      }
-      if (lastSample) {
-        const previous = lastSample.context;
-        if (!current.known || current.basis !== previous.basis ||
-            (current.observed && previous.observed && current.observed !== previous.observed)) {
-          lastSample.stale = true;
-        } else if (current.observed) {
-          previous.observed = current.observed;
-        }
-      }
-      if (firefoxAudit) {
-        const nextVmPass = next.checks?.vm?.status === "pass";
-        const nextBrowserActive = next.checks?.browser?.value === "active";
-        const nextInv = next.checks?.browser?.invocation_id || null;
-        const prevInv = firefoxAudit.invocation_id || null;
-        const sessionChanged = firefoxAudit.temporary_session
-          ? next.checks?.browser?.value !== "inactive"
-          : !nextBrowserActive || (prevInv && nextInv !== prevInv);
-        if (!nextVmPass || sessionChanged) {
-          firefoxAudit.stale = true;
-        }
-      }
-      local = next;
-      localError = "";
-      if (next.checks?.vm?.status === "stopped") confirmingStop = false;
-    }
-  } catch (error) {
-    localError = Object.hasOwn(text, error.message) ? error.message : "collector_unavailable";
-    if (lastSample) lastSample.stale = true;
-    if (firefoxAudit) firefoxAudit.stale = true;
-  } finally {
-    busy = "";
-    render();
-    if (pendingRefreshAfterOp) {
-      pendingRefreshAfterOp = false;
-      const preserve = pendingPreserveProbeError;
-      pendingPreserveProbeError = false;
-      refresh({forceAfterOp: true, preserveProbeError: preserve});
-    } else if (retryStaleCount !== null) {
-      refresh({staleRetries: retryStaleCount, preserveProbeError});
-    } else if (openingEgress && !localError && local && !isOpRunning()) {
-      openingEgress = false;
-      if (canControlVm() && local.panel?.auto_egress && local.checks?.vm?.status === "pass") probe();
-    }
-  }
-}
-
-async function probe() {
-  if (busy || opSubmitting || isOpRunning() || localError || local?.checks?.vm?.status !== "pass") return;
-  const startGen = panelGeneration;
-  busy = "probe";
-  probeError = "";
-  render();
-  try {
-    const result = await request("/api/egress", canControlVm() ? {"X-Panel-Write-Token": writeCredential} : {});
-    if (typeof result.generation === "number" && startGen !== null && result.generation !== startGen) {
-      updateGeneration(result.generation);
-      return;
-    }
-    if (startGen !== null && panelGeneration !== startGen) return;
-    if (typeof result.generation === "number") updateGeneration(result.generation);
-    lastSample = result;
-    lastSample.context = routeContext(local);
-    clearTimeout(sampleExpiryTimer);
-    sampleExpiryTimer = setTimeout(render, 300001);
-    if (result.history_saved === false) probeError = "检测完成，上次检测结果未能保存";
-  } catch (error) {
-    if (error.status === 409 && error.payload?.error === "operation_in_progress") {
-      handleOperationInProgress(error.payload);
-    } else if (startGen !== null && panelGeneration !== startGen) {
-      return;
-    } else if (error.message === "busy") {
-      probeError = "busy";
-    } else {
-      lastSample = {
-        status: "unknown",
-        checked_at: new Date().toISOString(),
-        context: routeContext(local),
-        reason: Object.hasOwn(text, error.message) ? error.message : "collector_unavailable"
-      };
-    }
-  } finally {
-    busy = "";
-    render();
-    if (pendingRefreshAfterOp) {
-      pendingRefreshAfterOp = false;
-      const preserve = pendingPreserveProbeError;
-      pendingPreserveProbeError = false;
-      refresh({forceAfterOp: true, preserveProbeError: preserve});
-    }
-  }
-}
-
-async function runFirefoxAudit(mode) {
-  if (busy || opSubmitting || isOpRunning() || localError || local?.checks?.vm?.status !== "pass") return;
-  const startGen = panelGeneration;
-  const startInv = local?.checks?.browser?.invocation_id || null;
-  busy = mode === "stun" ? "firefox-stun" : "firefox-local";
-  probeError = "";
-  render();
-  const endpoint = mode === "stun" ? "/api/firefox-audit-stun" : "/api/firefox-audit";
-  try {
-    const result = await request(endpoint, canControlVm() ? {"X-Panel-Write-Token": writeCredential} : {});
-    if (typeof result.generation === "number" && startGen !== null && result.generation !== startGen) {
-      updateGeneration(result.generation);
-      return;
-    }
-    if (startGen !== null && panelGeneration !== startGen) return;
-    if (typeof result.generation === "number") updateGeneration(result.generation);
-    if (local?.checks) {
-      if (result.status === "ok" && !result.temporary_session) {
-        local.checks.browser = {
-          ...(local.checks.browser || {}),
-          status: "info",
-          value: "active",
-          ...(result.invocation_id ? {invocation_id: result.invocation_id} : {})
-        };
-      } else if (result.temporary_session || (result.status === "not_run" && result.reason === "browser_not_running")) {
-        const nextBrowser = {...(local.checks.browser || {}), status: "info", value: "inactive"};
-        delete nextBrowser.invocation_id;
-        local.checks.browser = nextBrowser;
-      }
-    }
-    firefoxAudit = {
-      ...result,
-      mode: result.mode || mode,
-      checked_at: result.checked_at || new Date().toISOString(),
-      invocation_id: result.invocation_id || startInv,
-      stale: false
-    };
-  } catch (error) {
-    if (error.status === 409 && error.payload?.error === "operation_in_progress") {
-      handleOperationInProgress(error.payload);
-    } else if (startGen !== null && panelGeneration !== startGen) {
-      return;
-    } else if (error.message === "busy") {
-      probeError = "busy";
-    } else {
-      firefoxAudit = {
-        status: "error",
-        mode,
-        checked_at: new Date().toISOString(),
-        reason: Object.hasOwn(text, error.message) ? error.message : "audit_failed"
-      };
-    }
-  } finally {
-    busy = "";
-    render();
-    if (pendingRefreshAfterOp) {
-      pendingRefreshAfterOp = false;
-      const preserve = pendingPreserveProbeError;
-      pendingPreserveProbeError = false;
-      refresh({forceAfterOp: true, preserveProbeError: preserve});
-    }
-  }
-}
-
-
-export async function setAutoEgress(enabled) {
-  if (!local || !canControlVm() || busy || opSubmitting || isOpRunning()) return;
-  busy = "preference";
-  probeError = "";
-  render();
-  try {
-    const data = await request("/api/egress/auto/" + (enabled ? "on" : "off"), {"X-Panel-Write-Token": writeCredential});
-    local.panel.auto_egress = data.auto_egress;
-  } catch {
-    probeError = "preference_failed";
-  } finally {
-    busy = "";
-    render();
-  }
-}
-
 export {
-  refresh, probe, startVmOperation, runFirefoxAudit, label, time, egressTitle,
+  label, time, egressTitle,
   badgeText, labels, signalLabels, envCheckMeta, runtimeIds, networkIds, guestIds,
   allCheckIds, gatedRuntimeIds, gatedGuestIds, isolationIds, isIssueStatus,
   buildCheckDetails, checkScopeText, computeTriTimezoneStatus, formatEgressRegion,
   extractAuditSignals, extractEnvChecksMap, normalizeSignalStatus, signalBadgeInfo,
   normalizeEnvStatus, envBadgeInfo, formatRawSignalValue, bandLabel, incompleteReasonText
 };
+
+// Each mounted detail owns its samples, operation monitor and requests.
+export function createPanel(env) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  async function request(path, write = false) {
+    const data = await panelRequest(path, env, signal, write);
+    signal.throwIfAborted();
+    return data;
+  }
+
+  let pairingRequest;
+  let pairingTimer;
+  let pairingLoaded = false;
+  let instance;
+  let checking = false;
+  let pairingError = "";
+  let local = null;
+  let recordError = false;
+  let controlBlocked = false;
+  let lastSample = null;
+  let openingEgress = true;
+  let sampleExpiryTimer;
+  let firefoxAudit = null;
+  let busy = "";
+  let localError = "";
+  let probeError = "";
+  let panelGeneration = null;
+  let activeOperation = null;
+  let externalLock = false;
+  let externalLockSeenAt = 0;
+  let opSubmitting = false;
+  let confirmingStop = false;
+  let opError = null;
+  let opPollTimer = null;
+  let opTickTimer = null;
+  let opPollFailures = 0;
+  let opFloorElapsed = 0;
+  let pendingRefreshAfterOp = false;
+  let pendingPreserveProbeError = false;
+  function isServerWritable() {
+    if (mode !== "console" && mode !== "control") return false;
+    if (local?.panel && typeof local.panel.writable === "boolean") {
+      return local.panel.writable;
+    }
+    return true;
+  }
+  function canControlVm() {
+    return !controlBlocked && isServerWritable() && Boolean(writeToken);
+  }
+  function isOpRunning() {
+    return Boolean(activeOperation?.state === "running" || externalLock);
+  }
+  function currentOpElapsed() {
+    if (activeOperation) {
+      const startedMs = activeOperation.started_at ? Date.parse(activeOperation.started_at) : NaN;
+      const wall = Number.isFinite(startedMs) ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000)) : 0;
+      const server = typeof activeOperation.elapsed_sec === "number" ? Math.max(0, Math.floor(activeOperation.elapsed_sec)) : 0;
+      opFloorElapsed = Math.max(opFloorElapsed, server);
+      return Math.max(opFloorElapsed, wall);
+    }
+    if (externalLock) {
+      if (!externalLockSeenAt) externalLockSeenAt = Date.now();
+      return Math.max(0, Math.floor((Date.now() - externalLockSeenAt) / 1000));
+    }
+    return 0;
+  }
+  const listeners = new Set();
+  let snapshot;
+  function render() {
+    if (signal.aborted) return;
+    const pairing = {item: instance, checking, error: pairingError, canVerify: canVerifyPairing(), verify: verifyPairing};
+    const blocker = !recordError && local?.checks?.vm?.status === "pass" && routeContext(local).blocker;
+    snapshot = {pairing, probe, setAutoEgress, runFirefoxAudit, startVmOperation, dismissOperationError,
+      local, recordError, lastSample, firefoxAudit, busy, localError, probeError, opError,
+      isolationWarning: Boolean(blocker), isolationReason: blocker ? labels[blocker][0] : "",
+      activeOperation, externalLock, opSubmitting, confirmingStop, elapsed: currentOpElapsed(),
+      writable: isServerWritable(), canControl: canControlVm(), opRunning: isOpRunning()};
+    for (const listener of listeners) listener();
+  }
+  render();
+
+  function subscribe(listener) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+  function getSnapshot() { return snapshot; }
+
+  function canVerifyPairing() {
+    return Boolean(!recordError && pairingLoaded && instance?.deployed && instance.state !== "running" && !confirmingStop &&
+      !opSubmitting && !isOpRunning() && !localError && local?.checks?.vm?.status === "pass" &&
+      (panelGeneration === null || local.panel?.generation === panelGeneration));
+  }
+
+  function invalidatePairing() {
+    pairingRequest?.abort();
+    pairingRequest = undefined;
+    pairingLoaded = false;
+    clearTimeout(pairingTimer);
+    checking = false;
+    pairingError = "";
+    if (instance) instance = {...instance, pairing: "unverified", checked_at:undefined, expired:false};
+  }
+
+  // The operation endpoint checks the local lifecycle lock and generation without SSH or egress.
+  async function sameLifecycle(scope) {
+    const data = await api("panel/operation", {env}, scope);
+    if (scope.aborted) return false;
+    if (data.operation?.state === "running" || data.external_lock) {
+      activeOperation = data.operation;
+      externalLock = Boolean(data.external_lock);
+      confirmingStop = false;
+      startOpMonitoring();
+      render();
+      return false;
+    }
+    if (typeof data.generation === "number" && typeof local?.panel?.generation === "number" &&
+        data.generation !== local.panel.generation) {
+      invalidatePairing();
+      render();
+      refresh({forceAfterOp: true});
+      return false;
+    }
+    return true;
+  }
+
+  async function syncPairing() {
+    pairingRequest = new AbortController();
+    const scope = pairingRequest.signal;
+    async function watch() {
+      try {
+        if (!await sameLifecycle(scope)) return;
+        if (instance && !checking) {
+          const previous = instance;
+          const summary = await api("panel/summary", {env}, scope);
+          if (scope.aborted) return;
+          if (!checking && previous === instance) {
+            instance = {...instance, pairing:summaryPairing(summary, false),
+              checked_at:summary.checked_at, expired:summary.expired};
+            render();
+          }
+        }
+      } catch {
+        if (scope.aborted) return;
+        if (instance) instance = {...instance, pairing: "unverified", checked_at:undefined, expired:false};
+        render();
+      }
+      if (!scope.aborted) pairingTimer = setTimeout(watch, 5000);
+    }
+    if (local && !localError) pairingTimer = setTimeout(watch, 5000);
+    try {
+      const items = await instances(scope);
+      if (scope.aborted) return;
+      const item = items.find(item => item.env === env);
+      if (item?.pairing === "ready" && local && !localError && !await sameLifecycle(scope)) return;
+      if (scope.aborted) return;
+      instance = item;
+      pairingLoaded = true;
+      if (!instance) pairingError = "未找到此实例的部署信息。";
+    } catch (error) {
+      if (scope.aborted) return;
+      pairingError = error.message;
+    }
+    render();
+  }
+
+  async function verifyPairing() {
+    if (!canVerifyPairing() || checking) return;
+    const scope = pairingRequest.signal;
+    checking = true;
+    pairingError = "";
+    render();
+    try {
+      const result = await api("ready", {env}, scope);
+      scope.throwIfAborted();
+      if (!await sameLifecycle(scope) || scope.aborted) return;
+      if (result.pairing === "ready" && lastSample?.status === "fail") lastSample.stale = true;
+      instance = {...instance, pairing: result.pairing, checked_at:result.checked_at, expired:false};
+    } catch (error) {
+      if (scope.aborted) return;
+      instance = {...instance, pairing: "unverified", checked_at:undefined, expired:false};
+      pairingError = error.message;
+    } finally {
+      if (!scope.aborted) {
+        checking = false;
+        render();
+      }
+    }
+  }
+
+  function askStop() {
+    if (!canControlVm() || isOpRunning() || opSubmitting || busy) return;
+    confirmingStop = true;
+    render();
+  }
+  function cancelStop() { confirmingStop = false; render(); }
+  function dismissOperationError() { opError = null; render(); }
+  function updateGeneration(nextGen) {
+    if (typeof nextGen !== "number" || !Number.isFinite(nextGen)) return false;
+    if (panelGeneration === null) {
+      panelGeneration = nextGen;
+      return false;
+    }
+    if (nextGen <= panelGeneration) return false;
+    panelGeneration = nextGen;
+    if (lastSample) lastSample.stale = true;
+    if (firefoxAudit) firefoxAudit.stale = true;
+    return true;
+  }
+
+  function handleOperationInProgress(payload) {
+    updateGeneration(payload?.generation);
+    if (payload?.stale === true) {
+      if (lastSample) lastSample.stale = true;
+      if (firefoxAudit) firefoxAudit.stale = true;
+    }
+    const opRunningNow = Boolean(payload?.operation?.state === "running" || payload?.external_lock);
+    if (opRunningNow) {
+      probeError = "operation_in_progress";
+      activeOperation = payload?.operation || activeOperation;
+      externalLock = Boolean(payload?.external_lock);
+      if (externalLock && !externalLockSeenAt) externalLockSeenAt = Date.now();
+      startOpMonitoring();
+    } else if (payload?.stale === true) {
+      probeError = "stale_due_to_lifecycle";
+      pendingRefreshAfterOp = true;
+      pendingPreserveProbeError = true;
+    } else {
+      probeError = "operation_in_progress";
+      pendingRefreshAfterOp = true;
+    }
+  }
+
+  function stopOpTimers() {
+    if (opPollTimer) {
+      clearTimeout(opPollTimer);
+      opPollTimer = null;
+    }
+    if (opTickTimer) {
+      clearInterval(opTickTimer);
+      opTickTimer = null;
+    }
+  }
+
+  function startOpMonitoring() {
+    if (signal.aborted) return;
+    invalidatePairing();
+    if (!opTickTimer) {
+      opTickTimer = setInterval(() => {
+        if (isOpRunning()) render();
+      }, 1000);
+    }
+    if (!opPollTimer) {
+      opPollTimer = setTimeout(pollOperation, 1500);
+    }
+  }
+
+  async function pollOperation() {
+    opPollTimer = null;
+    if (!isOpRunning()) {
+      stopOpTimers();
+      return;
+    }
+    try {
+      const data = await request("/api/operation");
+      opPollFailures = 0;
+      updateGeneration(data.generation);
+      const op = data.operation || null;
+      const ext = Boolean(data.external_lock);
+      if (op?.state === "running" || ext) {
+        activeOperation = op;
+        externalLock = ext;
+        if (ext && !externalLockSeenAt) externalLockSeenAt = Date.now();
+        render();
+        opPollTimer = setTimeout(pollOperation, 1500);
+        return;
+      }
+
+      stopOpTimers();
+      activeOperation = null;
+      externalLock = false;
+      externalLockSeenAt = 0;
+      opFloorElapsed = 0;
+      if (lastSample) lastSample.stale = true;
+      if (firefoxAudit) firefoxAudit.stale = true;
+      if (op && op.state === "failed") {
+        opError = {
+          code: op.error || (op.action === "vm_stop" ? "stop_failed" : "start_failed"),
+          action: op.action,
+          finished_at: op.finished_at
+        };
+      } else if (op && op.state === "succeeded") {
+        opError = null;
+      }
+      await refresh({forceAfterOp: true});
+    } catch {
+      opPollFailures += 1;
+      if (!signal.aborted && opPollFailures < 5 && isOpRunning()) {
+        opPollTimer = setTimeout(pollOperation, 2000);
+        return;
+      }
+      stopOpTimers();
+      const failedAction = activeOperation?.action || "vm_start";
+      activeOperation = null;
+      externalLock = false;
+      externalLockSeenAt = 0;
+      opFloorElapsed = 0;
+      opError = {code: "op_poll_lost", action: failedAction};
+      render();
+    }
+  }
+
+  async function startVmOperation(action) {
+    if (!canControlVm() || isOpRunning() || busy || opSubmitting) return;
+    if (action === "vm_stop" ? !confirmingStop : recordError) return;
+    confirmingStop = false;
+    opError = null;
+    probeError = "";
+    invalidatePairing();
+    opSubmitting = true;
+    render();
+
+    const endpoint = action === "vm_stop" ? "/api/vm/stop" : "/api/vm/start";
+    try {
+      const data = await request(endpoint, true);
+      updateGeneration(data.generation);
+      if (data.operation?.state === "running" || data.external_lock) {
+        activeOperation = data.operation || null;
+        externalLock = Boolean(data.external_lock);
+        externalLockSeenAt = externalLock ? Date.now() : 0;
+        opFloorElapsed = 0;
+        opPollFailures = 0;
+        startOpMonitoring();
+      } else {
+        if (lastSample) lastSample.stale = true;
+        if (firefoxAudit) firefoxAudit.stale = true;
+        if (data.operation?.state === "failed") {
+          opError = {code: data.operation.error || (action === "vm_stop" ? "stop_failed" : "start_failed"), action};
+        }
+        await refresh({forceAfterOp: true});
+      }
+    } catch (error) {
+      const payload = error.payload;
+      if (error.status === 409 && payload?.error === "operation_in_progress") {
+        updateGeneration(payload.generation);
+        if (payload?.operation?.state === "running" || payload?.external_lock) {
+          activeOperation = payload.operation || null;
+          externalLock = Boolean(payload.external_lock);
+          externalLockSeenAt = externalLock ? Date.now() : 0;
+          opFloorElapsed = 0;
+          opPollFailures = 0;
+          startOpMonitoring();
+        } else {
+          pendingRefreshAfterOp = true;
+        }
+      } else {
+        if (payload?.error === "write_forbidden" && !signal.aborted) forgetToken();
+        const code = Object.hasOwn(text, error.message)
+          ? error.message
+          : (action === "vm_stop" ? "stop_failed" : "start_failed");
+        opError = {code, action};
+        if (env && canControlVm()) pendingRefreshAfterOp = true;
+      }
+    } finally {
+      opSubmitting = false;
+      render();
+      if (pendingRefreshAfterOp && !busy) {
+        pendingRefreshAfterOp = false;
+        const preserve = pendingPreserveProbeError;
+        pendingPreserveProbeError = false;
+        refresh({forceAfterOp: true, preserveProbeError: preserve});
+      }
+    }
+  }
+
+  async function refresh({forceAfterOp = false, staleRetries = 0, preserveProbeError = false} = {}) {
+    if (signal.aborted) return;
+    if (busy) {
+      if (forceAfterOp) {
+        pendingRefreshAfterOp = true;
+        if (preserveProbeError) pendingPreserveProbeError = true;
+      }
+      return;
+    }
+    invalidatePairing();
+    const prevGen = panelGeneration;
+    let retryStaleCount = null;
+    busy = "refresh";
+    if (!local) localError = "";
+    if (!preserveProbeError) probeError = "";
+    render();
+    try {
+      const next = await request("/api/status");
+      controlBlocked = false;
+      recordError = next.record_error === true;
+      const sampleGen = next.panel?.generation;
+      const curGen = next.panel?.current_generation ?? sampleGen;
+      const isStale = next.stale === true ||
+        (typeof sampleGen === "number" && prevGen !== null && sampleGen < prevGen) ||
+        (typeof sampleGen === "number" && panelGeneration !== null && sampleGen < panelGeneration);
+
+      updateGeneration(curGen);
+
+      if (next.operation?.state === "running" || next.external_lock) {
+        activeOperation = next.operation || null;
+        externalLock = Boolean(next.external_lock);
+        if (externalLock && !externalLockSeenAt) externalLockSeenAt = Date.now();
+        confirmingStop = false;
+        opPollFailures = 0;
+        startOpMonitoring();
+      }
+
+      if (isStale) {
+        if (lastSample) lastSample.stale = true;
+        if (firefoxAudit) firefoxAudit.stale = true;
+        if (!isOpRunning()) {
+          if (staleRetries < 2) {
+            retryStaleCount = staleRetries + 1;
+          } else {
+            localError = "stale_snapshot";
+          }
+        }
+      } else {
+        const current = routeContext(next);
+        if (!lastSample && next.last_egress) {
+          lastSample = {...next.last_egress, context: current, stale: true};
+        }
+        for (const sample of [lastSample, firefoxAudit]) {
+          const previous = sample?.context;
+          if (!previous) continue;
+          if (!current.known || current.basis !== previous.basis ||
+              (current.observed && previous.observed && current.observed !== previous.observed)) {
+            sample.stale = true;
+          } else if (current.observed) {
+            previous.observed = current.observed;
+          }
+        }
+        if (firefoxAudit) {
+          const nextVmPass = next.checks?.vm?.status === "pass";
+          const nextBrowserActive = next.checks?.browser?.value === "active";
+          const nextInv = next.checks?.browser?.invocation_id || null;
+          const prevInv = firefoxAudit.invocation_id || null;
+          const sessionChanged = firefoxAudit.temporary_session
+            ? next.checks?.browser?.value !== "inactive"
+            : !nextBrowserActive || (prevInv && nextInv !== prevInv);
+          if (!nextVmPass || sessionChanged) {
+            firefoxAudit.stale = true;
+          }
+        }
+        local = next;
+        localError = "";
+        if (next.checks?.vm?.status === "stopped") confirmingStop = false;
+      }
+    } catch (error) {
+      if (error.payload?.record_error) recordError = true;
+      if (error.payload?.control_blocked) {
+        controlBlocked = true;
+        recordError = false;
+        confirmingStop = false;
+      }
+      localError = error.payload?.control_blocked || Object.hasOwn(text, error.message) ? error.message : "collector_unavailable";
+      if (lastSample) lastSample.stale = true;
+      if (firefoxAudit) firefoxAudit.stale = true;
+    } finally {
+      busy = "";
+      if (env && !recordError && !isOpRunning() && !pendingRefreshAfterOp && retryStaleCount === null) syncPairing();
+      render();
+      if (pendingRefreshAfterOp) {
+        pendingRefreshAfterOp = false;
+        const preserve = pendingPreserveProbeError;
+        pendingPreserveProbeError = false;
+        refresh({forceAfterOp: true, preserveProbeError: preserve});
+      } else if (retryStaleCount !== null) {
+        refresh({staleRetries: retryStaleCount, preserveProbeError});
+      } else if (openingEgress && !localError && local && !isOpRunning()) {
+        openingEgress = false;
+        if (canControlVm() && local.panel?.auto_egress && routeContext(local).known) probe(true);
+      }
+    }
+  }
+
+  async function probe(automatic = false) {
+    if (recordError || busy || opSubmitting || isOpRunning() || localError || local?.checks?.vm?.status !== "pass") return;
+    const startGen = panelGeneration;
+    busy = "probe";
+    probeError = "";
+    render();
+    try {
+      const result = await request(automatic ? "/api/egress/auto" : "/api/egress", canControlVm());
+      if (typeof result.generation === "number" && startGen !== null && result.generation !== startGen) {
+        updateGeneration(result.generation);
+        return;
+      }
+      if (startGen !== null && panelGeneration !== startGen) return;
+      if (typeof result.generation === "number") updateGeneration(result.generation);
+      lastSample = result;
+      lastSample.context = routeContext(local);
+      if (!lastSample.context.known) lastSample.stale = true;
+      if (env && result.status === "fail") {
+        invalidatePairing();
+        syncPairing();
+      }
+      clearTimeout(sampleExpiryTimer);
+      sampleExpiryTimer = setTimeout(render, 300001);
+      if (result.history_saved === false) probeError = "检测完成，上次检测结果未能保存";
+    } catch (error) {
+      if (error.status === 409 && error.payload?.error === "operation_in_progress") {
+        handleOperationInProgress(error.payload);
+      } else if (startGen !== null && panelGeneration !== startGen) {
+        return;
+      } else if (error.message === "isolation_unverified") {
+        probeError = error.message;
+        if (lastSample) lastSample.stale = true;
+        invalidatePairing();
+        pendingRefreshAfterOp = pendingPreserveProbeError = true;
+      } else if (error.message === "busy") {
+        probeError = "busy";
+      } else {
+        lastSample = {
+          status: "unknown",
+          checked_at: new Date().toISOString(),
+          context: routeContext(local),
+          reason: Object.hasOwn(text, error.message) ? error.message : "collector_unavailable"
+        };
+      }
+    } finally {
+      busy = "";
+      render();
+      if (pendingRefreshAfterOp) {
+        pendingRefreshAfterOp = false;
+        const preserve = pendingPreserveProbeError;
+        pendingPreserveProbeError = false;
+        refresh({forceAfterOp: true, preserveProbeError: preserve});
+      }
+    }
+  }
+
+  async function runFirefoxAudit(mode) {
+    if (recordError || busy || opSubmitting || isOpRunning() || localError || local?.checks?.vm?.status !== "pass") return;
+    if (mode === "stun" && !routeContext(local).known) return;
+    const startGen = panelGeneration;
+    const startInv = local?.checks?.browser?.invocation_id || null;
+    busy = mode === "stun" ? "firefox-stun" : "firefox-local";
+    probeError = "";
+    render();
+    const endpoint = mode === "stun" ? "/api/firefox-audit-stun" : "/api/firefox-audit";
+    try {
+      const result = await request(endpoint, canControlVm());
+      if (result.reason === "isolation_unverified") throw new Error(result.reason);
+      if (typeof result.generation === "number" && startGen !== null && result.generation !== startGen) {
+        updateGeneration(result.generation);
+        return;
+      }
+      if (startGen !== null && panelGeneration !== startGen) return;
+      if (typeof result.generation === "number") updateGeneration(result.generation);
+      if (local?.checks) {
+        if (result.status === "ok" && !result.temporary_session) {
+          local.checks.browser = {
+            ...(local.checks.browser || {}),
+            status: "info",
+            value: "active",
+            ...(result.invocation_id ? {invocation_id: result.invocation_id} : {})
+          };
+        } else if (result.temporary_session || (result.status === "not_run" && result.reason === "browser_not_running")) {
+          const nextBrowser = {...(local.checks.browser || {}), status: "info", value: "inactive"};
+          delete nextBrowser.invocation_id;
+          local.checks.browser = nextBrowser;
+        }
+      }
+      firefoxAudit = {
+        ...result,
+        mode,
+        context: routeContext(local),
+        webrtc: result.mode === mode ? result.webrtc : null,
+        checked_at: result.checked_at || new Date().toISOString(),
+        invocation_id: result.invocation_id || startInv,
+        stale: false
+      };
+    } catch (error) {
+      if (error.status === 409 && error.payload?.error === "operation_in_progress") {
+        handleOperationInProgress(error.payload);
+      } else if (startGen !== null && panelGeneration !== startGen) {
+        return;
+      } else if (error.message === "isolation_unverified") {
+        probeError = error.message;
+        if (firefoxAudit) firefoxAudit.stale = true;
+        if (lastSample) lastSample.stale = true;
+        pendingRefreshAfterOp = pendingPreserveProbeError = true;
+      } else if (error.message === "busy") {
+        probeError = "busy";
+      } else {
+        firefoxAudit = {
+          status: "error",
+          mode,
+          checked_at: new Date().toISOString(),
+          reason: Object.hasOwn(text, error.message) ? error.message : "audit_failed"
+        };
+      }
+    } finally {
+      busy = "";
+      render();
+      if (pendingRefreshAfterOp) {
+        pendingRefreshAfterOp = false;
+        const preserve = pendingPreserveProbeError;
+        pendingPreserveProbeError = false;
+        refresh({forceAfterOp: true, preserveProbeError: preserve});
+      }
+    }
+  }
+
+
+  async function setAutoEgress(enabled) {
+    if (recordError || !local || !canControlVm() || busy || opSubmitting || isOpRunning()) return;
+    busy = "preference";
+    probeError = "";
+    render();
+    try {
+      const data = await request("/api/egress/auto/" + (enabled ? "on" : "off"), true);
+      local.panel.auto_egress = data.auto_egress;
+    } catch {
+      probeError = "preference_failed";
+    } finally {
+      busy = "";
+      render();
+    }
+  }
+
+  function dispose() {
+    controller.abort();
+    invalidatePairing();
+    stopOpTimers();
+    clearTimeout(sampleExpiryTimer);
+    listeners.clear();
+  }
+  return {subscribe, getSnapshot, refresh, askStop, cancelStop, dispose};
+}

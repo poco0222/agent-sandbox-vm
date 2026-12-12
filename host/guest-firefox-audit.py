@@ -256,23 +256,25 @@ p { font-size: 15px; line-height: 1.6; }
   function classifyAddr(addr) {
     const clean = String(addr || "").trim();
     if (!clean) return null;
-    if (clean.toLowerCase().endsWith(".local")) return { kind: "mdns" };
+    if (/^(?:[a-z0-9_-]+\.)+local\.?$/i.test(clean)) return "mdns";
     if (clean.includes(":")) {
-      const low = clean.toLowerCase();
-      if (low === "::1" || low.startsWith("fe80:") || low.startsWith("fc") || low.startsWith("fd")) {
-        return { kind: "ip", scope: "private_ip" };
+      let ip;
+      try { ip = new URL("http://[" + clean + "]/").hostname.slice(1, -1); }
+      catch { return null; }
+      if (ip === "::") return null;
+      if (ip.startsWith("::ffff:")) {
+        const [hi, lo] = ip.slice(7).split(":").map(n => parseInt(n, 16));
+        return classifyAddr([hi >> 8, hi & 255, lo >> 8, lo & 255].join("."));
       }
-      return { kind: "ip", scope: "public_ip" };
+      return ip === "::1" || /^(?:fe[89ab]|f[cd])/i.test(ip) ? "private_ip" : "public_ip";
     }
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return null;
     const oct = clean.split(".").map(Number);
-    if (oct.length === 4 && oct.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
-      const [a, b] = oct;
-      const isPrivate = a === 10 || a === 127 || (a === 169 && b === 254) ||
-        (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
-        (a === 100 && b >= 64 && b <= 127);
-      return { kind: "ip", scope: isPrivate ? "private_ip" : "public_ip" };
-    }
-    return null;
+    if (oct.some(n => n > 255) || clean === "0.0.0.0") return null;
+    const [a, b] = oct;
+    return a === 10 || a === 127 || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ? "private_ip" : "public_ip";
   }
 
   function probeWebrtc() {
@@ -290,6 +292,7 @@ p { font-size: 15px; line-height: 1.6; }
       });
     }
     return new Promise(resolve => {
+      let negotiated = false;
       let resolved = false;
       let pc = null;
       let hasMdns = false;
@@ -298,18 +301,23 @@ p { font-size: 15px; line-height: 1.6; }
       let sawError = null;
       const seenIps = new Set();
       const labels = new Set();
-      const timeoutMs = mode === "stun" ? 1200 : 1000;
+      const timeoutMs = mode === "stun" ? 6000 : 1000;
 
       let timer = null;
 
-      const finish = timedOut => {
+      const finish = (timedOut, state = "ok") => {
         if (resolved) return;
+        if (state === "ok" && !negotiated) {
+          if (!timedOut) return;
+          state = "error";
+          sawError = "webrtc_setup_failed";
+        }
         resolved = true;
         if (timer !== null) { clearTimeout(timer); timer = null; }
         const gState = pc ? String(pc.iceGatheringState || "unknown") : "unknown";
         try { if (pc) pc.close(); } catch (_e) {}
         resolve({
-          state: "ok",
+          state,
           has_mdns: hasMdns,
           has_host_ip: hasHostIp,
           has_srflx_ip: hasSrflxIp,
@@ -322,60 +330,52 @@ p { font-size: 15px; line-height: 1.6; }
       };
 
       const failSetup = code => {
-        if (resolved) return;
-        resolved = true;
-        if (timer !== null) { clearTimeout(timer); timer = null; }
         sawError = code;
-        try { if (pc) pc.close(); } catch (_e) {}
-        resolve({
-          state: "error",
-          has_mdns: false,
-          has_host_ip: false,
-          has_srflx_ip: false,
-          ip_count: 0,
-          labels: [],
-          gathering_state: "error",
-          timed_out: false,
-          error: code,
-        });
+        finish(false, "error");
       };
 
       try {
         const cfg = mode === "stun"
-          ? { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] }
+          ? { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] }
           : { iceServers: [] };
         pc = new RTCPeerConnection(cfg);
         pc.onicecandidate = e => {
-          if (!e.candidate || !e.candidate.candidate) {
+          if (e.candidate === null) {
             finish(false);
             return;
           }
-          const cand = String(e.candidate.candidate);
-          const parts = cand.trim().split(/\s+/);
-          const addr = parts.length >= 5 ? parts[4] : "";
-          const typIdx = parts.indexOf("typ");
-          const typ = (typIdx !== -1 && typIdx + 1 < parts.length) ? parts[typIdx + 1] : "";
-          const info = classifyAddr(addr);
-          if (!info) return;
-          if (info.kind === "mdns") {
-            hasMdns = true;
-            labels.add("mdns");
-          } else if (info.kind === "ip") {
-            seenIps.add(addr);
-            labels.add(info.scope);
-            if (typ === "srflx" || typ === "prflx") hasSrflxIp = true;
-            else if (typ === "host" || typ === "") hasHostIp = true;
+          const c = e.candidate;
+          if (c?.candidate === "") return;
+          const parts = typeof c?.candidate === "string" ? c.candidate.trim().split(/\s+/) : [];
+          const typ = parts[7] || c?.type;
+          if (parts[6] !== "typ" || !["host", "srflx", "prflx", "relay"].includes(typ))
+            sawError = "invalid_candidate";
+          for (const addr of [parts[4], c?.address, c?.relatedAddress,
+                              parts.includes("raddr") ? parts[parts.indexOf("raddr") + 1] : null]) {
+            if (!addr || addr === "0.0.0.0" || addr === "::") continue;
+            const label = classifyAddr(addr);
+            if (!label) { sawError = "invalid_candidate"; continue; }
+            labels.add(label);
+            if (label === "mdns") hasMdns = true;
+            else {
+              seenIps.add(addr);
+              if (typ === "srflx" || typ === "prflx") hasSrflxIp = true;
+              if (typ === "host") hasHostIp = true;
+            }
           }
+          if (!classifyAddr(parts[4])) sawError = "invalid_candidate";
         };
         pc.onicegatheringstatechange = () => {
-          if (pc && pc.iceGatheringState === "complete") finish(false);
+          if (pc.iceGatheringState === "complete") finish(false);
         };
-        pc.onicecandidateerror = ev => {
-          if (!sawError && ev && ev.errorCode) sawError = String(ev.errorCode);
-        };
+        pc.onicecandidateerror = () => { sawError = "stun_error"; };
         pc.createDataChannel("");
         pc.createOffer()
           .then(sdp => (pc ? pc.setLocalDescription(sdp) : undefined))
+          .then(() => {
+            negotiated = true;
+            if (pc.iceGatheringState === "complete") finish(false);
+          })
           .catch(() => failSetup("webrtc_setup_failed"));
       } catch (_err) {
         failSetup("webrtc_failed");
@@ -384,7 +384,7 @@ p { font-size: 15px; line-height: 1.6; }
       if (!resolved) {
         timer = setTimeout(() => {
           const complete = Boolean(pc && pc.iceGatheringState === "complete");
-          finish(!complete);
+          finish(!negotiated || !complete);
         }, timeoutMs);
       }
     });
@@ -499,12 +499,21 @@ p { font-size: 15px; line-height: 1.6; }
       webrtc,
       ...envDev,
     };
-    const resp = await fetch("/report/" + pathId, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    async function report(id) {
+      const resp = await fetch("/report/" + id, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      return resp.json();
+    }
+    const {retry} = await report(pathId);
+    if (mode === "stun" && retry) {
+      statusEl.textContent = "首轮 UDP 计数受干扰，正在重新采样 WebRTC…";
+      payload.webrtc = await probeWebrtc();
+      await report(retry);
+    }
     statusEl.textContent = "客机 Firefox 环境采样已完成，可以关闭此标签页。";
   } catch (err) {
     statusEl.textContent = "客机 Firefox 环境采样失败：" + (err && err.message ? err.message : "unknown");
@@ -516,7 +525,8 @@ p { font-size: 15px; line-height: 1.6; }
 """
 
 state_lock = threading.Lock()
-state = {"consumed": False, "payload": None}
+retry_path_id = secrets.token_hex(24)
+state = {"report": None, "payload": None}
 done_event = threading.Event()
 server_port = 0
 
@@ -605,6 +615,11 @@ def sanitize_observed(data):
                     if len(lbls) >= 4:
                         break
         raw_err = raw_w.get("error")
+        gathering = raw_w.get("gathering_state")
+        if (type(raw_cnt) is not int or raw_cnt != ip_cnt or not isinstance(raw_lbls, list)
+                or raw_lbls != lbls or "error" not in raw_w
+                or any(type(raw_w.get(k)) is not bool for k in ("has_mdns", "has_host_ip", "has_srflx_ip", "timed_out"))):
+            w_state = "error"
         out["webrtc"] = {
             "state": w_state,
             "has_mdns": raw_w.get("has_mdns") is True,
@@ -612,9 +627,9 @@ def sanitize_observed(data):
             "has_srflx_ip": raw_w.get("has_srflx_ip") is True,
             "ip_count": ip_cnt,
             "labels": lbls,
-            "gathering_state": _clean_str(raw_w.get("gathering_state"), 32),
+            "gathering_state": gathering if gathering in ("new", "gathering", "complete") else "unknown",
             "timed_out": raw_w.get("timed_out") is True,
-            "error": _clean_str(raw_err, 64) if isinstance(raw_err, str) and raw_err else None,
+            "error": None if "error" in raw_w and raw_err is None else "probe_error",
         }
 
     raw_ep = data.get("env_probe")
@@ -662,6 +677,17 @@ html_bytes = (
     .encode("utf-8")
 )
 
+def mark_window(event):
+    if mode == "stun" and sys.argv[-1] == "monitor":
+        print(event, flush=True)
+        return sys.stdin.readline().strip()
+
+def retryable(w):
+    # sanitize_observed rejects malformed fields before this one-use handoff.
+    return (w and w["state"] == "ok" and w["timed_out"] and w["gathering_state"] == "gathering"
+            and w["error"] is None and w["ip_count"] == 0 and not w["has_host_ip"]
+            and not w["has_srflx_ip"] and w["labels"] == (["mdns"] if w["has_mdns"] else []))
+
 class AuditHandler(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(5)
@@ -694,6 +720,17 @@ class AuditHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": "forbidden"})
             return
         if self.path == f"/check/{secret_path_id}":
+            with state_lock:
+                if state.get("opened"):
+                    self._send_json(410, {"error": "already_opened"})
+                    return
+                state["opened"] = True
+            if mode == "stun" and mark_window("begin") != "allow":
+                done_event.set()
+                self._send_json(409, {"error": "isolation_unverified"})
+                return
+            with state_lock:
+                state["report"] = secret_path_id
             self._send(200, "text/html; charset=utf-8", html_bytes)
         else:
             self._send_json(404, {"error": "not_found"})
@@ -708,7 +745,7 @@ class AuditHandler(BaseHTTPRequestHandler):
         if origins != [expected_origin]:
             self._send_json(403, {"error": "forbidden"})
             return
-        if self.path != f"/report/{secret_path_id}":
+        if self.path not in (f"/report/{secret_path_id}", f"/report/{retry_path_id}"):
             self._send_json(404, {"error": "not_found"})
             return
         if self.headers.get("Transfer-Encoding"):
@@ -736,11 +773,18 @@ class AuditHandler(BaseHTTPRequestHandler):
             return
         sanitized = sanitize_observed(data)
         with state_lock:
-            if state["consumed"]:
+            if not state["report"] or self.path != f"/report/{state['report']}":
                 self._send_json(410, {"error": "already_consumed"})
                 return
-            state["consumed"] = True
+            first = state["report"] == secret_path_id
+            state["report"] = None
             state["payload"] = sanitized
+        eligible = first and mode == "stun" and retryable(sanitized.get("webrtc"))
+        if mark_window("eligible" if eligible else "end") == "retry" and eligible:
+            with state_lock:
+                state["report"] = retry_path_id
+            self._send_json(200, {"retry": retry_path_id})
+            return
         done_event.set()
         self._send_json(200, {"ok": True})
 
@@ -752,9 +796,11 @@ srv_thread.start()
 
 def sample():
     check_url = f"http://127.0.0.1:{server_port}/check/{secret_path_id}"
-    launch_mode = "start-if-needed" if sys.argv[2:] == ["start-if-needed"] else "existing-only"
-    open_timeout = float(os.environ.get("SANDBOX_AUDIT_OPEN_TIMEOUT", "45"))
-    wait_timeout = float(os.environ.get("SANDBOX_AUDIT_WAIT_TIMEOUT", "15"))
+    launch_mode = "start-if-needed" if sys.argv[2:3] == ["start-if-needed"] else "existing-only"
+    opening = "18" if mode == "stun" and launch_mode == "existing-only" else "45"
+    open_timeout = float(os.environ.get("SANDBOX_AUDIT_OPEN_TIMEOUT", opening))
+    # Two ICE deadlines plus controls, leaving time for the 5 s ID check before the 30 s lease.
+    wait_timeout = float(os.environ.get("SANDBOX_AUDIT_WAIT_TIMEOUT", "22" if mode == "stun" else "15"))
     with subprocess.Popen([str(session_script), "audit-open", check_url, launch_mode],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as browser:
         try:
@@ -770,6 +816,8 @@ def sample():
                 return {"status": "error", "reason": "browser_open_failed"}
             if not done_event.wait(timeout=wait_timeout):
                 return {"status": "error", "reason": "timeout"}
+            if state["payload"] is None:
+                return {"status": "error", "reason": "isolation_unverified"}
             if get_invocation_id() != inv_before:
                 return {"status": "error", "reason": "session_changed"}
             with state_lock:
@@ -790,6 +838,174 @@ try:
 finally:
     server.shutdown()
     server.server_close()
+'''
+
+
+# The SSH login may inspect nft. Keep the collector and Firefox under the unprivileged guest user.
+GUEST_MONITOR_SOURCE = r'''
+import json, pwd, re, select, subprocess, sys, time
+from pathlib import Path
+
+def snapshot(port):
+    try:
+        uid = pwd.getpwnam("mihomo").pw_uid
+        net = pwd.getpwnam("systemd-network").pw_uid
+        disk = Path("/etc/nftables.conf").read_text()
+        live = subprocess.run(["sudo", "-n", "nft", "list", "table", "inet", "claude_egress"],
+                              capture_output=True, text=True, timeout=1, check=True).stdout
+        def rules(text):
+            text = text.replace('"mihomo"', str(uid)).replace('"systemd-network"', str(net))
+            text = re.sub(r"counter packets [0-9]+ bytes [0-9]+", "counter", text)
+            return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+        table = rules(live)
+        saved = rules(disk)
+        drop = re.findall(r'^\s*oifname "tun0" meta l4proto udp counter packets ([0-9]+) bytes ([0-9]+) drop\s*$', live, re.M)
+        phy = re.search(r'oifname "([a-zA-Z0-9_.-]+)" ct direction reply', live)
+        if not phy or len(drop) != 1 or "table inet claude_egress {" not in saved or not port.isdigit():
+            return "drift"
+        interface = phy[1]
+        expected = [
+            "table inet claude_egress {", "chain output {",
+            "type filter hook output priority filter; policy drop;",
+            "meta nfproto ipv6 counter drop",
+            f'oifname "lo" ip daddr 127.0.0.1 tcp dport {port} meta skuid != {uid} counter reject with tcp reset',
+            'oifname "lo" accept',
+            f"udp dport 53 meta skuid != {uid} counter drop",
+            f"tcp dport 53 meta skuid != {uid} counter drop",
+            'oifname "tun0" meta l4proto udp counter drop', 'oifname "tun0" counter accept',
+            f'oifname "{interface}" ct direction reply ct state established,related counter accept',
+            f'oifname "{interface}" ip daddr {{ 192.168.5.2, 255.255.255.255 }} udp sport 68 udp dport 67 meta skuid {net} counter accept',
+            "counter drop", "}", "}"]
+        if (table != expected or saved[saved.index(expected[0]):] != expected or interface in ("lo", "tun0")
+                or any(Path(f"/proc/sys/net/ipv6/conf/{i}/disable_ipv6").read_text().strip() != "1"
+                       for i in ("all", "default", "lo"))
+                or re.findall(r"^\s*nameserver\s+(\S+)", Path("/etc/resolv.conf").read_text(), re.M) != ["127.0.0.1"]):
+            return "drift"
+        return table, Path("/sys/class/net/tun0/ifindex").read_text(), int(drop[0][0]), int(drop[0][1])
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        return "unavailable"
+
+def udp_detail(samples, started):
+    hits = []
+    mixed = control = invalid = active = False
+    for (previous, a), (stamp, b) in zip(samples, samples[1:]):
+        if "drift" in (a, b):
+            return "drift"
+        if "unavailable" in (a, b):
+            return "unavailable"
+        packets, size = b[2] - a[2], b[3] - a[3]
+        if a[:2] != b[:2] or packets < 0 or size < 0 or (packets == 0) != (size == 0):
+            return "drift"
+        # Use only whole short windows consistent with 48-byte IPv4 STUN requests.
+        if not packets:
+            continue
+        if stamp <= started:
+            control |= size == 48 * packets
+            continue
+        active = True
+        if stamp - previous > 0.25 or stamp - started > 6.2:
+            invalid |= size == 48 * packets
+        elif size == 48 * packets:
+            hits.append((stamp, packets))
+        elif packets > 1:
+            mixed = True
+
+    if invalid:
+        return "timing_invalid"
+    if control:
+        return "control_activity"
+    if len(hits) >= 4 and matches_retries(hits):
+        return "stun_retry_pattern"
+    # Only request a fresh measurement. Never credit a mixed window as a STUN packet.
+    pairs = [stamp for stamp, n in hits if n == 2]
+    if (mixed and 3 <= len(pairs) <= 6 and pairs[-1] - pairs[0] <= 3.1 + 0.18
+            and any(abs(b - a - gap) <= 0.18 for a in pairs for b in pairs for gap in (0.8, 1.6, 2.4, 3.1))):
+        return "mixed_retries"
+    return "insufficient_pattern" if active else "no_drops"
+
+def matches_retries(hits):
+    # Firefox retries after doubling delays (0.1, 0.2, 0.4, 0.8, 1.6 s).
+    # Anchor at the final pair. Allow one polling interval plus jitter, grouping the first 0.3 s.
+    tolerance = 0.18
+    origin = hits[-1][0] - 3.1
+    early = middle = later = last = 0
+    for stamp, packets in hits:
+        offset = stamp - origin
+        if -tolerance <= offset <= 0.3 + tolerance:
+            early += packets
+        elif abs(offset - 0.7) <= tolerance:
+            middle += packets
+        elif abs(offset - 1.5) <= tolerance:
+            later += packets
+        elif abs(offset - 3.1) <= tolerance:
+            last += packets
+        else:
+            return False
+    # Background bursts can straddle windows. Require eight of the expected twelve packets.
+    return (1 <= early <= 6 and middle <= 2 and later <= 2 and last == 2
+            and early + middle + later + last >= 8
+            and sum(n >= 2 for n in (early, middle, later)) >= 2)
+
+def evidence(detail):
+    return detail if detail in ("drift", "unavailable", "stun_retry_pattern") else "inconclusive"
+
+user, port, *args = sys.argv[1:]
+cmd = ["sudo", "-n", "-u", user, "-H", "--", "/usr/bin/python3", "-I", "-c",
+       "import json,sys;exec(json.loads(sys.stdin.readline()))", "stun", *args, "monitor"]
+with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+    print(json.dumps(collector), file=child.stdin, flush=True)
+    details = []
+    line = child.stdout.readline()
+    if line == "begin\n":
+        time.sleep(1.6)  # Let Firefox startup traffic subside before the control windows.
+        samples = []
+        def record():
+            current = snapshot(port)
+            samples.append((time.monotonic(), current))
+            return not isinstance(current, str)
+
+        for attempt in range(2):
+            for i in range(4):
+                if i:
+                    time.sleep(0.10)
+                if not record():
+                    break
+            started = time.monotonic()
+            # A single failed snapshot has no pair for udp_detail to inspect.
+            control = samples[-1][1] if len(samples) == 1 else udp_detail(samples, started)
+            if control in ("drift", "unavailable", "control_activity"):
+                details = [control]
+                print("blocked", file=child.stdin, flush=True)
+                line = child.stdout.readline()
+                break
+            print("retry" if attempt else "allow", file=child.stdin, flush=True)
+            for _ in range(60):
+                if isinstance(samples[-1][1], str) or time.monotonic() - started >= 6:
+                    break
+                if select.select([child.stdout], [], [], 0.10)[0]:
+                    break
+                record()
+            line = child.stdout.readline()
+            if line not in ("eligible\n", "end\n"):
+                break
+            elapsed = time.monotonic() - started
+            record()
+            detail = udp_detail(samples, started)
+            if detail in ("stun_retry_pattern", "mixed_retries") and not 6 <= elapsed <= 15:
+                detail = "timing_invalid"
+            details.append(detail)
+            if not attempt and line == "eligible\n" and detail == "mixed_retries":
+                samples = samples[-1:]
+                continue
+            print(file=child.stdin, flush=True)
+            line = child.stdout.readline()
+            break
+    payload = json.loads(line)
+    if child.wait() != 0:
+        sys.exit(1)
+    payload["udp_details"] = details
+    payload["udp_evidence"] = evidence(details[-1]) if details else "unavailable"
+    print(json.dumps(payload))
 '''
 
 
@@ -969,7 +1185,45 @@ def zone_matches_expected(detected_tz, expected_tz):
         return False
 
 
-def score_observation(observed, mode, expected_tz="", invocation_id=None):
+def assess_webrtc(w, mode, udp):
+    if not isinstance(w, dict):
+        return "invalid_sample", "unknown", None, "none"
+    count = w.get("ip_count")
+    labels = w.get("labels")
+    scopes = [k for k in ("private_ip", "public_ip") if isinstance(labels, list) and k in labels]
+    exposed = (scopes or w.get("has_host_ip") is True or w.get("has_srflx_ip") is True
+               or (type(count) is int and count > 0))
+    scope = "unspecified" if exposed else "none"
+    if scopes:
+        scope = "both" if len(scopes) == 2 else scopes[0]
+    valid = (w.get("state") == "ok" and type(count) is int and 0 <= count <= 256
+             and isinstance(labels, list) and all(isinstance(v, str) and v in ALLOWED_WEBRTC_LABELS for v in labels)
+             and len(set(labels)) == len(labels) and w.get("has_mdns") is ("mdns" in labels)
+             and all(type(w.get(k)) is bool for k in ("has_host_ip", "has_srflx_ip", "timed_out"))
+             and "error" in w and w["error"] is None)
+    complete = valid and w["timed_out"] is False and w.get("gathering_state") == "complete"
+    if exposed:
+        if mode == "local":
+            return "local_only_ip", "local_only", None, scope
+        if complete:
+            return "ip_exposed", "measured", 0.5, scope
+        return "ip_exposed_incomplete", "unknown", None, scope
+    if w.get("state") in ("api_unavailable", "error"):
+        return w["state"], "unknown", None, scope
+    if not valid:
+        return "probe_error" if w.get("error") is not None else "invalid_sample", "unknown", None, scope
+    if mode == "local":
+        return "local_only_mdns" if w["has_mdns"] else "local_only_no_ip", "local_only", None, scope
+    if udp == "drift":
+        return "isolation_changed", "unknown", None, scope
+    if complete:
+        return "complete_mdns_only" if w["has_mdns"] else "complete_no_ip", "measured", 0.0, scope
+    if w["timed_out"] and w.get("gathering_state") == "gathering":
+        return "isolated" if udp == "stun_retry_pattern" else "stun_timeout_no_ip", "unknown", None, scope
+    return "setup_failed", "unknown", None, scope
+
+
+def score_observation(observed, mode, expected_tz="", invocation_id=None, udp_evidence=None):
     if not isinstance(observed, dict):
         return {
             "status": "error",
@@ -1029,99 +1283,10 @@ def score_observation(observed, mode, expected_tz="", invocation_id=None):
     tz_off = observed.get("timezoneOffset")
     tz_off_ok = isinstance(tz_off, int) and not isinstance(tz_off, bool) and (-900 <= tz_off <= 900)
 
-    webrtc = observed.get("webrtc")
-    webrtc_state = None
-    webrtc_status = "unknown"
-    webrtc_score = None
-    webrtc_raw = "unavailable"
-    if isinstance(webrtc, dict):
-        w_state = webrtc.get("state")
-        has_mdns = bool(webrtc.get("has_mdns"))
-        has_host = bool(webrtc.get("has_host_ip"))
-        has_srflx = bool(webrtc.get("has_srflx_ip"))
-        raw_ip_cnt = webrtc.get("ip_count")
-        ip_count = raw_ip_cnt if isinstance(raw_ip_cnt, int) and raw_ip_cnt >= 0 else 0
-        raw_labels = webrtc.get("labels")
-        labels = []
-        if isinstance(raw_labels, list):
-            for x in raw_labels:
-                if isinstance(x, str) and x in ALLOWED_WEBRTC_LABELS and x not in labels:
-                    labels.append(x)
-                    if len(labels) >= 4:
-                        break
-        g_state = str(webrtc.get("gathering_state") or "")
-        timed_out = bool(webrtc.get("timed_out"))
-        w_err = webrtc.get("error")
-        ip_leaked = has_host or has_srflx or ip_count > 0
-
-        if w_state in ("api_unavailable", "error"):
-            webrtc_status = "unknown"
-            webrtc_state = w_state
-            webrtc_raw = w_state
-        elif w_state == "ok":
-            if mode == "local":
-                webrtc_status = "local_only"
-                webrtc_score = None
-                if ip_leaked:
-                    webrtc_state = "local_only_ip"
-                    ip_lbls = [lb for lb in labels if lb != "mdns"] or ["ip"]
-                    webrtc_raw = f"local only ({', '.join(ip_lbls[:2])})"
-                elif has_mdns:
-                    webrtc_state = "local_only_mdns"
-                    webrtc_raw = "local only (mdns)"
-                else:
-                    webrtc_state = "local_only_no_ip"
-                    webrtc_raw = "local only (no IP, STUN skipped)"
-            else:
-                if g_state == "gathering" and timed_out:
-                    if ip_leaked:
-                        webrtc_status = "unknown"
-                        webrtc_score = None
-                        ip_lbls = [lb for lb in labels if lb != "mdns"] or ["ip"]
-                        webrtc_state = "stun_timeout_with_local_ip"
-                        webrtc_raw = f"stun_timeout (local/candidate IP observed: {', '.join(ip_lbls[:2])}; public STUN incomplete)"
-                    else:
-                        webrtc_status = "measured"
-                        webrtc_score = 0.0
-                        webrtc_state = "stun_timeout_no_ip"
-                        webrtc_raw = (
-                            "mdns only, no IP leak (STUN timed out — UDP blocked)"
-                            if has_mdns
-                            else "no IP leak (STUN timed out — outbound UDP blocked)"
-                        )
-                elif g_state == "complete":
-                    if w_err:
-                        if ip_leaked:
-                            webrtc_status = "unknown"
-                            webrtc_score = None
-                            ip_lbls = [lb for lb in labels if lb != "mdns"] or ["ip"]
-                            webrtc_state = "stun_error_with_local_ip"
-                            webrtc_raw = f"stun_error (local/candidate IP observed: {', '.join(ip_lbls[:2])}; public STUN incomplete)"
-                        else:
-                            webrtc_status = "measured"
-                            webrtc_score = 0.0
-                            webrtc_state = "stun_blocked_no_ip"
-                            webrtc_raw = (
-                                "mdns only, no IP leak (STUN unreachable — UDP blocked)"
-                                if has_mdns
-                                else "no IP leak (STUN unreachable — outbound UDP blocked)"
-                            )
-                    elif ip_leaked:
-                        webrtc_status = "measured"
-                        webrtc_score = 0.5
-                        webrtc_state = "ip_exposed"
-                        ip_lbls = [lb for lb in labels if lb != "mdns"] or ["ip"]
-                        webrtc_raw = f"candidate leak ({', '.join(ip_lbls[:2])})"
-                    else:
-                        webrtc_status = "measured"
-                        webrtc_score = 0.0
-                        webrtc_state = "complete_mdns_only" if has_mdns else "complete_no_ip"
-                        webrtc_raw = "mdns only (no IP leak)" if has_mdns else "no leak detected"
-                else:
-                    webrtc_status = "unknown"
-                    webrtc_score = None
-                    webrtc_state = "setup_failed"
-                    webrtc_raw = "webrtc_setup_failed"
+    if udp_evidence not in ("drift", "stun_retry_pattern", "inconclusive", "unavailable"):
+        udp_evidence = "unavailable" if udp_evidence is None else "drift"
+    webrtc_state, webrtc_status, webrtc_score, scope = assess_webrtc(observed.get("webrtc"), mode, udp_evidence)
+    webrtc_raw = webrtc_state if scope == "none" else f"{webrtc_state} ({scope})"
 
     signals = []
     for sig_id, weight, claude_used, label_zh in WEIGHTS_CN:
@@ -1217,8 +1382,7 @@ def score_observation(observed, mode, expected_tz="", invocation_id=None):
     if complete:
         total = min(100, sum(s["contribution"] for s in signals))
         band = risk_band(total)
-        cov_note = "complete_udp_blocked" if webrtc_state in ("stun_timeout_no_ip", "stun_blocked_no_ip") else "complete"
-        coverage = {"measured": 10, "total": 10, "complete": True, "note": cov_note}
+        coverage = {"measured": 10, "total": 10, "complete": True, "note": "complete"}
         reason = "measured"
     else:
         total = None
@@ -1226,12 +1390,6 @@ def score_observation(observed, mode, expected_tz="", invocation_id=None):
         if mode == "local" and webrtc_status == "local_only" and measured_count == 9:
             note = "webrtc_local_only"
             reason = "local_only"
-        elif webrtc_state == "stun_timeout_with_local_ip":
-            note = "stun_timeout_with_local_ip"
-            reason = "incomplete"
-        elif webrtc_state == "stun_error_with_local_ip":
-            note = "webrtc_stun_error"
-            reason = "incomplete"
         else:
             note = "incomplete_signals"
             reason = "incomplete"
@@ -1263,6 +1421,8 @@ def score_observation(observed, mode, expected_tz="", invocation_id=None):
         "detected_tz": tz_clean or None,
         "tz_matches_expected": zone_matches_expected(tz_clean, expected_tz),
         "webrtc_state": webrtc_state,
+        "webrtc_scope": scope,
+        "udp_evidence": udp_evidence if mode == "stun" else None,
         "signals": signals,
         "env_checks": decide_env_checks(observed.get("env_probe")),
         "device": device_out,
@@ -1286,7 +1446,7 @@ def load_env(state_dir):
         '  [ -n "$val" ] || { printf "%s required in %s\\n" "$v" "$1" >&2; exit 1; }; '
         'done; '
         '/usr/bin/python3 -I -c "import json,sys; print(json.dumps(sys.argv[1:]))" '
-        '"$ENV_NAME" "$LIMA_BIN" "$LIMA_HOME" "$LIMA_INSTANCE" "$SSH_HOST" "$GUEST_USER" "$EGRESS_TZ"',
+        '"$ENV_NAME" "$LIMA_BIN" "$LIMA_HOME" "$LIMA_INSTANCE" "$SSH_HOST" "$GUEST_USER" "$EGRESS_TZ" "${VM_TUNNEL_PORT:-}"',
         "_",
         str(env_file),
     ]
@@ -1302,6 +1462,7 @@ def load_env(state_dir):
         "SSH_HOST": vals[4],
         "GUEST_USER": vals[5],
         "EGRESS_TZ": vals[6],
+        "VM_TUNNEL_PORT": vals[7],
     }
 
 
@@ -1354,10 +1515,19 @@ def run_audit(state_dir, mode, start_if_needed=False):
         f"sudo -n -u {shlex.quote(cfg['GUEST_USER'])} -H -- /usr/bin/python3 -I - {shlex.quote(mode)}",
     ]
     def collect(allow_launch):
-        command = [*ssh_cmd, "start-if-needed"] if allow_launch else ssh_cmd
+        command = ssh_cmd.copy()
+        source = GUEST_COLLECTOR_SOURCE
+        if mode == "stun":
+            command[-1] = shlex.join(["/usr/bin/python3", "-I", "-", cfg["GUEST_USER"], cfg["VM_TUNNEL_PORT"]])
+            source = "collector = " + repr(source) + "\n" + GUEST_MONITOR_SOURCE
+        if allow_launch:
+            command.append("start-if-needed")
+        timeout = 85 if allow_launch else 45
+        if mode == "stun":
+            timeout = 95 if allow_launch else 55
         try:
-            proc = subprocess.run(command, input=GUEST_COLLECTOR_SOURCE, capture_output=True, text=True,
-                                  timeout=85 if allow_launch else 45, check=True)
+            proc = subprocess.run(command, input=source, capture_output=True, text=True,
+                                  timeout=timeout, check=True)
             payload = json.loads(proc.stdout)
             if isinstance(payload, dict):
                 return payload
@@ -1391,8 +1561,19 @@ def run_audit(state_dir, mode, start_if_needed=False):
         mode=mode,
         expected_tz=cfg["EGRESS_TZ"],
         invocation_id=raw_res.get("invocation_id"),
+        udp_evidence=raw_res.get("udp_evidence") if raw_res.get("mode") == mode else "drift",
     )
     result["temporary_session"] = raw_res.get("temporary_session") is True
+    details = raw_res.get("udp_details")
+    if (result["status"] == "ok" and mode == raw_res.get("mode") == "stun" and isinstance(details, list)
+            and len(details) in (1, 2) and details[:-1] in ([], ["mixed_retries"])
+            and details[-1] in ("stun_retry_pattern", "mixed_retries", "timing_invalid", "control_activity",
+                                "no_drops", "insufficient_pattern", "drift", "unavailable")):
+        attempts = []
+        if len(details) == 2:
+            attempts.append(dict(webrtc_state="stun_timeout_no_ip", udp_evidence="inconclusive", udp_detail=details[0]))
+        attempts.append(dict(webrtc_state=result["webrtc_state"], udp_evidence=result["udp_evidence"], udp_detail=details[-1]))
+        result["webrtc_attempts"] = attempts
     return result
 
 

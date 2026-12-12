@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+test -f /var/lib/asvm-setup/provisioned
+test "$(uname -m)" = aarch64
+test "$(id -u reviewer)" = __GUEST_UID__
+test "$(getent passwd reviewer | cut -d: -f6)" = /home/reviewer
+LC_ALL=C sudo -n -l -U reviewer 2>/dev/null | grep -q '^User reviewer is not allowed to run sudo on '
+systemctl is-active --quiet nftables.service systemd-networkd.service
+systemctl show -p Requires --value systemd-networkd.service | grep -qw nftables.service
+systemctl show -p After --value systemd-networkd.service | grep -qw nftables.service
+test -z "$(systemctl show -p ExecStop --value nftables.service)"
+for net in all default lo; do
+  test "$(sysctl -n "net.ipv6.conf.$net.disable_ipv6")" = 1
+done
+test "$(sysctl -n net.ipv4.ip_unprivileged_port_start)" = 1024
+test "$(timedatectl show -p Timezone --value)" = "__TIMEZONE__"
+test "$(awk '/^nameserver / {print $2}' /etc/resolv.conf)" = 127.0.0.1
+phy=$(ip -4 route show table main | awk '$1=="default" && $2=="via" && $3=="192.168.5.2" {print $5}')
+case "$phy" in ''|*[!a-zA-Z0-9_.-]*) exit 1 ;; esac
+mihomo_uid=$(id -u mihomo)
+net_uid=$(id -u systemd-network)
+normalize() {
+  sed -E -e 's/^[[:space:]]+//' -e '/^$/d' \
+    -e 's/counter packets [0-9]+ bytes [0-9]+/counter/g' \
+    -e "s/(meta skuid( !=)? )\"?systemd-network\"?/\\1$net_uid/g" \
+    -e "s/(meta skuid( !=)? )\"?mihomo\"?/\\1$mihomo_uid/g"
+}
+expected=$(cat <<EOF | normalize
+__FIREWALL_RULES__
+EOF
+)
+live=$(nft list table inet claude_egress | normalize)
+disk=$(sed -n '/^table inet claude_egress {$/,$p' /etc/nftables.conf | normalize)
+test "$expected" = "$live"
+test "$expected" = "$disk"
+test -n "$(ss -H -ltn "src 127.0.0.1 and sport = :__VM_TUNNEL_PORT__")"

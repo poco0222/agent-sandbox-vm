@@ -1,0 +1,181 @@
+#!/bin/sh
+set -eu
+umask 077
+cd __INCOMING__
+
+# Only fixed progress records go back to the console.
+exec 3>&1 >/dev/null
+
+checksum() {
+  printf '%s  %s\n' "$1" "$2" | sha256sum -c --status
+}
+
+artifact() (
+  if [ -f "$2" ] && checksum "$3" "$2"; then
+    printf 'install\n' >&3
+    exit 0
+  fi
+  test -n "$1" || exit 81
+  python3 -I - "$1" "$2" "$3" >&3 <<'PY'
+import fcntl, hashlib, os, stat, subprocess, sys, time
+
+url, target, expected = sys.argv[1:]
+partial = "." + target + "." + expected + ".part"
+try:
+    fd = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(83)
+info = os.fstat(fd)
+if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+        or info.st_nlink != 1 or info.st_mode & 0o077):
+    sys.exit(83)
+
+def verified():
+    sha = hashlib.sha256()
+    with open(partial, "rb") as src:
+        for block in iter(lambda: src.read(1024 * 1024), b""):
+            sha.update(block)
+    return sha.hexdigest() == expected
+
+deadline = time.monotonic() + 1200
+for attempt in range(1, 4):
+    start = os.fstat(fd).st_size
+    if start and verified():
+        break
+    remaining = int(deadline - time.monotonic())
+    if remaining < 1:
+        sys.exit(82)
+    args = ["curl", "-q", "-4", "--noproxy", "*", "--proto", "=https", "--proto-redir", "=https",
+            "-fLsS", "--connect-timeout", "15", "--max-time", str(remaining),
+            "--speed-limit", "1024", "--speed-time", "45", "-o", partial]
+    if start:
+        args += ["--continue-at", "-"]
+    with subprocess.Popen([*args, "--", url], stdout=subprocess.DEVNULL) as proc:
+        while True:
+            print("download", attempt, os.fstat(fd).st_size, flush=True)
+            try:
+                code = proc.wait(timeout=3)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+    if code == 0:
+        print("verify", flush=True)
+        if verified():
+            break
+    if code == 0 or (start and code in (22, 33, 36)):
+        # Bad bytes or a server refusing Range must never become the next prefix.
+        os.ftruncate(fd, 0)
+    elif code not in (6, 7, 18, 28, 35, 52, 55, 56, 92):
+        sys.exit(80)
+    if attempt < 3:
+        time.sleep(1)
+else:
+    sys.exit(81 if code == 0 else 82 if code == 28 else 80)
+os.replace(partial, target)
+print("install", flush=True)
+PY
+)
+
+publish() {
+  if ! cmp -s "$1" "$2"; then
+    install -m "$3" "$1" "$2.new"
+    mv -f "$2.new" "$2"
+  fi
+}
+
+browser() {
+  packages='firefox novnc websockify tigervnc-standalone-server tigervnc-tools xauth x11-utils openbox autocutsel wmctrl dbus-user-session fonts-noto-cjk fonts-liberation git'
+  missing=0
+  for package in $packages; do
+    if [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || :)" != installed ]; then
+      missing=1
+    fi
+  done
+  if [ "$missing" = 1 ]; then
+    artifact 'https://packages.mozilla.org/apt/repo-signing-key.gpg' mozilla.asc '__MOZILLA_SHA__'
+    publish mozilla.asc /usr/share/keyrings/asvm-mozilla.asc 0644
+    printf '%s\n' 'deb [arch=arm64 signed-by=/usr/share/keyrings/asvm-mozilla.asc] https://packages.mozilla.org/apt mozilla main' >mozilla.list
+    publish mozilla.list /etc/apt/sources.list.d/asvm-mozilla.list 0644
+    printf '%s\n' 'Package: firefox' 'Pin: origin packages.mozilla.org' 'Pin-Priority: 1000' >mozilla.pref
+    publish mozilla.pref /etc/apt/preferences.d/asvm-mozilla 0644
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+    # Each package is authenticated by APT using the Ubuntu or Mozilla archive key.
+    apt-get -y --no-install-recommends install $packages
+  fi
+  test "$(dpkg-query -W -f='${db:Status-Status} ${Architecture}' firefox)" = 'installed arm64'
+  publish browser.sh /usr/local/libexec/asvm-browser 0755
+  runuser -u reviewer -- mkdir -p -m 0700 /home/reviewer/.local/bin /home/reviewer/.mozilla/firefox/asvm
+  if [ ! -e /home/reviewer/.local/bin/claude-browser-session.sh ]; then
+    runuser -u reviewer -- ln -s /usr/local/libexec/asvm-browser /home/reviewer/.local/bin/claude-browser-session.sh
+  fi
+  test "$(readlink /home/reviewer/.local/bin/claude-browser-session.sh)" = /usr/local/libexec/asvm-browser
+}
+
+claude_cli() {
+  destination=/usr/local/bin/claude
+  if ! checksum '__CLAUDE_SHA__' "$destination"; then
+    if [ -e "$destination" ]; then
+      exit 1
+    fi
+    artifact '__CLAUDE_URL__' claude '__CLAUDE_SHA__'
+    python3 -I -c 'import sys; h=open(sys.argv[1],"rb").read(20); assert h[:6]==b"\x7fELF\x02\x01" and h[18:20]==b"\xb7\x00"' claude
+    publish claude "$destination" 0755
+  fi
+  rm -f claude
+  test -x "$destination"
+}
+
+orca_server() {
+  install -d -m 0755 /opt/asvm-orca
+  dest=/opt/asvm-orca/__ORCA_SHA__
+  if [ ! -e "$dest/.asvm-complete" ]; then
+    artifact '__ORCA_URL__' orca.tar.gz '__ORCA_SHA__'
+    tmp=$(mktemp -d /opt/asvm-orca/.unpack.XXXXXX)
+    trap 'rm -rf "$tmp"' EXIT
+    (umask 022; tar -zxf orca.tar.gz -C "$tmp" --strip-components=1 --no-same-owner --no-same-permissions)
+    test -x "$tmp/bin/orca-ide"
+    test -f "$tmp/VERSION"
+    install -m 0644 /dev/null "$tmp/.asvm-complete"
+    chmod 0755 "$tmp"
+    mv -T "$tmp" "$dest"
+  fi
+  rm -f orca.tar.gz
+  printf 'service\n' >&3
+  install -d -m 0755 /etc/systemd/user
+  changed=0
+  if ! cmp -s orca.service /etc/systemd/user/orca-serve.service; then
+    publish orca.service /etc/systemd/user/orca-serve.service 0644
+    changed=1
+  fi
+  runuser -u reviewer -- mkdir -p -m 0700 /home/reviewer/.config/orca/profiles/local-default
+  runuser -u reviewer -- test -x "$dest/bin/orca-ide"
+  runuser -u reviewer -- /bin/sh -ec '
+    umask 077
+    cd /home/reviewer/.config/orca/profiles/local-default
+    if [ ! -e orca-data.json ] && [ ! -e profile-state.db ]; then
+      printf "%s\n" "{\"settings\":{\"claudeOAuthUsageEnabled\":false}}" >orca-data.json
+    fi
+  '
+  loginctl enable-linger reviewer
+  systemctl start user@__GUEST_UID__.service
+  ctl() {
+    runuser -u reviewer -- env XDG_RUNTIME_DIR=/run/user/__GUEST_UID__ systemctl --user "$@"
+  }
+  ctl daemon-reload
+  ctl enable orca-serve.service
+  ctl reset-failed orca-serve.service
+  if [ "$changed" = 1 ]; then
+    ctl restart orca-serve.service
+  else
+    ctl start orca-serve.service
+  fi
+}
+
+case "${1:-}" in
+  browser) browser ;;
+  claude) claude_cli ;;
+  orca) orca_server ;;
+  *) exit 64 ;;
+esac

@@ -2,11 +2,17 @@
   "name": "sandbox-status-panel",
   "private": true,
   "version": "1.0.0",
+  "type": "module",
   "dependencies": {
+    "lucide-react": "1.90.0",
     "react": "19.2.8",
-    "react-dom": "19.2.8"
+    "react-dom": "19.2.8",
+    "react-router": "8.5.4"
   },
   "devDependencies": {
-    "esbuild": "0.28.2"
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
   }
 }

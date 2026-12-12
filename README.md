@@ -2,35 +2,101 @@
 
 macOS Apple Silicon 隔离 AI Agent 沙箱环境的通用控制面与基础设施模板仓库。每个隔离实例运行在独立的 Lima VZ 虚拟机内，组合 `nftables` fail-closed 防火墙、两跳公网出口、客机原生 Firefox / noVNC、Orca 远端配对与 AgentSpeed 只读采集。
 
+## 快速开始
+
+使用 Apple Silicon Mac 的普通登录账号。正式包包含已构建的网页，使用 macOS 的 Ruby 和 Apple Command Line Tools 提供的 Python 3.9 以上版本。无需克隆仓库，也无需 Git、Node.js 或 Homebrew。若缺少 Python，请先执行 `xcode-select --install` 并完成系统提示。
+
+**发布状态**　本次变更只准备发行文件，尚未发布。以下命令适用于维护者把三个文件上传至[正式发行页](https://github.com/poco0222/agent-sandbox-vm/releases)并标记为最新版本之后。
+
+```sh
+( set -eu; f="$(mktemp)"; trap 'rm -f "$f"' EXIT; /usr/bin/curl -q -fsSL --proto '=https' --proto-redir '=https' https://github.com/poco0222/agent-sandbox-vm/releases/latest/download/install.sh -o "$f"; /bin/sh "$f" ) && export PATH="$HOME/DevTools/tools/asvm/bin:$PATH"
+```
+
+安装器检查版本、SHA-256、文件清单及可启动性，安装到 `~/DevTools/tools/asvm/releases/<版本>`。需要时会在本人的 `~/.zprofile` 末尾追加一行 PATH，并打开默认浏览器。其他 shell 请在自己的启动文件中加入上方的 `export PATH`。如果 PATH 中已有绑定单台 VM 的旧 `asvm`，安装会停止并保留它。先确认旧脚本的调用方和可用的完整路径，再自行解决同名冲突。
+
+在任意目录使用两个命令。
+
+| 命令 | 用途 |
+| --- | --- |
+| `asvm` | 打开或复用仅监听本机的管理控制台。退出终端不影响部署，关闭网页后无任务且闲置约 15 分钟自动退出。 |
+| `asvm status` | 汇总当前版本、主机入口、本地监听、VM 状态与部署记录。不打开网页、不启动 VM、不主动访问公网。 |
+
+首页可管理主机隔离、创建 VM、查看部署进度和启停已部署实例。首页不要求订阅，不检查公网。实例详情的出口检查、派单核验以及部署中的联网验证另有提示。控制链接只供本人使用，请勿分享。
+
+### 首次使用与环境体检
+
+1. 在首页打开「环境体检」。无需订阅、部署或登录。体检核对应用、已知目录、旧 Claude Code 和 Desktop 痕迹、第三方工具及常用 shell 启动文件。启动终端一栏只反映最近一次运行 `asvm` 时传入的变量类别。启动文件只做静态匹配，不会执行，动态导入、登录项、IDE 和项目设置请另行核对。
+2. 推荐保留旧资料，选择「新建主机环境」分配专用账号目录与 Chrome 资料。创建 VM 直接选「创建 VM」，无需清理 Mac。原装 NY 保持只读。
+3. 如需清理，先退出相关程序，再选择受管主机或逐项勾选历史缓存，阅读影响预览，单独确认后才会备份、处理并复查。历史目录只允许移动 `~/.claude/stats-cache.json` 和 `~/.claude/cache/changelog.md`。重置会备份并重新初始化专用 Chrome 资料，可能需要重设浏览器偏好、扩展和登录。专用命令目录为空或仅含上述缓存时一并重建，有其他内容则保留原目录，仅移动已知缓存。
+4. 在「私有备份」中预览恢复并确认。若操作中断，重新体检后先恢复中断项。备份保存在 `~/DevTools/state/claude-env-kit/backups/`，可能包含完整的浏览器资料，请勿上传或分享。若原位置已有新资料或归属发生变化，自动恢复会停止。保留两份资料，按备份时间在 Finder 核对，勿用旧资料覆盖新数据。
+
+移动资料不会注销账号。请在原应用中核对和退出旧账号，重新打开后再确认。系统钥匙串只由本人核对。项目、Skills、MCP、自定义配置、第三方工具和系统登录项不做自动清理。
+
+### 登录前后验收
+
+从主机详情、VM 列表或实例详情进入「验收」。先检查本机或运行中客机，再决定是否勾选并确认本次联网。确认后才使用下列目标，服务方可看到连接来源。验收不调用模型，不启动已停止的 VM。
+
+- **主机**　核对专用入口、变量过滤、目录、监听、TUN、IPv6 和 Chrome 策略。经专用代理访问 `api.ipify.org`、`api6.ipify.org`，并通过专用 Chrome 打开短时采样页，比较两端出口和 WebRTC 候选地址。无法核对 Chrome 的资料、启动参数或连接进程时不采信结果。HTTPS 域名连通性不能证明 DNS 没有泄漏。
+- **VM**　复用客机隔离诊断和出口检查，访问 `ipinfo.io`，必要时访问 `1.1.1.1`，启用信誉检查时还会访问 `fuck-claude.vercel.app`。实例保留最近的出口样本。WebRTC 检查可使用临时 Firefox 会话。两种环境的 WebRTC 检查均尝试访问 `stun.l.google.com`，VM 还会尝试 Google 的备用主机 `stun1.l.google.com`。请在专用客机 Firefox 内核对配置目录、参数和实际出口。
+
+VM 联网验收、自动出口检测和 Firefox 公网检测都要求 VM、启动与网络服务、防火墙、DNS、IPv6、时区、宿主代理、反向隧道及首跳检查通过。明确没有活动连接时可以继续采样，不能据此认定链路已通过实测。客机在下发 STUN 检测页和授权补测前分别检查隔离规则、接口与计数，无法核实时暂停该轮。
+
+同一控制台内，Firefox 发现 IP 暴露、Orca 就绪检查确认出口不符、本机固定出口检测失败或联网验收发现冲突后，该环境之前的联网验收结果作废。其他标签页会向本机服务复核，浏览器不支持标签页通知时在切回页面或定时复核时更新。未配对本身不表示出口不符。详情或验收发现必检项冲突后，原 Orca 就绪结论作废，修复后请手动核验。
+
+**如何看 VM Firefox 的 WebRTC 结果**
+
+- **本次隔离生效**　联网检测时，Firefox 先预热 1.6 秒，再记录对照计数并开始最长 6 秒的 ICE 采集。若采集超时、未发现 IP 且没有报错，会核对同一客机 `tun0` 的 UDP 丢弃计数。只有实时规则与配置一致、对照期未见同型小包，且至少 8 个 48 字节小包分布在 4 个或更多短时段，符合成对重传、间隔逐渐延长的特征，才给出此结论。大包和混杂时段不作证据。计数由客机共享，不能确认具体哪个包来自 Firefox。ICE 超时不计算完整参考分。
+- **自动补测**　联网检测时，只有首轮 WebRTC 协商成功、超时仍在采集、未见 IP 且没有报错，规则与计数持续正常，至少三个时段出现成对小包和重传迹象，但有混杂流量、证据不足时，才在同一诊断页重新建立连接，最多补测一次。补测另取对照和最长 6 秒的样本，两轮计数不相加。无流量、仅有大包、探测报错或规则漂移均不触发补测。报告的 `webrtc_attempts` 按顺序列出每轮结果和 UDP 判据。
+- **完成，未见 IP 暴露**　ICE 正常结束，零候选或仅见 mDNS 名称。仅记为已采样，无法由此确认 STUN 可达或 UDP 已阻断。
+- **无法确认**　超时且证据不足、采样异常、规则漂移或旧版结果。请核对隔离诊断后重新检测。
+- **发现 IP 暴露**　即使超时或有丢弃记录，也优先报告内网或公网 IP 候选。报告不显示地址，候选可能来自代理，无法据此认定是宿主机地址。
+
+**如何看主机结果**
+
+- 代理配置、本机 IPv6 默认路由和专用代理实测分别展示。返回有效 IPv6 地址表示出口可达。明确拒绝隧道、建立后断开只算本次信号。证书错误、一般 TLS 失败、DNS 失败、超时或证据不足时，网页暂停浏览器采样。
+- 主机详情和验收仅在你确认联网后做以下对照。若代理及其 DNS 均明确禁用 IPv6、本机无 IPv6 默认路由、固定 IPv4 出口匹配，且 IPv6 隧道建立后在收到服务端证书前握手中断，网页会经同一专用代理向 `api6.ipify.org:443` 请求两次隧道，再向 `api.ipify.org:443` 请求一次对照。三次均只发 CONNECT，不发 TLS 数据。只有前两次均无数据提前关闭且对照保持连接，才记录「本次未观察到 IPv6 出口」。这只描述本次目标，不能推断其他 IPv6 路径也被阻断。其余条件满足时可继续已授权的专用 Chrome 采样。独立入口和 VM 保留原有检查规则。
+- Chrome 完成 ICE 采集但没有候选，或仅有 mDNS 名称时，页面显示「已采样」和具体观察。未观察到 IP 暴露不能证明 STUN 可达或 UDP 已阻断。地址暴露、采集超时、STUN 错误、初始化失败与协商失败会分别说明。
+- **原装 NY** 只读。请先通过本人信任的原入口打开专用 Chrome，再在主机验收页重新检查，勾选并确认联网。网页使用系统工具经专用监听核对出口，不执行原装脚本。网络检查达到采样条件且已有 Chrome 参数匹配时，将页面给出的一次性链接复制到该窗口的地址栏打开，约一分钟内有效，勿分享。普通浏览器、其他进程或超时回调不计入结果。原装命令的变量过滤需本人另行确认。
+
+旧版受管入口可以继续运行。若「命令环境隔离」提示版本不一致，请先预览并确认入口更新，再做联网验收。专用命令过滤继承的 `OPENAI_*` 和 `NODE_OPTIONS`，依赖这些变量的工具请在各自的受信任配置内核对。
+
+本人完成登录后切换「登录后」重测，在专用 Claude Code 中用 `/status` 核对账号和认证方式。人工确认只在本页有效。结果最长保留三分钟，配置、进程、登录或网络变动后请重新检查。未测、无法确认和人工勾选均不代表实测通过，验收无法保证第三方风控结果。
+
+### 更新、修复与卸载
+
+- **控制台**　首页点「项目更新 → 检查新版本」才会访问 GitHub Releases。确认后再次核对清单，校验新包并切换入口，重新运行 `asvm` 生效。校验失败保留原版本。清单和压缩包来自同一 HTTPS 发行渠道，SHA-256 用于完整性核对，未提供独立签名。
+- **环境**　在主机隔离详情或 VM 列表点「维护」。先退出专用 Chrome 或停止 VM，再预览更新与修复或卸载。确认后重新核对归属和差异。未识别的旧环境保持原有运行方式。更改共享网络、客机应用或客机配置仍须走网页部署检查。
+- **卸载保留数据**　卸载把托管入口移入对应状态目录的私有备份。主机移除命令及应用入口，保留账号、浏览器数据、配置和监听。若接管了系统链接，请先恢复默认处理器。VM 移除宿主控制脚本、状态面板和已停止的启动服务文件，保留磁盘、凭据、配对工具、实例配置、进度与缓存。可再次点「维护 → 预览更新与修复」恢复入口。
+- **配置与升级隔离**　正式安装的 VM 配置唯一来源为 `~/DevTools/state/asvm/envs/<实例名>/`，源码模式仍使用工作区 `envs/<实例名>/`。控制台通过受信任的运行目录发现已有实例，不自动迁移配置或改写旧实例。项目升级与环境更新分别确认。
+
+## 从网页部署主机隔离和管理 VM
+
+创建第一个实例或继续上次部署时，按以下步骤操作。
+
+1. **选首跳。** 部署向导先检查本机已启用的 Clash Verge 订阅，也可指定已有的 Clash / Mihomo 兼容订阅文件。需要至少一个能从订阅或本地缓存解析出的代理节点。检查未通过时页面显示原因，可在补齐后重新检测。
+2. **填落地。** 填写或导入已有 VPS 的单个代理配置，再填预期公网 IPv4 和时区。落地连接地址用于验证宿主到 VPS 的首跳，预期公网 IP 用于验证客机的实际出口。选择实例名和要只读挂载的项目目录后，先预览改动。
+3. **开始部署。** 正式运行时，安装器通过宿主 Clash Verge 的 HTTP 或 mixed 监听实测首跳，创建或复用本工具管理的 Lima 实例，再从客机验证第二跳。两项通过才安装 Firefox/noVNC、Claude Code、Orca 和所选采集组件。需要修改共享 Clash 配置时，页面会提示确认维护时间，并在写入后提示本人重载。
+4. **看进度。** 刷新页面可继续查看同一次部署。遇到错误按步骤提示修正并重新预览，保留已创建的实例。验收通过后，当前页面自动进入该实例的详情。需要 Orca 派单时，在「登录与配对说明」点「在本机终端生成配对链接」，将链接添加到 Orca 的远程服务设置并以实例名保存，完成配对后在网页核验派单状态。核验会检查公网出口。[安装材料与配对说明](templates/guest/README.md#安装器创建的新实例)
+
+如果指定离线材料，预览会检查文件能否读取。每次部署或继续部署时，安装器会在写入共享配置前核对全部指定文件的 SHA-256，使用时再次校验。
+
+宿主下载 Ubuntu 镜像、Mihomo 和 Lima 时，进度显示尝试次数和已接收大小。每项最多尝试 3 次，共用 15 分钟。连续 30 秒低于 1 KiB/s 时中止本次传输。同一 SHA-256 的材料可续传，服务器拒绝续传时从头下载。
+
+Claude Code 和 Orca 在线下载时，部署进度会显示当前尝试次数和已接收字节数。连续 45 秒低于 1 KiB/s 时中止本次传输，每个包最多尝试 3 次，共用 20 分钟下载时限。中断后可重新预览并继续部署。仅续传同一 SHA-256 的材料，服务器拒绝续传时从头下载。完整性校验通过后才安装，也可指定本机离线材料。
+
 ## 在当前 Mac 上部署
 
-本机模式提供专用 Chrome 和 Claude Code 两个入口，沿用当前 macOS 用户的文件权限。已有 Claude-env-kit 的用户可选中原来的私有配置，继续使用同一个 Chrome 数据目录。先预览，再按需部署。
+从 `asvm` 首页打开「主机隔离 → 管理环境」。可直接查看原装 NY、本工具创建的独立环境和未完成的新部署。已有 NY 只读接入，不启动原装脚本，不复制凭据、浏览器或登录数据。主机隔离统一从网页部署。已有文件和运行入口不会自动迁移或删除。列表默认仅做本机检查，点「联网验证出口」才会通过专用连接访问 ipify。当前检查、上次部署、账号登录和 Orca 绑定各自独立。
 
-```sh
-./setup local --dry-run
-./setup local
-```
+1. 选择「新建环境」。如果缺少应用，逐项确认下载并按系统提示安装。在 Clash Verge 里导入获授权的订阅，选为当前配置，更新节点缓存。打开「代理」，确认有含可用节点的选择组。
+2. 输入环境名，选择出口组，填写提供方给出的固定公网 IPv4。网页安排专用端口、账号目录、浏览器数据、命令和应用。预览不会访问公网、启动应用或保存输入。
+3. 需要新增监听时，先确认维护时间。修改可能影响其他应用和 VM。网页会在私有目录备份后再写当前订阅扩展。按提示完全退出再重新打开 Clash Verge，或重新加载当前订阅。在环境列表点「继续部署」，重填尚未保存的地址。可刷新网页查看进度，服务中断后重新预览，之前的授权不会重放。
+4. 在规则模式下，将「如何准备网络 → 查看所需规则」中的拒绝规则放在可能匹配的分流规则之前，再重载。点击「验证并部署」后，只有指定出口实测相符才会保存新配置并发布入口。网页不会自动换组，也不会更改系统 PF、TUN 或 IPv6。
+5. 在环境详情复制完整的专属命令路径，粘贴到 Orca 新建的本机 Claude 配置档的可执行文件栏，不附加参数。选择该配置档并打开新会话，本人确认登录。专用 Chrome 从启动台打开，使用英文及限制非代理 UDP 的 WebRTC 策略。如果程序参数不匹配，先退出该环境的 Chrome 再重试。
 
-预览不下载依赖、不请求公网、不启动应用，也不写入配置。正式部署优先复用现有依赖。确有缺失时，交互界面会列出下载来源和安装位置，并在下载前询问。Chrome 和 Clash Verge 的首次应用安装由用户在 macOS 安装窗口确认。命令行依赖优先复用已有 `claude`，新装路径为 `~/DevTools/cli/claude-code/bin/claude`。[Chrome 官方下载说明](https://support.google.com/chrome/a/answer/12818048) · [Clash Verge Rev 发布页](https://github.com/clash-verge-rev/clash-verge-rev/releases) · [Claude Code 安装说明](https://code.claude.com/docs/en/setup)
+新环境仍沿用当前 macOS 用户的文件权限。以 `work` 为例，专属入口在 `~/DevTools/tools/claude-env-kit/hosts/work/bin/claude-work`，同目录的 `claude-env status --no-network` 仅核对本机设置，`claude-env status` 还会检查出口。启动会核对专用监听、组绑定、域名与 IPv4/IPv6 拒绝规则及优先级、实际出口，版本或帮助查询不访问公网。TUN 与 IPv6 配置作为状态检查单独展示。
 
-- **已有配置。** 使用默认的 `~/.config/claude-env-kit/config.env`，也可通过 `CLAUDE_ENV_CONFIG` 指定旧配置的绝对路径。配置应由当前用户所有，权限设为 `0600`。安装器不复制浏览器数据或账号凭据。已有专用浏览器目录按配置中的 `CHROME_DATA_DIR` 复用。
-- **首次配置。** 准备好授权使用的 Clash 订阅及预期出口 IPv4。按终端提示输入本机 HTTP 或 mixed 监听端口、预期出口，或根据[配置示例](native/config.example.env)准备仓库外的私有配置。正式部署会通过该监听访问 ipify 验证出口，检查通过后再发布启动入口。
-- **已有监听可直接复用。** 缺少专用监听时，可以选择当前订阅里已有的代理组。安装器先给出变更预览，离线校验候选配置，在你确认维护时间后才备份和写入。按提示手动重新加载订阅，或在需要修改订阅索引时退出再打开 Clash Verge。运行中的 VM 与本机应用都可能受这次重载影响，忙时直接暂停即可。原监听已存在但出口不匹配时，安装器停止，不自动换组。本机入口沿用 Mac 现有的 PF 防火墙与 IPv6 设置。
-- **部署结果。** 图形入口默认是 `~/Applications/Claude Chrome.app`。在项目目录调用 `"$HOME/DevTools/tools/claude-env-kit/bin/claude-env" cc` 可启动 Claude Code。安装本身不启动 Claude、清理 Cookie、操作钥匙串或退出正在使用的 Chrome。账号登录由本人在应用内完成。
-
-### 核对本机语言与专用环境
-
-已有本机私有配置时，在仓库根目录直接运行：
-
-```sh
-./setup local doctor --environment
-```
-
-报告列出 macOS 首选语言和地区、当前接收 `claude-cli://` 的应用及 Bundle ID、专用 Chrome 启动参数和各配置文件保存的语言偏好，以及匹配的 Claude Code 进程启动时的 `LANG`、`LC_ALL`。检查全程离线，无需启动应用或部署。安装本仓版本后也可运行 `"$HOME/DevTools/tools/claude-env-kit/bin/claude-env" doctor --environment`。
-
-默认按 `CHROME_DATA_DIR` 查 Chrome，按 `CLAUDE_CONFIG_DIR`（缺省为 `~/.claude`）和本项目的专用 HTTPS 代理匹配 Claude Code。要查另一套环境，可加 `--chrome-dir` 和 `--claude-dir`，各自传入目录的绝对路径。显式指定 `--claude-dir` 时按该目录匹配，并显示进程是否设置了 HTTPS 代理。
-
-核对某个终端启动的 Claude Code 时，保持该进程运行，再从另一终端执行检查。未发现匹配进程会标为 `NOT-RUN`。要核对 Chrome 实际发出的 `Accept-Language`，请在该专用 Chrome 的开发者工具 Network 中查看实际请求的 Request Headers。
+系统只允许一个默认 `claude-cli://` 入口。需要时，在已部署环境点击「设为默认入口」，核对前后应用并另行确认。网页登记并回读默认处理器，普通网页不受影响。专用链接经该环境的命令交给 Claude Code，识别到支持的终端启动请求后，使用 macOS 终端重新进入同一环境。不支持的地址或命令将被拒绝。要撤回，请选「恢复上一个处理器」并确认。若系统提示权限，请本人处理，再刷新核对。
 
 ## 仓库与本地边界
 
@@ -38,7 +104,8 @@ macOS Apple Silicon 隔离 AI Agent 沙箱环境的通用控制面与基础设�
 
 - **纳入 Git 跟踪**：
   - `host/`：宿主机控制面脚本（`ctl.sh`、`proxy-tunnel.sh`、`open-claude-browser.sh`）与状态面板/诊断组件（`status-panel.py`、`status-panel.html`、`guest-firefox-audit.py`），脚本强制读取部署目录的 `env.sh`，缺失即 fail-closed；
-  - `dashboard/`：状态面板的 React 源码、样式、本地资源与构建脚本（`build.mjs`），构建产物输出到 `host/status-panel.html`；
+  - `dashboard/` 包含管理控制台和独立面板共用的 React 源码、样式、本地资源与构建脚本。两个入口都使用 `host/status-panel.html`。
+  - `vmsetup/` 包含 VM 部署引擎、发行更新与完整控制台的本机 HTTP 服务。
   - `templates/`：macOS LaunchAgent 模板（`launchd/`：`vm`、`proxy-tunnel`、`agentspeed-key`）、新增实例的 Lima VZ 模板（`lima/sandbox.yaml.tmpl`）、`asvm` 快捷命令模板（`asvm.sh.tmpl`），以及客机非敏感脚本与 systemd/sshd 单元参考（`guest/`）；
   - `envs/example/`：脱敏后的示例实例配置（`env.sh` 与 `example-sandbox.yaml`）；
   - `bin/`、`scripts/`、`tests/`：部署与漂移检查脚本（`bin/deploy.sh`）、客机只读拉取脚本（`bin/sync-guest.sh`）、按需使用的宿主机受保护路径基线快照脚本（`scripts/host-snapshot.py`，不向实例目录复制），以及防回归与密钥防泄漏自检（`tests/test_suite.py`）。
@@ -48,9 +115,9 @@ macOS Apple Silicon 隔离 AI Agent 沙箱环境的通用控制面与基础设�
   - **实例运行态**（留在 `STATE_DIR` 或客机磁盘）：`.tunnel-enabled`、`.vm-lifecycle.lock`、`.browser.lock`、`.dashboard-egress-manual`、`.dashboard-egress-last.json`、`baseline.json` 与浏览器会话目录；旧版遗留的调度状态文件与 `schedule.log` 亦不入库（其中旧版 `schedule` LaunchAgent 以及部署脚本列举的 `.schedule-plist.sha256`、`.schedule-override`、`.schedule.lock`、`.drain-notified-date` 和 `.schedule-override.tmp.<数字>` 会在 `--diff` 时报告、`--dry-run` 时预告并在正式部署时自动清理，`schedule.log` 及其他同前缀文件不在清理清单内）；
   - **大体积二进制与磁盘镜像**：`mihomo-*.gz`、`orca-server-*.tar.gz`、`diffdisk`、`basedisk`。
 
-## 日常操作
+## 维护参考与旧版运行入口
 
-日常命令均指向实例 `env.sh` 中配置的 `STATE_DIR`。先在当前终端指定目标实例目录（以示例环境为例）：
+下列内部命令供旧环境、脚本和维护人员使用，均指向实例 `env.sh` 中配置的 `STATE_DIR`。先在当前终端指定目标实例目录（以示例环境为例）：
 
 ```sh
 STATE_DIR="$HOME/DevTools/state/example-sandbox-vm"
@@ -69,29 +136,11 @@ STATE_DIR="$HOME/DevTools/state/example-sandbox-vm"
 | `"$STATE_DIR/ctl.sh" browser` | 先从客机校验公网出口，再启动或打开客机原生 Firefox / noVNC 会话 |
 | `"$STATE_DIR/ctl.sh" browser-stop` | 关闭客机 Firefox 会话 |
 
-### 可选：`asvm` 快捷命令
-
-在本地 `envs/<env>/env.sh` 中设置 `ASVM_COMMAND_PATH`，指向 `PATH` 内以 `/asvm` 结尾的绝对路径（须为非符号链接的普通文件或尚不存在的路径），例如：
-
-```sh
-ASVM_COMMAND_PATH="$HOME/DevTools/containers/agent-sandbox-vm/bin/asvm"
-```
-
-部署时会自动生成并绑定当前实例，`--diff` 会同步核对内容与权限；多个实例应安装到不同目录。
-
-| 命令 | 对应操作 |
-| --- | --- |
-| `asvm --status` | 等同 `ctl.sh status`（不探测公网） |
-| `asvm --egress` | 等同 `ctl.sh status --egress` |
-| `asvm --ready [--json]` | 等同 `ctl.sh ready [--json]` |
-| `asvm --dashboard` | 等同 `ctl.sh dashboard` |
-| `asvm --start` | 等同 `ctl.sh vm-start` |
-| `asvm --stop` | 等同 `ctl.sh vm-stop` |
-| `asvm --help` | 显示可用参数 |
+旧版单实例快捷命令由 `ASVM_COMMAND_PATH` 指定，保留原有调用方式。新控制台不会创建单实例快捷命令。内部部署脚本遇到内容不同的同名入口会拒绝覆盖。
 
 ### Orca 派单前检查
 
-Orca 编排脚本可执行 `asvm --ready --json`，或直接执行 `"$STATE_DIR/ctl.sh" ready --json`。JSON 输出是一条脱敏记录，包含版本、UTC 检查时间、`ready`、`blockers`、`checks`、`egress` 和 `unverified`。省略 `--json` 时输出简短摘要。
+Orca 编排脚本可直接执行 `"$STATE_DIR/ctl.sh" ready --json`。JSON 输出是一条脱敏记录，包含版本、UTC 检查时间、`ready`、`blockers`、`checks`、`egress` 和 `unverified`。省略 `--json` 时输出简短摘要。
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -105,9 +154,11 @@ Orca 编排脚本可执行 `asvm --ready --json`，或直接执行 `"$STATE_DIR/
 
 ## 状态面板
 
-通过 `"$STATE_DIR/ctl.sh" dashboard` 或 `asvm --dashboard` 启动本机状态面板（仅监听 `127.0.0.1`，退出命令即关闭服务）。首屏并列展示「VPS 公网出口」与「Firefox 环境检测」，下方按三组折叠 23 项本机与客机检查（21 项必检 + 2 项观察），点击异常提示或单项可查看实测、预期与来源。
+从控制台进入实例详情即可查看状态和诊断结果。也可以通过 `"$STATE_DIR/ctl.sh" dashboard` 单独打开该实例的面板。独立面板只监听 `127.0.0.1`，退出命令即关闭该面板。独立面板使用部署目录里的版本，更新仓库源码不会改写已有实例。
 
-- **本机控制模式**：从已部署目录启动并经带控制凭证的启动链接打开。VM 运行时默认自动从客机检测一次公网出口（可通过「打开时自动检测」按实例关闭）；支持直接启停 VM（停止前需二次确认，沿用先切断反向隧道再停机）、写入出口历史，以及在 Firefox 未启动时临时拉起会话完成检测。
+面板并列展示「VPS 公网出口」与「Firefox 环境检测」，下方按三组折叠 23 项本机与客机检查（21 项必检 + 2 项观察），点击异常提示或单项可查看实测、预期与来源。
+
+- **本机控制模式**下，通过带控制凭证的启动链接进入控制台或独立面板。打开运行中实例的详情时，默认在首跳、隧道、网络服务、防火墙、DNS、IPv6 和时区检查通过后，从客机检测一次公网出口，可通过「打开时自动检测」按实例关闭。支持直接启停 VM、写入出口历史，以及在 Firefox 未启动时临时拉起会话完成检测。停机需要二次确认，先切断反向隧道再停止 VM。
 - **只读模式**（「源码预览 · 只读」或「只读视图 · 缺少控制凭证」）：禁止启停 VM、不自动探测公网、不写入偏好或出口历史，也不临时拉起 Firefox；仍可查看上次保存的出口样本、手动点击检测出口，或检测已打开的 Firefox 会话。
 
 ### 操作与联网边界
@@ -115,18 +166,24 @@ Orca 编排脚本可执行 `asvm --ready --json`，或直接执行 `"$STATE_DIR/
 | 操作 | 前提 | 公网请求 |
 | --- | --- | --- |
 | 「刷新状态」与 `ctl.sh status` | 任意模式 | 无（仅查宿主机、Lima 与客机内部） |
-| 打开面板时自动检测出口（默认开启） | 「本机控制」模式、VM 运行中且未关闭「打开时自动检测」 | 从客机请求 `ipinfo.io`；失败且非 SSH 失败或客机超时时，以 `1.1.1.1` 复核 HTTPS；可按配置查询信誉源 |
-| 「检测出口」/「重新检测出口」 | VM 运行中 | 同上 |
-| 「运行 Firefox 检测」 | VM 运行中；只读模式需已有 Firefox 会话 | 向 Google STUN 探测 WebRTC；若需临时启动 Firefox，会先经 `ipinfo.io` 校验出口 |
-| 「仅检查浏览器配置」（位于「检测明细」内） | 同上 | Firefox 已打开时无公网请求；若需临时启动 Firefox，会先经 `ipinfo.io` 校验出口 |
+| 打开面板时自动检测出口（默认开启） | 「本机控制」模式、VM 运行中、网络隔离检查通过且未关闭「打开时自动检测」 | 从客机请求 `ipinfo.io`；失败且非 SSH 失败或客机超时时，以 `1.1.1.1` 复核 HTTPS；可按配置查询信誉源 |
+| 「检测出口」/「重新检测出口」 | VM 运行中 | 同上。隔离未确认时，手动检测可能暴露当前出口，结果仅供诊断 |
+| 「运行 Firefox 检测」 | VM 运行中且网络隔离检查通过，只读模式需已有 Firefox 会话 | 向 Google 的 `stun.l.google.com` 和 `stun1.l.google.com` 探测 WebRTC，服务方可看到来源。若需临时启动 Firefox，会先经 `ipinfo.io` 校验出口 |
+| 「仅检查浏览器配置」（位于「检测明细」内） | VM 运行中，只读模式或隔离未确认时仅检查已打开的会话 | Firefox 已打开时无公网请求。若需临时启动 Firefox，会先经 `ipinfo.io` 校验出口 |
 
 ### 诊断项说明
 
-- **VPS 公网出口**：深色卡片对齐展示实测与预期 IP；「出口明细」提供地区、归属（ASN / Org）与三方时区校验。超过 5 分钟的结果标为「待复测」；重新打开面板会先回显上次保存的样本。
+- **VPS 公网出口**：深色卡片对齐展示实测与预期 IP；「出口明细」提供地区、归属（ASN / Org）与三方时区校验。超过 5 分钟的结果标为「待复测」；重新打开面板会先回显上次保存的样本。控制台详情或验收检测到出口与预期不符时，原派单就绪结果立即作废，恢复后须重新核验。
 - **IP 纯净度（可选）**：在实例 `env.sh` 设置 `DASHBOARD_IP_REPUTATION_SOURCE="fuckclaude"` 并部署后，仅在状态面板出口检测取得出口 IP 时向 FuckClaude 公开接口查询一次（`ctl.sh status`、`ctl.sh status --egress` 与 Firefox 启动前出口校验均不触发）。原站所见 IP 与本次采样一致且返回有效评分时，「出口明细」显示综合评分（满分 100，越高代表信誉越好）、等级（部分来源不可用时注明「部分来源」），以及 `proxycheck.io` 与 `AbuseIPDB` 状态；未返回评分时显示具体原因（如上游未配置、降级或数据不足）。`ipwho.is` 状态单独列在「原站地理与归属数据」下。
 - **Firefox 环境检测**：报告区显示覆盖项数；完整采样（含公网 STUN）后显示第三方参考分（仅供环境自查），部分采样或仅检查浏览器配置时不计算完整参考分。临时启动的 Firefox 会话在检测完成后自动关闭。
 
-## 新建、部署与验收
+## 开发与发行
+
+开发者可在仓库运行 `./setup web`，前台服务需保留终端。`./setup vm` 已退役。测试前端运行 `node dashboard/check.mjs`、`node dashboard/build.mjs` 和 `node dashboard/build.mjs --check`。执行 `python3 tests/test_suite.py`、`bash native/tests/test_all.sh` 和 `python3 -B -m unittest discover -s tests -p 'test_*.py'`。如需运行可选离线校验，设置 `ASVM_TEST_MIHOMO` 为本机已有的可执行文件。
+
+在干净、已验收的源码上执行 `python3 -I -B scripts/build-release.py 1.0.0 /tmp/asvm-1.0.0`（版本号与未占用的仓库外目录按实际替换）。检查 `vmsetup/release.py` 中的白名单及生成的清单。发行时将 `install.sh`、`release.json`、`asvm-macos-arm64.zip` 一起附在同一版本的 GitHub Release（如 `v1.0.0`），核对下载和校验后再设为最新。升级端只接受更高的三段数字版本和当前认可的文件清单。白名单变化时须先设计升级兼容路径。
+
+## 旧版实例的源码维护与验收
 
 以仓库示例 `envs/example/` 为参考，区分以下配置标识：
 
@@ -202,9 +259,10 @@ STATE_DIR="$HOME/DevTools/state/example-sandbox-vm"
 /usr/bin/python3 -I host/status-panel.py "$STATE_DIR"
 ```
 
-修改 `dashboard/` 下的 React 源码或样式后，在仓库根目录重新构建并校验 `host/status-panel.html`（使用 Node.js、npm 与锁定依赖；图像、脚本与样式均内联打包，运行时仅需系统 Python）：
+修改 `dashboard/` 下的 React 源码或样式后，在仓库根目录自检、构建并校验 `host/status-panel.html`。新控制台使用 TypeScript、React Router、CSS Modules 和 Lucide，复用已有的 React 诊断组件。以下命令使用 Node.js 24 和 npm。构建脚本在临时目录安装锁定依赖，执行类型检查，再通过 Vite 将图像、脚本与样式打包到同一个文件。
 
 ```sh
+node dashboard/check.mjs
 node dashboard/build.mjs && node dashboard/build.mjs --check
 ```
 

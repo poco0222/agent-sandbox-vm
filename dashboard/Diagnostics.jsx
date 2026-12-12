@@ -23,9 +23,6 @@ import {
   label,
   normalizeEnvStatus,
   normalizeSignalStatus,
-  probe,
-  runFirefoxAudit,
-  setAutoEgress,
   signalBadgeInfo,
   signalLabels,
   time,
@@ -133,7 +130,7 @@ export function ExitArea({ state, disabled, open }) {
   if (s?.status === "pass") {
     const guestZone = state.local?.checks?.guest_tz?.system_tz;
     const triKnown = s.actual?.timezone && s.expected?.timezone && guestZone;
-    const tri = computeTriTimezoneStatus(s);
+    const tri = computeTriTimezoneStatus(s, state.local);
     summary =
       "出口 IP 匹配，" +
       (tri.startsWith("一致")
@@ -216,11 +213,12 @@ export function ExitArea({ state, disabled, open }) {
           )}
         </div>
       </div>
+      {state.isolationWarning && <p role="alert">网络隔离未确认，已暂停自动检测。手动检测会访问公网，可能暴露当前出口，结果仅供诊断。</p>}
       <div className="actions">
         <button
           id="probe"
           className="primary"
-          onClick={probe}
+          onClick={() => state.probe()}
           disabled={disabled}
         >
           <Icon name="refresh" />
@@ -242,7 +240,7 @@ export function ExitArea({ state, disabled, open }) {
                   state.confirmingStop,
                 )
               }
-              onChange={(e) => setAutoEgress(e.target.checked)}
+              onChange={(e) => state.setAutoEgress(e.target.checked)}
             />
             <span className="switch-track" aria-hidden="true">
               <i />
@@ -300,7 +298,7 @@ export function ExitReport({ state }) {
             ["实测出口时区", s.actual?.timezone || "—"],
             ["预期时区", s.expected?.timezone || "—"],
             ["当前客机时区", state.local?.checks?.guest_tz?.system_tz || "—"],
-            ["三方时区校验", computeTriTimezoneStatus(s)],
+            ["三方时区校验", computeTriTimezoneStatus(s, state.local)],
             ["检测结果", egressReason(s)],
             ["检查来源", source],
             ["原站地理与归属数据", sources && `ipwho.is · ${sourceStatus(sources.ipwho)}`],
@@ -331,12 +329,20 @@ function auditView(a, local) {
     (a.status === "not_run" ||
       a.status === "error" ||
       (a.status === "unknown" && !signals.length));
-  const count = a?.coverage?.measured ?? signals.filter(measuredSignal).length;
+  const rtc = a?.webrtc;
+  const webrtc = !a ? "待采样" : rtc?.title || (a.mode === "local" ? "未测公网 STUN" : "无法确认");
+  const detail = rtc?.detail || "旧版或无效样本，请重新检测。";
+  for (const sig of signals.filter(s => /^webrtc/i.test(s.id))) {
+    sig.raw = webrtc;
+    if (!rtc || rtc.state === "unknown" || rtc.state === "pass") sig.status = "unknown";
+  }
+  const count = signals.filter(measuredSignal).length;
   const total = a?.coverage?.total ?? (signals.length || 10);
   const complete =
     a?.mode === "stun" &&
+    ["observed", "fail"].includes(rtc?.state) &&
     a.coverage?.complete === true &&
-    count === total &&
+    count === total && total === 10 &&
     Number.isFinite(a.score);
   const reason = error
     ? label(a.reason || a.error || "audit_failed")
@@ -348,19 +354,6 @@ function auditView(a, local) {
   const target = a?.expected_tz || local?.checks?.guest_tz?.expected_tz;
   const tzMatch =
     a?.tz_matches_expected ?? (zone && target ? zone === target : null);
-  const rtc = signals.find((s) => /^webrtc/i.test(s.id));
-  let webrtc = "待采样";
-  if (a && !error) {
-    if (a.mode === "local") webrtc = "未测公网 STUN";
-    else if (complete && a.coverage.note === "complete_udp_blocked")
-      webrtc = "UDP 已阻断";
-    else if (rtc && measuredSignal(rtc))
-      webrtc =
-        normalizeSignalStatus(rtc) === "hit"
-          ? "命中检测信号"
-          : "未命中检测信号";
-    else webrtc = "采样未完成";
-  }
   return {
     signals,
     error,
@@ -372,6 +365,7 @@ function auditView(a, local) {
     target,
     tzMatch,
     webrtc,
+    detail,
   };
 }
 export function FirefoxArea({ state, disabled, open }) {
@@ -388,12 +382,16 @@ export function FirefoxArea({ state, disabled, open }) {
   ).length;
   let mood = "idle";
   let title = "等待采样",
-    summary = "检查浏览器环境，并通过 Google STUN 检测 WebRTC。";
+    summary = "联网检测将使用 Google 的两台 STUN 主机。";
   if (a) {
     if (v.error) {
       mood = "unavailable";
       title = a.status === "not_run" ? "未检测" : "检测未完成";
       summary = v.reason;
+    } else if (a.webrtc?.state === "fail") {
+      title = v.webrtc;
+      mood = v.complete ? bandLabel(a.score, a.band)[1] : "partial";
+      summary = v.detail;
     } else if (v.complete) {
       const [risk, tone] = bandLabel(a.score, a.band);
       title = risk.split(" ")[0];
@@ -407,13 +405,15 @@ export function FirefoxArea({ state, disabled, open }) {
         a.mode === "local" && v.count === v.total - 1
           ? "本地采样完成"
           : "部分采样完成";
-      summary = v.reason;
+      summary = a.webrtc?.state === "pass"
+        ? "ICE 超时，未见 IP，客机 UDP 丢弃计数符合重传节奏。"
+        : a.webrtc?.state === "unknown" ? v.detail : v.reason;
     }
   }
   if (a?.stale) {
     mood = "stale";
     title = "样本待重测";
-    summary = "运行状态或会话已变化，以下为上次结果。";
+    summary = "运行状态、隔离检查或会话已变化，以下为上次结果。";
   }
   if (stopped) {
     mood = "unavailable";
@@ -498,7 +498,7 @@ export function FirefoxArea({ state, disabled, open }) {
                     sig
                       ? signalName(sig) +
                         " · " +
-                        signalBadgeInfo(normalizeSignalStatus(sig))[0]
+                        (/^webrtc/i.test(sig.id) ? v.webrtc : signalBadgeInfo(normalizeSignalStatus(sig))[0])
                       : undefined
                   }
                 />
@@ -511,7 +511,7 @@ export function FirefoxArea({ state, disabled, open }) {
         <Facts
           items={[
             ["浏览器时区", v.zone],
-            ["WebRTC", v.webrtc],
+            ["WebRTC", !old ? v.webrtc : a.webrtc?.state === "fail" ? "上次 · " + v.webrtc : "待重测"],
           ]}
         />
         <div className="sample-meta">
@@ -523,13 +523,16 @@ export function FirefoxArea({ state, disabled, open }) {
           )}
         </div>
       </div>
+      {state.isolationWarning && <p role="alert" className="problem">
+        {state.isolationReason}未通过或无法确认，已暂停公网探测。可在「检测明细」中仅检查已打开的 Firefox 会话。
+      </p>}
       <div className="actions">
         <button
           id="firefox-audit-stun"
           className="primary"
-          title={"向 Google STUN 发送探测。" + sessionHint}
-          disabled={disabled}
-          onClick={() => runFirefoxAudit("stun")}
+          title={"向 stun.l.google.com 和备用主机 stun1.l.google.com 发送探测，服务方可看到来源。计数受干扰时可能在原页面补测一次。" + sessionHint}
+          disabled={disabled || state.isolationWarning}
+          onClick={() => state.runFirefoxAudit("stun")}
         >
           {state.busy === "firefox-stun" ? "正在完整检测…" : "运行 Firefox 检测"}
         </button>
@@ -551,7 +554,7 @@ export function FirefoxReport({ state }) {
     dev = a.device || {},
     env = extractEnvChecksMap(a);
   const historical =
-    a.stale || state.busy.startsWith("firefox-") || state.opRunning;
+    a.stale || state.busy.startsWith("firefox-") || state.opRunning || state.localError;
   const mode = a.mode === "stun" ? "含公网 STUN" : "仅本地";
   const summary = v.error
     ? v.reason
@@ -595,7 +598,7 @@ export function FirefoxReport({ state }) {
                             : "—"}
                         </td>
                         <td className={st === "hit" ? "problem" : ""}>
-                          {signalBadgeInfo(st)[0]}
+                          {st === "unknown" && /^webrtc/i.test(sig.id) ? "不计分" : signalBadgeInfo(st)[0]}
                         </td>
                       </tr>
                     );
@@ -654,7 +657,7 @@ export function FirefoxReport({ state }) {
                         ? "一致"
                         : "不匹配",
                   ],
-                  ["WebRTC", v.webrtc],
+                  ["WebRTC", v.webrtc + "。" + v.detail],
                   ["采样覆盖", v.count + " / " + v.total],
                 ]}
               />

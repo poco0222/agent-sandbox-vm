@@ -3,6 +3,7 @@
 
 import errno
 import fcntl
+from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 import json
@@ -63,16 +64,54 @@ def resolve_node():
     return str(Path(node).absolute())
 
 
+PROFILE_HOME = r"\$(?:\{HOME\}|HOME(?![A-Za-z0-9_]))"
+PROFILE_EXPANSION = r"\$(?=[A-Za-z0-9_@*#?$!{(-])"
+PROFILE_PART = re.compile(rf"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|{PROFILE_HOME}|"""
+                          rf"""\$(?![A-Za-z0-9_@*#?$!{{(-])|[^\s'"\\$`;&|<>()~\x00]""")
+PROFILE_DOUBLE = re.compile(rf"""\\["\\$`]|{PROFILE_HOME}|{PROFILE_EXPANSION}|`""")
+
+
 def parse_env_sh(path, home=None):
+    """Read literal assignments and HOME references without evaluating the shell profile."""
     vals = {}
     home_str = str(home if home is not None else Path.home())
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
+
+    def expand_double(match):
+        part = match[0]
+        if part.startswith("\\"):
+            return part[1:]
+        if part in ("$HOME", "${HOME}"):
+            return home_str
+        raise ValueError
+
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.lstrip()
         if not line or line.startswith("#"):
             continue
-        m = re.fullmatch(r'([A-Z0-9_]+)="([^"]*)"', line)
-        if m:
-            vals[m.group(1)] = m.group(2).replace("$HOME", home_str)
+        assignment = re.match(r"[A-Z_][A-Z0-9_]*=", line)
+        error = f"unsupported shell profile assignment at line {number}"
+        if not assignment:
+            raise ValueError(error)
+        parts = []
+        end = assignment.end()
+        while (match := PROFILE_PART.match(line, end)) is not None:
+            part = match[0]
+            end = match.end()
+            if part.startswith("'"):
+                parts.append(part[1:-1])
+            elif part.startswith('"'):
+                try:
+                    parts.append(PROFILE_DOUBLE.sub(expand_double, part[1:-1]))
+                except ValueError:
+                    raise ValueError(error) from None
+            elif part in ("$HOME", "${HOME}"):
+                parts.append(home_str)
+            else:
+                parts.append(part.removeprefix("\\"))
+        remainder = line[end:]
+        if remainder and not re.fullmatch(r"[ \t]+(?:#.*)?", remainder):
+            raise ValueError(error)
+        vals[assignment[0][:-1]] = "".join(parts)
     return vals
 
 
@@ -300,6 +339,40 @@ def test_shell_syntax():
         r = run([shell, "-n", str(script)])
         assert r.returncode == 0, f"{shell} -n failed for {script}: {r.stderr}"
     print(f"[PASS] shell syntax ({len(scripts)} files)")
+
+
+def test_shell_profile_parsing():
+    with tempfile.TemporaryDirectory(prefix="agent-sandbox-profile-") as td:
+        home = Path(td) / "a home"
+        profile = Path(td) / "env.sh"
+        marker = Path(td) / "unexpected"
+        literal = "a path with spaces, 'quotes', $HOME, #, and ;"
+        profile.write_text(
+            'LEGACY="$HOME/state with # marker" # inline comment\n'
+            'BRACED=${HOME}/state\n'
+            'PORT=7897\n'
+            "EMPTY=''\n"
+            f"LITERAL={shlex.quote(literal)}\n"
+            r'ESCAPED="\$HOME\q"' + "\n"
+            r"BARE=escaped\ value\ \$HOME" + "\n",
+            encoding="utf-8",
+        )
+        assert parse_env_sh(profile, home=home) == {
+            "LEGACY": str(home / "state with # marker"), "BRACED": str(home / "state"),
+            "PORT": "7897", "EMPTY": "", "LITERAL": literal, "ESCAPED": r"$HOME\q",
+            "BARE": "escaped value $HOME",
+        }
+        for unsafe in (f'FIELD="$(touch {shlex.quote(str(marker))})"',
+                       f"FIELD=ok; touch {shlex.quote(str(marker))}",
+                       'FIELD="$PATH"', 'FIELD="unterminated', "FIELD=one two", "touch unexpected"):
+            profile.write_text(unsafe + "\n", encoding="utf-8")
+            try:
+                parse_env_sh(profile, home=home)
+            except ValueError:
+                continue
+            raise AssertionError("unsupported shell profile syntax was accepted")
+        assert not marker.exists(), "shell profile commands must stay inert"
+    print("[PASS] shell profile literal assignments, quoting, and HOME expansion")
 
 
 def test_lima_yaml_validation():
@@ -855,6 +928,12 @@ def test_env_yaml_guest_consistency():
     print(f"[PASS] env.sh <-> Lima YAML <-> guest assets consistency ({checked_envs} env(s))")
 
 
+def isolated_controller(source, sock):
+    default = 'f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock"'
+    assert source.count(default) == 1, "Could not isolate the default controller"
+    return source.replace(default, repr(str(sock)))
+
+
 def test_clash_first_hop_offline():
     """Offline mock Unix-socket tests for clash_first_hop_status() embedded in host/ctl.sh (isolated HOME)."""
     ctl_text = (REPO / "host/ctl.sh").read_text(encoding="utf-8")
@@ -872,11 +951,7 @@ def test_clash_first_hop_offline():
     def run_case(responses, expect_rc, label, expected_checks):
         with tempfile.TemporaryDirectory(prefix="clash-mock-") as td:
             sock_path = os.path.join(td, "mock.sock")
-            patched_src = script_src.replace(
-                'candidates = [f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock"]',
-                f'candidates = [{sock_path!r}]',
-            )
-            assert patched_src != script_src, "Failed to patch Clash socket candidates in host/ctl.sh"
+            patched_src = isolated_controller(script_src, sock_path)
             seen_auth = []
 
             class Handler(BaseHTTPRequestHandler):
@@ -1016,9 +1091,7 @@ for name in ("stat", "lstat", "readlink", "access", "open"):
 builtins.open = guarded(builtins.open)
 '''
         reviewer.write_text(guard + reviewer_source)
-        proxy_socket = 'candidates = [f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock"]'
-        assert proxy_socket in ctl_source
-        ctl_source = ctl_source.replace(proxy_socket, f"candidates = [{str(sock)!r}]")
+        ctl_source = isolated_controller(ctl_source, sock)
         ctl_source = ctl_source.replace("/usr/bin/nc", shlex.quote(str(mock_bin / "nc")))
         ctl_source = ctl_source.replace("/usr/bin/ssh", shlex.quote(str(mock_bin / "ssh")))
         browser_source = (REPO / "host/open-claude-browser.sh").read_text().replace(
@@ -1050,6 +1123,14 @@ elif tool == "launchctl":
 elif tool == "nc":
     sys.exit(int(mode.get("proxy_down", False)))
 elif tool == "orca":
+    if mode.get("orca") == "unpaired":
+        message = (f"Unknown Orca server in --environment {{sys.argv[3]}}: "
+                   f"no paired Orca server is named or has id {{sys.argv[3]}}.")
+        print(json.dumps(dict(ok=False, error=dict(code="invalid_argument", message=message,
+                              data=dict(knownEnvironments=[{raw_error!r}], knownSshTargets=[])))))
+        sys.exit(1)
+    if mode.get("orca") == "timeout":
+        time.sleep(7)
     runtime = {{"reachable": True, "state": "ready", "connectionState": mode.get("orca", "connected")}}
     print(json.dumps({{"ok": True, "result": {{"runtime": runtime}}}}))
 elif tool == "systemctl":
@@ -1171,6 +1252,9 @@ else:
             lock.write_text("1\n")
             check("host_proxy_fail", proxy_down=True, text=True)
             check("orca_fail", orca="disconnected")
+            check("orca_unknown", orca="timeout")
+            unpaired = check("orca_unpaired", orca="unpaired")
+            assert unpaired["checks"]["orca"] == "fail" and unpaired["checks"]["firewall"] == "skipped"
             answers["/configs"]["mode"] = "direct"
             check("clash_rules_fail")
             answers["/configs"]["mode"] = "rule"
@@ -1197,6 +1281,23 @@ else:
             binary.chmod(0o700)
             success = check(expected_calls=both, egress_status="pass")
             assert set(success["checks"].values()) == {"pass"}, success
+            pinned_profile = profile + f'FIRST_HOP_SHA256={sha256(node.encode("utf-8")).hexdigest()}\n'
+            env_file.write_text(pinned_profile)
+            env["FIRST_HOP_SHA256"] = "0" * 64
+            check(expected_calls=both, egress_status="pass")
+            other_node = "FixtureOtherNode"
+            answers["/proxies"]["proxies"][other_node] = {"type": "Shadowsocks"}
+            answers["/rules"]["rules"][0]["proxy"] = other_node
+            answers["/connections"]["connections"][0]["chains"] = [other_node]
+            check("clash_rules_fail")
+            env_file.write_text(profile)
+            check(expected_calls=both, egress_status="pass")
+            env_file.write_text(pinned_profile)
+            answers["/rules"]["rules"][0]["proxy"] = node
+            answers["/connections"]["connections"][0]["chains"] = [node]
+            check(expected_calls=both, egress_status="pass")
+            env_file.write_text(profile)
+            del env["FIRST_HOP_SHA256"]
             binary.unlink()
             binary.symlink_to("real-binary")
             check(expected_calls=both, egress_status="pass", argv=[str(asvm), "--ready", "--json"])
@@ -1229,6 +1330,52 @@ else:
             server.server_close()
             thread.join(timeout=2)
     print(f"[PASS] Orca readiness ({case_count} isolated CLI cases, real Clash parser and PATH resolution)")
+
+
+def test_shared_console_artifact():
+    """Both launchers serve the shipped app without Node or a frontend dev server."""
+    template = (REPO / "host/status-panel.html").read_bytes()
+    with tempfile.TemporaryDirectory(prefix="sandbox-console-") as td:
+        home = Path(td).resolve()
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        deployed = home / "standalone"
+        deployed.mkdir(mode=0o700)
+        (deployed / "env.sh").touch(mode=0o600)
+        for name in ("status-panel.py", "status-panel.html"):
+            shutil.copy2(REPO / "host" / name, deployed / name)
+        for mode, command in (
+            ("console", [REPO / "setup", "web", "--no-open"]),
+            ("control", [sys.executable, "-I", deployed / "status-panel.py", "--no-open", deployed]),
+            ("readonly", [sys.executable, "-I", REPO / "host/status-panel.py", "--no-open", deployed]),
+        ):
+            proc = subprocess.Popen(command, cwd=home, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                address = urlsplit(proc.stdout.readline().decode().strip())
+                assert address.hostname == "127.0.0.1" and address.port, mode
+                conn = HTTPConnection(address.hostname, address.port, timeout=5)
+                try:
+                    conn.request("GET", "/")
+                    response = conn.getresponse()
+                    page = response.read()
+                    assert response.status == 200, mode
+                    script = re.search(rb'<script nonce="([\w-]+)">', page)
+                    assert script, f"{mode} did not serve the inline app with a nonce"
+                    nonce = script[1]
+                    policy = response.getheader("Content-Security-Policy")
+                    for directive in ("script-src", "style-src"):
+                        assert f"{directive} 'nonce-{nonce.decode()}'" in policy, mode
+                    expected = template.replace(b"__PANEL_MODE__", mode.encode()).replace(b"__PANEL_NONCE__", nonce)
+                    assert page == expected, mode
+                    if mode == "console":
+                        assert address.fragment.startswith("write=") and address.fragment[6:].encode() not in page
+                    else:
+                        assert not address.fragment, mode
+                finally:
+                    conn.close()
+            finally:
+                proc.terminate()
+                proc.communicate(timeout=6)
+    print("[PASS] shared HTML and nonce policy for setup, deployed control, and read-only preview")
 
 
 def test_dashboard_local_request_boundary():
@@ -1476,13 +1623,18 @@ def test_dashboard_control_and_concurrency():
         ctrl_ctl = state_dir / "ctl.sh"
         ctrl_ctl.write_text(
             f'''#!/usr/bin/env python3
-import os, sys, time
+import json, os, sys, time
 from pathlib import Path
 
 mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
 if cmd == "status" and sys.argv[2:3] == ["--json"]:
-    print('{{"environment":"ctrl-test","checks":{{"vm":{{"status":"pass","value":"Running"}}}}}}')
+    required = ("vm", "vm_agent", "host_proxy", "tunnel_agent", "tunnel_listener", "firewall",
+                "nftables.service", "systemd-networkd.service", "mihomo.service", "clash_rules",
+                "dns_isolation", "ipv6_isolation", "guest_tz", "clash_connections")
+    checks = dict.fromkeys(required, dict(status="pass"))
+    checks["vm"] = dict(status="pass", value="Running")
+    print(json.dumps(dict(environment="ctrl-test", checks=checks)))
     sys.exit(0)
 if cmd == "tunnel-stop":
     print("tunnel cut")
@@ -1997,7 +2149,7 @@ sys.exit(main())
         import socket as _socket
         proxy_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
         proxy_srv.bind(("127.0.0.1", 0))
-        proxy_srv.listen(4)
+        proxy_srv.listen(16)
         ephemeral_proxy_port = proxy_srv.getsockname()[1]
 
         class _UnixSrv(socketserver.UnixStreamServer):
@@ -2050,6 +2202,10 @@ case "$cmd" in
     printf 'extra\\tguest_fonts\\t{"status":"info","value":"none","sc_hits":[],"tc_hits":[],"vendor_hits":[]}\\n'
     ;;
   *"ss -H -ltn"*) exit 0 ;;
+  *"claude-browser-session.sh egress")
+    printf '{"ip":"203.0.113.10","timezone":"America/Los_Angeles"}\n'
+    ;;
+  *"claude-browser-session.sh status") printf 'active\n' ;;
   *"claude-browser-session.sh"*)
     printf 'active\\ninv_e2e_99\\n'
     ;;
@@ -2061,10 +2217,7 @@ esac
             st_dir = tmp / "state"
             st_dir.mkdir(mode=0o700)
             ctl_src = (REPO / "host/ctl.sh").read_text(encoding="utf-8").replace("/usr/bin/ssh", str(fake_ssh))
-            ctl_src = ctl_src.replace(
-                'candidates = [f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock"]',
-                f"candidates = [{mock_clash_sock!r}]",
-            )
+            ctl_src = isolated_controller(ctl_src, mock_clash_sock)
             (st_dir / "ctl.sh").write_text(ctl_src, encoding="utf-8")
             (st_dir / "ctl.sh").chmod(0o700)
             br_src = (REPO / "host/open-claude-browser.sh").read_text(encoding="utf-8").replace("/usr/bin/ssh", str(fake_ssh))
@@ -2091,6 +2244,30 @@ esac
             assert e2e_checks["mount_boundary"]["status"] == "pass" and e2e_checks["mount_boundary"]["value"] == "no_mounts"
             assert e2e_checks["firewall"]["note"] == "rules_only_no_fault_drill"
             assert e2e_checks["guest_tz"]["status"] == "pass" and e2e_checks["guest_fonts"]["status"] == "info"
+
+            env_text += f'FIRST_HOP_SHA256={sha256(b"US-1").hexdigest()}\n'
+            (st_dir / "env.sh").write_text(env_text)
+            domain = f"gui/{os.getuid()}"
+            env_name = parse_env_sh(st_dir / "env.sh")["ENV_NAME"]
+            lc_state.write_text(json.dumps({"loaded": {f"{domain}/local.{env_name}.{label}": {"state": "running"}
+                                                      for label in ("vm", "proxy-tunnel")}}))
+            controls = str(st_dir / "ctl.sh")
+            env = make_isolated_env(fake_home, fake_bin, extra={"FIRST_HOP_SHA256": "0" * 64})
+            healthy = run([controls, "status", "--egress"], env=env)
+            assert healthy.returncode == 0, healthy
+            group = clash_responses["/proxies"]["proxies"]
+            group["US-2"] = {"type": "Shadowsocks"}
+            group["EntryGroup"]["now"] = "US-2"
+            clash_responses["/connections"]["connections"][0]["chains"] = ["US-2", "EntryGroup"]
+            shifted = run([controls, "status", "--egress"], env=env)
+            assert shifted.returncode == 1 and "differs from the bound node" in shifted.stdout, shifted
+            shifted_json = run([controls, "status", "--json"], env=env)
+            checks = json.loads(shifted_json.stdout)["checks"]
+            assert checks["clash_rules"]["status"] == checks["clash_connections"]["status"] == "fail", checks
+            group["EntryGroup"]["now"] = "US-1"
+            clash_responses["/connections"]["connections"][0]["chains"] = ["US-1", "EntryGroup"]
+            recovered = run([controls, "status", "--egress"], env=env)
+            assert recovered.returncode == 0, recovered
         finally:
             clash_srv.shutdown()
             clash_srv.server_close()
@@ -2124,7 +2301,7 @@ def test_guest_firefox_audit():
     exec(compile(audit_py.read_text(encoding="utf-8"), str(audit_py), "exec"), ns)
     collector_src = ns["GUEST_COLLECTOR_SOURCE"]
 
-    def run_collector_case(session_sh_body, systemctl_body, extra_env=None, start_if_needed=False):
+    def run_collector_case(session_sh_body, systemctl_body, extra_env=None, start_if_needed=False, monitor=False):
         with tempfile.TemporaryDirectory(prefix="sandbox-collector-") as td:
             c_home = Path(td) / "home"
             (c_home / ".local/bin").mkdir(parents=True)
@@ -2138,6 +2315,21 @@ def test_guest_firefox_audit():
             sys_ctl.chmod(0o700)
             env_c = make_isolated_env(c_home, c_bin, extra=extra_env)
             args = ["start-if-needed"] if start_if_needed else []
+            if monitor:
+                sudo = c_bin / "sudo"
+                sudo.write_text('#!/bin/sh\n[ "$1 $2 $3 $4 $5" = "-n -u fixture -H --" ] || exit 9\nshift 5\nexec "$@"\n')
+                sudo.chmod(0o700)
+                source = "collector = " + repr(collector_src) + "\n" + ns["GUEST_MONITOR_SOURCE"]
+                source = source.replace("user, port, *args =", """
+def snapshot(port):
+    age = time.monotonic() - started if "started" in globals() else -1
+    n = 2 * sum(age >= t for t in (0.03, 0.13, 0.33, 0.73, 1.53, 3.13))
+    large = int(age >= 0.5) + int(age >= 2.7)
+    return "verified", "1", n + large, 48*n + 1280*large
+user, port, *args =""")
+                if isinstance(monitor, str):
+                    source = source.replace("user, port, *args =", monitor + "\nuser, port, *args =")
+                return run([sys.executable, "-I", "-", "fixture", "17898", *args], input=source, env=env_c, timeout=25)
             return run([sys.executable, "-I", "-", "local", *args], input=collector_src, env=env_c)
 
     # 2a. Inactive browser -> fast not_run without calling open
@@ -2153,7 +2345,7 @@ def test_guest_firefox_audit():
     with tempfile.TemporaryDirectory(prefix="sandbox-cb-") as td:
         probe_res_path = Path(td) / "probe_res.json"
         open_client_py = f"""#!/usr/bin/env python3
-import http.client, json, subprocess, sys
+import http.client, json, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -2170,8 +2362,10 @@ if cmd == "audit-open":
     res = {{}}
 
     conn = http.client.HTTPConnection(host, timeout=3)
+    started = time.monotonic()
     conn.request("GET", path, headers={{"Host": host}})
     g = conn.getresponse()
+    res["page_wait"] = time.monotonic() - started
     res["get_status"] = g.status
     res["cache_ctrl"] = g.getheader("Cache-Control")
     res["csp"] = g.getheader("Content-Security-Policy")
@@ -2194,12 +2388,14 @@ if cmd == "audit-open":
 
     # Valid POST 200 (after testing strict Origin enforcement without consuming token)
     conn = http.client.HTTPConnection(host, timeout=3)
-    good = json.dumps({{
+    payload = {{
         "timezone": "America/Los_Angeles",
         "language": "en-US",
         "arbitrary_extra_key": "should_be_stripped",
         "webrtc": {{"state": "ok", "has_mdns": True, "has_host_ip": False, "has_srflx_ip": False, "ip_count": 0, "labels": ["mdns", "192.168.1.50", "bad_label"], "gathering_state": "complete", "timed_out": False, "error": None}},
-    }}).encode()
+    }}
+    payload["webrtc"].update({{}})  # first sample
+    good = json.dumps(payload).encode()
     conn.request("POST", report_path, body=good, headers={{"Host": host, "Content-Length": str(len(good))}})
     res["missing_origin_status"] = conn.getresponse().status
     conn.close()
@@ -2211,7 +2407,9 @@ if cmd == "audit-open":
 
     conn = http.client.HTTPConnection(host, timeout=3)
     conn.request("POST", report_path, body=good, headers={{"Host": host, "Origin": f"http://{{host}}", "Content-Length": str(len(good))}})
-    res["ok_status"] = conn.getresponse().status
+    response = conn.getresponse()
+    res["ok_status"] = response.status
+    retry = json.loads(response.read()).get("retry")
     conn.close()
 
     # Replay 410
@@ -2219,6 +2417,16 @@ if cmd == "audit-open":
     conn.request("POST", report_path, body=good, headers={{"Host": host, "Origin": f"http://{{host}}", "Content-Length": str(len(good))}})
     res["replay_status"] = conn.getresponse().status
     conn.close()
+
+    if retry:
+        assert retry not in report_path and res["replay_status"] == 410
+        payload["webrtc"].update({{}})  # second sample
+        conn = http.client.HTTPConnection(host, timeout=3)
+        conn.request("POST", "/report/" + retry, body=json.dumps(payload).encode(), headers={{"Origin": f"http://{{host}}"}})
+        response = conn.getresponse()
+        assert response.status == 200 and json.loads(response.read()) == {{"ok": True}}
+        conn.close()
+        res["retried"] = True
 
     Path({str(probe_res_path)!r}).write_text(json.dumps(res), encoding="utf-8")
     if kind == "temporary":
@@ -2237,6 +2445,7 @@ if cmd == "audit-open":
         assert cb_out["observed"]["timezone"] == "America/Los_Angeles"
         assert "arbitrary_extra_key" not in cb_out["observed"], cb_out["observed"]
         assert cb_out["observed"]["webrtc"]["labels"] == ["mdns"], cb_out["observed"]["webrtc"]
+        assert cb_out["observed"]["webrtc"]["state"] == "error"
         probe_res = json.loads(probe_res_path.read_text(encoding="utf-8"))
         assert probe_res["get_status"] == 200 and probe_res["cache_ctrl"] == "no-store"
         assert "script-src 'nonce-" in probe_res["csp"]
@@ -2250,6 +2459,92 @@ if cmd == "audit-open":
         r_cold = run_collector_case(open_client_py, '#!/bin/sh\necho inv_temp\n', start_if_needed=True)
         assert json.loads(r_cold.stdout)["temporary_session"] is True
         assert probe_res_path.with_suffix(".closed").exists()
+        assert json.loads(probe_res_path.read_text())["page_wait"] < 1.6
+        probe_res_path.with_suffix(".closed").unlink()
+
+        # Exercise the real SSH-side pipe protocol, keeping sudo, nft and Firefox synthetic.
+        delayed = open_client_py.replace("g.read()", "g.read(); time.sleep(6)")
+        delayed = delayed.replace('["mdns", "192.168.1.50", "bad_label"]', '["mdns"]')
+        delayed = delayed.replace('"complete", "timed_out": False', '"gathering", "timed_out": True')
+        monitored = run_collector_case(delayed, '#!/bin/sh\necho inv_temp\n', start_if_needed=True, monitor=True)
+        assert monitored.returncode == 0, monitored.stderr
+        assert 1.9 <= json.loads(probe_res_path.read_text())["page_wait"] < 3
+        assert probe_res_path.with_suffix(".closed").exists()
+        measured = json.loads(monitored.stdout)
+        assert measured["udp_evidence"] == "stun_retry_pattern" and measured["temporary_session"]
+        assert ns["score_observation"](measured["observed"], "stun",
+                                       udp_evidence=measured["udp_evidence"])["webrtc_state"] == "isolated"
+
+        # Same collector, one-use report IDs and fresh control windows. Co-locate a large drop
+        # with the last pair, leaving the first round short of the existing proof threshold.
+        mixed = """
+def snapshot(port):
+    if attempt and len(samples) <= 4:
+        return samples[0][1]
+    age = time.monotonic() - started if "started" in globals() else -1
+    n = 2 * sum(age >= t for t in (0.03, 0.13, 0.33, 0.73, 1.53, 3.13))
+    large = int(not attempt and age >= 3.13)
+    return "verified", "1", 13*attempt + n + large, 1856*attempt + 48*n + 1280*large
+"""
+        probe_res_path.with_suffix(".closed").unlink()
+        two_rounds = delayed.replace("if retry:", "if retry:\n        time.sleep(6)")
+        repeated = run_collector_case(two_rounds, '#!/bin/sh\necho inv_temp\n', start_if_needed=True, monitor=mixed)
+        assert repeated.returncode == 0, repeated.stderr
+        measured = json.loads(repeated.stdout)
+        assert measured["udp_details"] == ["mixed_retries", "stun_retry_pattern"], measured
+        assert measured["temporary_session"] and probe_res_path.with_suffix(".closed").exists()
+        assert json.loads(probe_res_path.read_text())["retried"]
+
+        # Advance only the monitor clock. The guest callback, pipes and browser lifetime are real.
+        fast = """
+from types import SimpleNamespace
+clock = 0.0
+def advance(dt):
+    global clock
+    clock += dt
+time = SimpleNamespace(monotonic=lambda: clock, sleep=advance)
+select.select = lambda r,w,x,dt: (advance(dt + 0.001), [], [])
+""" + mixed
+        existing = delayed.replace("time.sleep(6)", "pass")
+        def exercise(client=existing, script=fast):
+            r = run_collector_case(client, '#!/bin/sh\necho inv_steady\n', monitor=script)
+            assert r.returncode == 0, r.stderr
+            sample = json.loads(r.stdout)
+            assert sample["temporary_session"] is False
+            return sample, ns["score_observation"](sample["observed"], "stun", udp_evidence=sample["udp_evidence"])
+
+        for fault in ("drift", "unavailable", "interface"):
+            # The browser gets no script, even on a failure before the first pair of samples.
+            client = existing.replace("g.read(); pass", """page = g.read()
+    assert g.status == 409 and b'stun:' not in page and b'<script' not in page
+    Path(""" + repr(str(probe_res_path)) + """).write_text("blocked")
+    sys.exit(0)""")
+            script = fast + "\ndef snapshot(port): return " + (repr(fault) if fault != "interface" else
+                "('verified',len(samples),0,0)")
+            probe_res_path.unlink(missing_ok=True)
+            blocked = run_collector_case(client, '#!/bin/sh\necho inv_steady\n', monitor=script)
+            assert blocked.returncode == 0, blocked.stderr
+            assert json.loads(blocked.stdout)["reason"] == "isolation_unverified"
+            assert probe_res_path.read_text() == "blocked"
+
+        sample, scored = exercise()
+        assert sample["udp_details"] == ["mixed_retries", "stun_retry_pattern"]
+        assert scored["webrtc_state"] == "isolated" and not scored["coverage"]["complete"]
+        sample, scored = exercise(script=fast.replace("not attempt and age", "age"))
+        assert sample["udp_details"] == ["mixed_retries"] * 2
+        assert scored["webrtc_state"] == "stun_timeout_no_ip" and scored["score"] is None
+        for change, expected in ((dict(error="701"), "probe_error"), (dict(has_host_ip=True), "ip_exposed_incomplete"),
+                                 (dict(labels=["public_ip"]), "ip_exposed_incomplete"), (dict(ip_count=1), "ip_exposed_incomplete"),
+                                 (dict(has_mdns=False), "invalid_sample"), (dict(gathering_state="new"), "setup_failed")):
+            for index, at in enumerate(("first", "second"), 1):
+                client = existing.replace("update({})  # " + at, f"update({change!r})  # " + at)
+                sample, scored = exercise(client)
+                assert len(sample["udp_details"]) == index
+                assert scored["webrtc_state"] == expected, (change, scored["webrtc_state"])
+        for fault, reason in (('"unavailable"', "unavailable"), ('("verified","2",13,1856)', "drift")):
+            sample, scored = exercise(script=fast.replace("return samples[0][1]", "return " + fault))
+            assert sample["udp_details"] == [reason] and scored["webrtc_state"] != "isolated"
+            assert not json.loads(probe_res_path.read_text()).get("retried")
 
         # 2c. Session InvocationID changed between open and post -> session_changed
         cnt_file = Path(td) / "inv_cnt"
@@ -2273,6 +2568,100 @@ print("inv_1" if n == 1 else "inv_2")
             extra_env={"SANDBOX_AUDIT_WAIT_TIMEOUT": "0.3"}, start_if_needed=True,
         )
         assert json.loads(r_to.stdout) == {"status": "error", "reason": "timeout"} and marker.exists()
+
+    # Compare the managed template with live and persisted rules, not an aggregate UDP count.
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import runpy
+    panel = runpy.run_path(str(REPO / "host/status-panel.py"))
+    def host_report(report):
+        config = dict(LIMA_BIN="fixture", LIMA_HOME="/fixture", LIMA_INSTANCE="demo", GUEST_USER="fixture",
+                      VM_TUNNEL_PORT="17898", SSH_HOST="fixture", EGRESS_TZ="UTC")
+        replies = [SimpleNamespace(returncode=0, stdout="Running"),
+                   SimpleNamespace(stdout='{"status":"not_run","reason":"browser_not_running"}'),
+                   SimpleNamespace(), SimpleNamespace(stdout=json.dumps(report))]
+        with patch.dict(ns, load_env=lambda _: config), patch("subprocess.run", side_effect=replies) as calls:
+            audit = ns["run_audit"](REPO, "stun", start_if_needed=True)
+        assert [call.kwargs["timeout"] for call in calls.call_args_list] == [10, 55, 35, 95]
+        return audit
+
+    report = host_report(measured)
+    assert report["webrtc_attempts"] == [
+        dict(webrtc_state="stun_timeout_no_ip", udp_evidence="inconclusive", udp_detail="mixed_retries"),
+        dict(webrtc_state="isolated", udp_evidence="stun_retry_pattern", udp_detail="stun_retry_pattern"),
+    ]
+    view = panel["firefox_webrtc"](report, True)
+    assert view["state"] == "pass" and "补测一次" in view["detail"]
+    invalid = panel["firefox_webrtc"](dict(report, webrtc_state="invalid_sample"), True)
+    assert invalid["state"] == "unknown" and invalid["detail"].count("补测一次") == 1
+    assert "webrtc_attempts" not in host_report(dict(measured, udp_details=["private fixture text"]))
+    monitor = {}
+    exec(ns["GUEST_MONITOR_SOURCE"].split("user, port, *args =")[0], monitor)
+    firewall = (REPO / "templates/guest/managed/firewall.nft.tmpl").read_text()
+    disk = firewall.replace("$phy", "enp0s1").replace("$mihomo_uid", "998").replace("__VM_TUNNEL_PORT__", "17898")
+    live = disk.replace("counter", "counter packets 10 bytes 480")
+    def read(path):
+        return {"/etc/nftables.conf": disk, "/etc/resolv.conf": "nameserver 127.0.0.1"}.get(str(path), "1")
+    with patch.object(Path, "read_text", read), patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=998)), \
+            patch("subprocess.run", return_value=SimpleNamespace(stdout=live)) as nft:
+        sample = monitor["snapshot"]("17898")
+        assert sample[2:] == (10, 480), sample
+        assert nft.call_args.args[0] == ["sudo", "-n", "nft", "list", "table", "inet", "claude_egress"]
+        assert monitor["snapshot"]("17999") == "drift"
+        for bad in (live.replace("tun0", "tun1"), live.replace("meta l4proto udp", "udp dport 53"),
+                    live.replace("policy drop;", "policy drop;\n accept"), live.replace("udp counter", "udp accept\n counter")):
+            nft.return_value.stdout = bad
+            assert monitor["snapshot"]("17898") == "drift"
+        nft.side_effect = OSError
+        assert monitor["snapshot"]("17898") == "unavailable"
+
+    # Replay actual counter deltas. Missing timestamps are quiet polling windows.
+    def replay(events, control=(1,1280), detail=False):
+        samples = [(-0.11, sample)]
+        count, size = sample[2:]
+        for stamp, n, total in [(0, *control), *events, (6.01,0,0)]:
+            if stamp - samples[-1][0] > 0.20:
+                samples.append((stamp - 0.11, (*sample[:2], count, size)))
+            count += n
+            size += total
+            samples.append((stamp, (*sample[:2], count, size)))
+        reason = monitor["udp_detail"](samples, 0)
+        return reason if detail else monitor["evidence"](reason)
+
+    first = [(0.23,1,1280),(1.01,3,144),(1.13,2,1328),(1.25,3,1376),(1.48,2,2560),
+             (1.72,2,96),(2.43,2,96),(3.81,1,1280),(4.05,2,96),(4.17,2,2560),
+             (4.29,1,1280),(4.40,2,2560),(4.64,2,2560)]
+    second = [(0.22,1,1280),(1.02,2,96),(1.13,2,96),(1.26,3,2608),(1.37,1,48),
+              (1.50,1,1280),(1.61,1,1280),(1.73,2,96),(2.54,2,96),(3.83,1,1280),
+              (4.07,2,96),(4.19,1,1280)]
+    warm = [(t,2,96) for t in (0.10,0.21,0.41,0.80,1.59,3.19)]
+    preheated = [(t,2,96) for t in (0.32,0.43,0.65,1.09,1.89)] + [(2.1,1,1280),(2.46,1,1280),(3.48,2,96)]
+    background = [(1.2,1,1280),(2.4,1,48),(2.5,1,48),(3.0,2,96),(5.4,2,96)]
+    pattern = "stun_retry_pattern"
+    for trace in (first, second, warm, preheated, [(t + 0.52,n,size) for t,n,size in warm],
+                  [warm[0], *warm[3:]],
+                  warm[:3] + [(0.80,3,1376)] + warm[4:], warm[:-1] + [(3.12,1,48),(3.23,1,48)]):
+        assert replay(trace) == pattern, trace
+        assert replay(trace, (1,48)) == "inconclusive"
+    for trace in ([], [(0.12,12,576)], warm[:3], warm[-2:], warm[:-1], warm + [(4.1,1,48)],
+                  background, [(t - 0.8,n,size) for t,n,size in background], first[:8] + [(4.014,3,1376)],
+                  [(1.7,2,96),(2.3,1,48),(2.9,2,96),(4.6,2,96)], [(0.10,1,48), *warm[3:]],
+                  [(t,1,48) for t,_,_ in warm], [(t,2,2560) for t,_,_ in warm],
+                  [(t,3,1376) for t,_,_ in warm], [(t,2,112) for t,_,_ in warm],
+                  [(1.54,2,96),(3.08,2,96),(4.51,1,48),(4.62,1,48)],
+                  [(t,2,96) for t in (0.1,1.1,2.1,3.1)], [(i/10,1,48) for i in range(1,60)],
+                  warm[:3] + [(0.80,3,1376),(1.59,3,1376)] + warm[-1:]):
+        assert replay(trace, (0,0)) == "inconclusive", trace
+    assert replay(warm + [(4.1,-1,-48)]) == "drift"
+    assert replay(warm + [(4.1,-1,-48)], (1,48)) == "drift"
+    assert replay(warm + [(4.1,0,48)]) == "drift"
+    assert monitor["udp_detail"]([(0,sample), (0.1,("changed", *sample[1:]))], 0) == "drift"
+    assert monitor["udp_detail"]([(0,sample), (0.1,"unavailable")], 0) == "unavailable"
+    assert replay([], (0,0), True) == "no_drops"
+    assert replay(warm[:-1] + [(3.19,3,1376)], detail=True) == "mixed_retries"
+    for trace in (background, [(1.2,2,2560), *background[1:]], warm[:-1],
+                  [(t,3,1376) for t,_,_ in warm], [(t,2,2560) for t,_,_ in warm]):
+        assert replay(trace, detail=True) == "insufficient_pattern"
 
     # 3. Exact FuckClaude CN scoring vectors via --score-stdin
     def score_vec(payload, mode="local", expected_tz="America/Los_Angeles"):
@@ -2373,9 +2762,7 @@ print("inv_1" if n == 1 else "inv_2")
     assert sigs_hk["language"]["contribution"] == 9
     assert sigs_hk["intlLocale"]["contribution"] == 2
 
-    # 3e. STUN UDP-blocked variants:
-    # - 0 IPs leaked on timeout/701 error -> complete 10/10 non-leak matching FuckClaude (note: complete_udp_blocked)
-    # - local/candidate IP leaked on incomplete STUN -> stays incomplete (score is None)
+    # 3e. Neither timeout nor error 701 establishes a UDP block.
     to_vec = {
         **clean_base,
         "webrtc": {
@@ -2384,12 +2771,9 @@ print("inv_1" if n == 1 else "inv_2")
         },
     }
     v_to = score_vec(to_vec, mode="stun")
-    assert v_to["score"] == 2 and v_to["band"] == "low"
-    assert v_to["coverage"] == {"measured": 10, "total": 10, "complete": True, "note": "complete_udp_blocked"}
-    assert v_to["reason"] == "measured"
+    assert v_to["score"] is None and v_to["coverage"]["measured"] == 9
     assert v_to["webrtc_state"] == "stun_timeout_no_ip"
-    w_to = {s["id"]: s for s in v_to["signals"]}["webrtcLeak"]
-    assert w_to["status"] == "clear" and w_to["score"] == 0.0 and "outbound UDP blocked" in w_to["raw"]
+    assert v_to["signals"][4]["status"] == "unknown"
 
     err701_vec = {
         **clean_base,
@@ -2399,11 +2783,9 @@ print("inv_1" if n == 1 else "inv_2")
         },
     }
     v_701 = score_vec(err701_vec, mode="stun")
-    assert v_701["score"] == 2 and v_701["band"] == "low"
-    assert v_701["coverage"] == {"measured": 10, "total": 10, "complete": True, "note": "complete_udp_blocked"}
-    assert v_701["webrtc_state"] == "stun_blocked_no_ip"
-    w_701 = {s["id"]: s for s in v_701["signals"]}["webrtcLeak"]
-    assert w_701["status"] == "clear" and w_701["score"] == 0.0 and "mdns only, no IP leak" in w_701["raw"]
+    assert v_701["score"] is None and v_701["coverage"]["measured"] == 9
+    assert v_701["webrtc_state"] == "probe_error"
+    assert v_701["signals"][4]["status"] == "unknown"
 
     to_local_ip_vec = {
         **clean_base,
@@ -2414,10 +2796,29 @@ print("inv_1" if n == 1 else "inv_2")
     }
     v_to_ip = score_vec(to_local_ip_vec, mode="stun")
     assert v_to_ip["score"] is None and v_to_ip["band"] is None and v_to_ip["coverage"]["complete"] is False
-    assert v_to_ip["coverage"]["note"] == "stun_timeout_with_local_ip"
-    assert v_to_ip["webrtc_state"] == "stun_timeout_with_local_ip"
+    assert v_to_ip["webrtc_state"] == "ip_exposed_incomplete" and v_to_ip["webrtc_scope"] == "private_ip"
     w_sig = {s["id"]: s for s in v_to_ip["signals"]}["webrtcLeak"]
     assert w_sig["status"] == "unknown" and "192.168.1.10" not in w_sig["raw"] and "bogus" not in w_sig["raw"]
+
+    for payload, expected in ((to_vec,"isolated"), (err701_vec,"probe_error"), (to_local_ip_vec,"ip_exposed_incomplete"),
+                              (clean_base,"complete_mdns_only"), (cn_vec,"ip_exposed")):
+        result = ns["score_observation"](payload, "stun", udp_evidence="stun_retry_pattern")
+        assert result["webrtc_state"] == expected
+        if expected == "isolated":
+            assert result["score"] is None and result["coverage"]["measured"] == 9
+    assert ns["score_observation"](to_vec,"stun",udp_evidence="repeated_drop")["webrtc_state"] != "isolated"
+    assert ns["score_observation"](clean_base,"stun",udp_evidence="drift")["webrtc_state"] == "isolation_changed"
+    assert ns["score_observation"](to_vec,"local",udp_evidence="stun_retry_pattern")["webrtc_state"] == "local_only_no_ip"
+    assert score_vec(dict(to_vec, udp_evidence="stun_retry_pattern"), "stun")["webrtc_state"] == "stun_timeout_no_ip"
+    for change in (dict(has_mdns="false"), dict(ip_count=-1), dict(ip_count=True), dict(timed_out=1),
+                   dict(error=False), dict(labels=["invalid"]), dict(labels=["mdns"]), dict(gathering_state="complete")):
+        report = dict(to_vec, webrtc=dict(to_vec["webrtc"], **change))
+        result = ns["score_observation"](report, "stun", udp_evidence="stun_retry_pattern")
+        assert result["score"] is None and result["webrtc_state"] not in ("isolated","complete_no_ip","complete_mdns_only")
+    for change in (dict(labels=["public_ip"]),dict(has_srflx_ip=True),dict(ip_count=1),dict(has_host_ip=True)):
+        report = dict(to_vec, webrtc=dict(to_vec["webrtc"], error="701", **change))
+        result = ns["score_observation"](report, "stun", udp_evidence="stun_retry_pattern")
+        assert result["webrtc_state"] == "ip_exposed_incomplete"
 
     api_unavail_vec = {
         **clean_base,
@@ -2469,26 +2870,50 @@ const vm = require("vm");
 const [failMode, guestJsB64] = process.argv.slice(1);
 const guestJs = Buffer.from(guestJsB64, "base64").toString("utf8");
 let posted = null;
+let opened = 0, closed = 0;
 let settledResolve;
 const settled = new Promise(r => { settledResolve = r; });
 
 class FakePC {
-  constructor() { this.iceGatheringState = "new"; }
+  constructor({iceServers}) {
+    opened++;
+    const hosts = iceServers.map(s => s.urls).join(",");
+    if (hosts !== (failMode === "local" ? "" : "stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302"))
+      throw Error("unexpected servers");
+    this.iceGatheringState = "new";
+  }
   createDataChannel() {}
-  close() {}
+  close() { closed++; }
   createOffer() {
     if (failMode === "createOffer") return Promise.reject(new Error("offer rejected"));
     return Promise.resolve({ type: "offer", sdp: "v=0" });
   }
   setLocalDescription() {
     if (failMode === "setLocalDescription") return Promise.reject(new Error("setLocal rejected"));
+    this.iceGatheringState = "gathering";
+    if (failMode === "timeout" || (failMode === "retry" && opened === 1)) return Promise.resolve();
+    const send = addr => this.onicecandidate({candidate:{candidate:"candidate:1 1 UDP 1 "+addr+" 5000 typ host"}});
+    if (failMode === "mdns") send("masked.local");
+    if (failMode === "invalid") send("garbage");
+    if (failMode === "private" || failMode === "retry") send("fd00::1");
+    if (failMode === "noCode" || failMode === "mixed") this.onicecandidateerror({});
+    if (failMode === "mixed") { send("192.168.1.5"); send("203.0.113.8"); }
+    setTimeout(() => {
+      if (failMode === "late") send("203.0.113.8");
+      this.iceGatheringState = "complete";
+      this.onicegatheringstatechange();
+    }, failMode === "late" ? 1250 : 0);
     return Promise.resolve();
   }
 }
 
 const ctx = {
   Object, Promise, Set, Array, Number, String, Boolean, Math, Date, Intl, JSON, Error,
-  setTimeout, clearTimeout,
+  URL, clearTimeout,
+  setTimeout: (fn, ms) => {
+    if (ms !== (failMode === "local" ? 1000 : 6000)) throw Error("unexpected deadline");
+    return setTimeout(fn, ["timeout","retry"].includes(failMode) ? 10 : ms);
+  },
   devicePixelRatio: 1,
   screen: { width: 1440, height: 900 },
   navigator: {
@@ -2505,8 +2930,12 @@ const ctx = {
   RTCPeerConnection: FakePC,
   fetch: (_url, opts) => {
     posted = JSON.parse(opts.body);
+    if (opened !== closed || _url !== "/report/" + (opened === 1 ? "tok_test" : "second"))
+      throw Error("probe must close before the one-use callback");
+    if (failMode === "retry" && opened === 1 && posted.webrtc.timed_out)
+      return Promise.resolve({ok:true, json:async () => ({retry:"second"})});
     settledResolve(posted);
-    return Promise.resolve({ ok: true, status: 200 });
+    return Promise.resolve({ ok: true, status: 200, json:async () => ({ok:true}) });
   },
 };
 ctx.window = ctx;
@@ -2526,6 +2955,21 @@ settled.then(out => {
         v_js = score_vec(js_obs, mode="stun")
         assert {s["id"]: s for s in v_js["signals"]}["webrtcLeak"]["status"] == "unknown", (fail_mode, v_js)
         assert v_js["score"] is None and v_js["band"] is None and v_js["coverage"]["complete"] is False, (fail_mode, v_js)
+
+    for case, expected in (("mdns", "complete_mdns_only"), ("empty", "complete_no_ip"), ("invalid", "probe_error"),
+                           ("noCode", "probe_error"), ("mixed", "ip_exposed_incomplete"), ("local", "local_only_no_ip"),
+                           ("timeout", "stun_timeout_no_ip"), ("private", "ip_exposed"), ("late", "ip_exposed"),
+                           ("retry", "ip_exposed")):
+        source = rendered_js.replace('const mode = "stun"', 'const mode = "local"') if case == "local" else rendered_js
+        js_b64 = base64.b64encode(source.encode()).decode()
+        r_js = run([node_bin, "-e", node_runner, case, js_b64], timeout=5)
+        assert r_js.returncode == 0, (case, r_js.stderr)
+        obs = json.loads(r_js.stdout)
+        result = ns["score_observation"](obs, "local" if case == "local" else "stun")
+        assert result["webrtc_state"] == expected, (case, obs["webrtc"])
+        if case in ("mixed","private","late","retry"):
+            assert result["webrtc_scope"] == {"mixed":"both","private":"private_ip","late":"public_ip","retry":"private_ip"}[case]
+            assert not any(ip in r_js.stdout for ip in ("203.0.113.8","192.168.1.5","fd00::1"))
 
     print("[PASS] guest-firefox-audit.py fast-fail, callback boundaries, and FuckClaude CN scoring vectors")
 
@@ -3440,6 +3884,7 @@ if __name__ == "__main__":
     test_no_secrets_in_repo()
     test_shell_syntax()
     test_python_syntax()
+    test_shell_profile_parsing()
     test_lima_yaml_validation()
     test_deploy_isolated_lifecycle_and_plist_invariants()
     test_missing_and_incomplete_env_fail_closed()
@@ -3448,6 +3893,7 @@ if __name__ == "__main__":
     test_clash_first_hop_offline()
     test_orca_readiness()
     test_dashboard_build()
+    test_shared_console_artifact()
     test_dashboard_local_request_boundary()
     test_dashboard_control_and_concurrency()
     test_extended_checks_and_egress_compat()

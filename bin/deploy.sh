@@ -36,7 +36,10 @@ if [ "$diff_only" -eq 1 ] && { [ "$dry_run" -eq 1 ] || [ "$allow_init" -eq 1 ] |
   exit 64
 fi
 
-env_dir="$repo_root/envs/$env_arg"
+case "$repo_root" in
+  "$HOME"/DevTools/tools/asvm/releases/*) env_dir="$HOME/DevTools/state/asvm/envs/$env_arg" ;;
+  *) env_dir="$repo_root/envs/$env_arg" ;;
+esac
 env_file="$env_dir/env.sh"
 if [ ! -f "$env_file" ]; then
   printf 'Environment profile not found: %s\n' "$env_file" >&2
@@ -120,6 +123,10 @@ src, dst, ctl = sys.argv[1:]
 Path(dst).write_text(Path(src).read_text().replace("__ASVM_CTL__", quote(ctl)))
 PY
   sh -n "$tmpdir/asvm"
+  if [ -f "$asvm_path" ] && ! cmp -s "$tmpdir/asvm" "$asvm_path"; then
+    echo "已有其他 asvm 命令，拒绝覆盖。" >&2
+    exit 1
+  fi
 fi
 if [ -f "$lima_yaml_src" ]; then
   if [ ! -x "$LIMA_BIN" ]; then

@@ -1,0 +1,39 @@
+set -eu
+command -v nft >/dev/null
+if ! id -u mihomo >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mihomo
+fi
+if ! grep -q 'claude_egress' /etc/nftables.conf; then
+  phy=$(ip -4 route show default | awk 'NR == 1 {print $5}')
+  if [ -z "$phy" ]; then
+    phy=$(ls /sys/class/net | awk '$0 != "lo" {name=$0; n++} END {if (n==1) print name}')
+  fi
+  case "$phy" in ''|*[!a-zA-Z0-9_.-]*) exit 1 ;; esac
+  mihomo_uid=$(id -u mihomo)
+  conf=$(mktemp /etc/nftables.conf.XXXXXX)
+  trap 'rm -f "$conf"' EXIT
+  {
+    printf '%s\n' 'table inet claude_egress' 'delete table inet claude_egress'
+    cat <<EOF
+__FIREWALL_RULES__
+EOF
+  } >"$conf"
+  nft -c -f "$conf"
+  nft -f "$conf"
+  chmod 0644 "$conf"
+  mv -f "$conf" /etc/nftables.conf
+else
+  nft -c -f /etc/nftables.conf
+  nft -f /etc/nftables.conf
+fi
+install -d /etc/systemd/system/nftables.service.d /etc/systemd/system/systemd-networkd.service.d
+printf '%s\n' '[Service]' 'ExecStop=' >/etc/systemd/system/nftables.service.d/persist.conf
+printf '%s\n' '[Unit]' 'Requires=nftables.service' 'After=nftables.service' >/etc/systemd/system/systemd-networkd.service.d/require-nftables.conf
+systemctl daemon-reload
+systemctl enable --now nftables.service
+systemctl mask snapd.service snapd.socket snapd.seeded.service snapd.autoimport.service
+systemctl --no-block stop snapd.service snapd.socket snapd.seeded.service snapd.autoimport.service
+printf '%s\n' 'net.ipv6.conf.all.disable_ipv6=1' 'net.ipv6.conf.default.disable_ipv6=1' 'net.ipv6.conf.lo.disable_ipv6=1' >/etc/sysctl.d/95-asvm-ipv6.conf
+sysctl -p /etc/sysctl.d/95-asvm-ipv6.conf
+printf '%s\n' 'net.ipv4.ip_unprivileged_port_start=1024' >/etc/sysctl.d/99-zz-asvm-ports.conf
+sysctl -p /etc/sysctl.d/99-zz-asvm-ports.conf
