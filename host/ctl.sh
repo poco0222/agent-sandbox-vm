@@ -27,7 +27,7 @@ if [ ! -f "$env_file" ]; then
   printf 'Missing required environment config: %s\n' "$env_file" >&2
   exit 1
 fi
-unset LANDING_IP FIRST_HOP_SHA256
+unset LANDING_IP FIRST_HOP_SHA256 ASVM_UDP_GROUP
 case "$ready_stage" in
   config)
     unset ENV_NAME LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST ORCA_ENV GUEST_USER GUEST_UID \
@@ -70,7 +70,7 @@ guest_uid="${GUEST_UID:-}"
 host_proxy_port="${HOST_PROXY_PORT:-}"
 vm_tunnel_port="${VM_TUNNEL_PORT:-}"
 vds_ip="${LANDING_IP:-${EGRESS_IP:-}}"
-export FIRST_HOP_SHA256
+export FIRST_HOP_SHA256 ASVM_UDP_GROUP HOST_PROXY_PORT
 egress_tz="${EGRESS_TZ:-}"
 
 label="local.$env_name.proxy-tunnel"
@@ -893,6 +893,7 @@ try:
 except ValueError:
     vds_ip = "unknown"
     unavailable("invalid_landing_ip", "invalid landing address")
+udp_group = os.environ.get("ASVM_UDP_GROUP")
 expected_hop = os.environ.get("FIRST_HOP_SHA256")
 if expected_hop is not None and re.fullmatch(r"[0-9a-f]{64}", expected_hop) is None:
     unavailable("invalid_route", "invalid first-hop node binding")
@@ -932,9 +933,19 @@ rescue Psych::SyntaxError => error
 end
 config = YAML.safe_load(source, permitted_classes: [Date, Time, Symbol], aliases: true)
 abort unless config.is_a?(Hash)
+group, port, target, first = ARGV
+unless group.empty?
+  require 'digest'
+  listener = {'name'=>group+'-in','type'=>'mixed','port'=>Integer(port),'listen'=>'127.0.0.1','proxy'=>group}
+  abort unless Array(config['listeners']).select { |row| row['name'] == listener['name'] } == [listener]
+  matches = Array(config['proxies']).select { |row| row['name'] == group+'-exit' }
+  abort unless matches.size == 1 && %w[wireguard hysteria2].include?(matches.first['type']) &&
+    matches.first['server'] == target && Digest::SHA256.hexdigest(matches.first.fetch('dialer-proxy')) == first
+end
 print JSON.generate(config.slice("external-controller-unix", "secret"))
 """
-    result = subprocess.run(["/usr/bin/ruby", "-ryaml", "-rdate", "-rjson", "-e", parser],
+    result = subprocess.run(["/usr/bin/ruby", "-ryaml", "-rdate", "-rjson", "-e", parser,
+                             udp_group or "", os.environ.get("HOST_PROXY_PORT", ""), vds_ip, expected_hop or ""],
                             input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=5,
                             env={"HOME": "/", "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"})
     return json.loads(result.stdout)
@@ -1190,6 +1201,13 @@ else:
     elif expected_hop is not None and not matches_binding(*chain[-1]):
         ok = False
         reasons.append("Clash first-hop rule differs from the bound node")
+
+if udp_group:
+    group = proxies.get(udp_group)
+    if (not isinstance(group, dict) or group.get("type") != "Selector" or group.get("now") != udp_group + "-exit"
+            or group.get("all") != [udp_group + "-exit"]):
+        ok = False
+        reasons.append("Dedicated UDP route differs from the bound group")
 
 rules_ok = ok
 vds_conns = []
@@ -1709,7 +1727,7 @@ case "$ready_stage" in
     (
       . "$env_file" >&2
       vds_ip="${LANDING_IP:-$EGRESS_IP}"
-      export FIRST_HOP_SHA256
+      export FIRST_HOP_SHA256 ASVM_UDP_GROUP HOST_PROXY_PORT
       clash_first_hop_status
     )
     exit

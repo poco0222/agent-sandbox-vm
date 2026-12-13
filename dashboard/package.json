@@ -4,14 +4,18 @@
   "version": "1.0.0",
   "type": "module",
   "dependencies": {
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
     "lucide-react": "1.90.0",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "react-router": "8.5.4"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
+    "tailwindcss": "4.3.5",
     "typescript": "7.0.2",
     "vite": "8.4.2"
   }

@@ -1,10 +1,17 @@
+import {GlassButton} from "./liquid-glass/glass-button";
 import React, {
   useEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
+import { GlassTabs } from "./liquid-glass/glass-tabs";
+import { GlassAccordion, GlassAccordionItem, GlassAccordionTrigger, GlassAccordionContent } from "./liquid-glass/glass-accordion";
+import { GlassButtonGroup, GlassButtonGroupItem, GlassButtonGroupSeparator } from "./liquid-glass/glass-button-group";
+import { GlassDialog, GlassDialogContent, GlassDialogTitle, GlassDialogDescription, GlassDialogFooter, GlassDialogClose } from "./liquid-glass/glass-dialog";
+import { NavigationGlass } from "./Glass";
 import { Clock, Icon, Rows, State } from "./components.jsx";
+import { Acceptance } from "./Care";
 import {
   ExitArea,
   ExitReport,
@@ -61,28 +68,17 @@ function counts(checks, ids, overall = false) {
     .join(" · ");
 }
 function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
-  const [expanded, setExpanded] = useState(null);
+  const [expanded, setExpanded] = useState([]);
   const checks = state.local?.checks;
   return (
     <section className="checks" aria-labelledby="checks-heading">
       <header>
         <h2 id="checks-heading">本机与客机检查</h2>
         <div className="check-tools">
-          {(expanded !== null || issues.length > 0 || onlyIssues) && (
-            <div className="check-filter segmented" role="group" aria-label="检查项筛选">
-              {[
-                [false, "全部"],
-                [true, "异常 / 未知"],
-              ].map(([filter, text]) => (
-                <button
-                  key={text}
-                  aria-pressed={onlyIssues === filter}
-                  onClick={() => setOnlyIssues(filter)}
-                >
-                  {text}
-                </button>
-              ))}
-            </div>
+          {(expanded.length > 0 || issues.length > 0 || onlyIssues) && (
+            <GlassTabs className="segmented" size="sm" aria-label="检查项筛选"
+              options={[{ value: "all", label: "全部" }, { value: "issues", label: "异常 / 未知" }]}
+              value={onlyIssues ? "issues" : "all"} onValueChange={next => setOnlyIssues(next === "issues")}/>
           )}
           <p>
             {checks
@@ -95,7 +91,8 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
           </p>
         </div>
       </header>
-      <div className="settings-list">
+      <GlassAccordion variant="tiles" value={expanded}
+        onValueChange={setExpanded} tint={.88} bounce={false}>
         {groups.map(([name, icon, ids, gated], i) => {
           const displayed = onlyIssues
             ? ids.filter((id) => issues.includes(id))
@@ -104,13 +101,8 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
           const observations = ids.length - gated.length;
           const issue = gated.some((id) => checks?.[id]?.status === "fail");
           return (
-            <div className="check-group" key={name}>
-              <button
-                className="check-row"
-                aria-expanded={expanded === i}
-                aria-controls={"group-" + i}
-                onClick={() => setExpanded(expanded === i ? null : i)}
-              >
+            <GlassAccordionItem className="check-group" key={name} value={name}>
+              <GlassAccordionTrigger className="check-row">
                 <span className="group-name">
                   <span className={"group-icon color-" + i}>
                     <Icon name={icon} />
@@ -122,36 +114,30 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
                     ? counts(checks, gated) +
                       (observations ? " · " + observations + " 项观察" : "")
                     : "待采集"}
-                  <Icon name="chevron" />
                 </span>
-              </button>
-              <div id={"group-" + i} hidden={expanded !== i}>
-                {expanded === i &&
-                  displayed.map((id) => {
-                    const d = buildCheckDetails(id, state.local);
-                    return (
-                      <button
-                        key={id}
-                        className="evidence-row"
-                        onClick={(e) => open(id, e.currentTarget)}
-                      >
-                        <span>{d.name}</span>
-                        <span className="evidence-glance">{d.glance}</span>
-                        <span className={d.status === "fail" ? "problem" : ""}>
-                          {d.badge}
-                          <Icon name="chevron" />
-                        </span>
-                      </button>
-                    );
-                  })}
-              </div>
-            </div>
+              </GlassAccordionTrigger>
+              <GlassAccordionContent>
+                {displayed.map((id) => {
+                  const d = buildCheckDetails(id, state.local);
+                  return (
+                    <button key={id} className="evidence-row" onClick={(e) => open(id, e.currentTarget)}>
+                      <span>{d.name}</span>
+                      <span className="evidence-glance">{d.glance}</span>
+                      <span className={d.status === "fail" ? "problem" : ""}>
+                        {d.badge}
+                        <Icon name="chevron" />
+                      </span>
+                    </button>
+                  );
+                })}
+              </GlassAccordionContent>
+            </GlassAccordionItem>
           );
         })}
-        {onlyIssues && !issues.length && (
-          <p className="empty-list">当前没有异常或未知检查项。</p>
-        )}
-      </div>
+      </GlassAccordion>
+      {onlyIssues && !issues.length && (
+        <p className="empty-list">当前没有异常或未知检查项。</p>
+      )}
     </section>
   );
 }
@@ -188,7 +174,7 @@ function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
       <header>
         <h2>{title}</h2>
         {kind === "firefox" && (
-          <button
+          <GlassButton material="tinted"
             id="firefox-audit-local"
             className="secondary"
             disabled={disabled}
@@ -196,12 +182,12 @@ function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
             onClick={() => state.runFirefoxAudit("local")}
           >
             {state.busy === "firefox-local" ? "正在检查配置…" : "仅检查浏览器配置"}
-          </button>
+          </GlassButton>
         )}
-        <button className="quiet" onClick={close}>
+        <GlassButton tint={.82} className="quiet" onClick={close}>
           <Icon name="close" />
           收起
-        </button>
+        </GlassButton>
       </header>
       {check ? (
         <>
@@ -209,13 +195,12 @@ function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
             {checkScopeText(kind)} · {check.badge}
           </p>
           <Rows items={check.rows} />
-          <nav className="check-nav" aria-label="浏览检查证据">
-            <button onClick={() => move(-1)}>上一项</button>
-            <button onClick={() => move(1)}>下一项</button>
-            <button disabled={!issues.length} onClick={nextIssue}>
-              下一项异常
-            </button>
-          </nav>
+          <GlassButtonGroup className="check-nav" aria-label="浏览检查证据" size="sm">
+            <GlassButtonGroupItem onClick={() => move(-1)}>上一项</GlassButtonGroupItem>
+            <GlassButtonGroupItem onClick={() => move(1)}>下一项</GlassButtonGroupItem>
+            <GlassButtonGroupSeparator/>
+            <GlassButtonGroupItem disabled={!issues.length} onClick={nextIssue}>下一项异常</GlassButtonGroupItem>
+          </GlassButtonGroup>
         </>
       ) : kind === "firefox" ? (
         <FirefoxReport state={state} />
@@ -225,7 +210,7 @@ function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
     </section>
   );
 }
-function Lifecycle({ state, cancel, closeConfirm }) {
+function Lifecycle({ state, closeConfirm }) {
   const {
     activeOperation,
     opRunning,
@@ -279,33 +264,25 @@ function Lifecycle({ state, cancel, closeConfirm }) {
           <button onClick={state.dismissOperationError}>关闭</button>
         </div>
       )}
-      {confirmingStop && (
-        <div className="incident" role="group" aria-label="确认停止 VM">
-          <Icon name="power" />
-          <span>
-            停止 {local?.environment || "当前 VM"} 将先切断反向隧道，并中断 Orca
-            与 Firefox 会话。
-          </span>
-          <div className="confirm-actions">
-            <button ref={cancel} id="cancel-stop" onClick={closeConfirm}>
-              取消
-            </button>
-            <button
-              id="confirm-stop"
-              className="confirm-stop"
-              onClick={() => state.startVmOperation("vm_stop")}
-            >
-              确认停止
-            </button>
-          </div>
-        </div>
-      )}
+      <GlassDialog alert open={confirmingStop} onOpenChange={open => { if (!open) closeConfirm(); }}>
+        <GlassDialogContent className="panel-dialog" tint={.92} initialFocus="#cancel-stop">
+          <GlassDialogTitle>确认停止 VM</GlassDialogTitle>
+          <GlassDialogDescription>
+            停止 {local?.environment || "当前 VM"} 将先切断反向隧道，并中断 Orca 与 Firefox 会话。
+          </GlassDialogDescription>
+          <GlassDialogFooter>
+            <GlassDialogClose id="cancel-stop">取消</GlassDialogClose>
+            <GlassButton id="confirm-stop" material="tinted" size="lg" className="confirm-stop" pull={false}
+              onClick={() => state.startVmOperation("vm_stop")}>确认停止</GlassButton>
+          </GlassDialogFooter>
+        </GlassDialogContent>
+      </GlassDialog>
     </>
   );
 }
-/** @param {{env?: string, Pairing?: React.ComponentType<{env: string, state: import("./api").PairingState}>}} props */
-export default function Dashboard({ env = "", Pairing }) {
-  const [panel] = useState(() => createPanel(env));
+/** @param {{env?: string, home?:boolean, Pairing?: React.ComponentType<{env: string, state: import("./api").PairingState, disabled:boolean}>}} props */
+export default function Dashboard({ env = "", Pairing, home = false }) {
+  const [panel] = useState(() => createPanel(env, !home));
   const { subscribe, getSnapshot, refresh, askStop, cancelStop } = panel;
   useEffect(() => {
     refresh();
@@ -316,8 +293,7 @@ export default function Dashboard({ env = "", Pairing }) {
   const [report, setReport] = useState(null),
     [onlyIssues, setOnlyIssues] = useState(false);
   const opener = useRef(null),
-    power = useRef(null),
-    cancel = useRef(null);
+    power = useRef(null);
   function open(kind, trigger) {
     opener.current = trigger;
     setReport(kind);
@@ -331,14 +307,9 @@ export default function Dashboard({ env = "", Pairing }) {
     power.current?.focus();
   }
   useEffect(() => {
-    if (confirmingStop) cancel.current?.focus();
-  }, [confirmingStop]);
-  useEffect(() => {
     function escape(e) {
-      if (e.key === "Escape") {
-        if (confirmingStop) closeConfirm();
-        else if (report) close();
-      }
+      if (e.key === "Escape" && !e.defaultPrevented && !confirmingStop && report &&
+          !document.querySelector('[role="dialog"],[role="alertdialog"],[data-glass-popup]')) close();
     }
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
@@ -374,7 +345,8 @@ export default function Dashboard({ env = "", Pairing }) {
   return (
     <>
       {!env && <header className="appbar">
-        <div className="wrap bar-inner">
+        <div className="wrap bar-inner" data-glass-host="">
+          <NavigationGlass/>
           <div className="brand">
             <Icon name="stack" />
             <b>状态面板</b>
@@ -394,9 +366,10 @@ export default function Dashboard({ env = "", Pairing }) {
       <main className="wrap">
         <div className="page-head">
           <div>
-            <h1>检测概览</h1>
+            <h1>{env ? <>{state.opRunning ? "VM 正在启停" : stopped ? "VM 已停止" : localError ? "无法读取 VM" :
+              c.vm?.status === "pass" ? "VM 正在运行" : local ? "检查 VM 状态" : "正在读取 VM…"}<small>{env}</small></> : "检测概览"}</h1>
             <div className="health">
-              <State
+              {!env && <State
                 tone={
                   !localError && !state.opRunning && c.vm?.status === "pass"
                     ? "good"
@@ -409,7 +382,7 @@ export default function Dashboard({ env = "", Pairing }) {
                   : localError
                     ? "待确认"
                     : label(c.vm?.value)}
-              </State>
+              </State>}
               <span>
                 Orca{" "}
                 {localError
@@ -436,7 +409,7 @@ export default function Dashboard({ env = "", Pairing }) {
               {localError ? "上次刷新" : "本地刷新"}{" "}
               <Clock value={local?.checked_at} />
             </span>
-            <button
+            <GlassButton tint={.82}
               id="refresh"
               aria-busy={state.busy === "refresh"}
               className="quiet"
@@ -447,12 +420,12 @@ export default function Dashboard({ env = "", Pairing }) {
             >
               <Icon name="refresh" />
               {state.busy === "refresh" ? "正在刷新…" : "刷新状态"}
-            </button>
+            </GlassButton>
             {canControl && !(recordError && stopped) && (local || localError || state.opRunning) && (
-              <button
+              <GlassButton material="tinted" pull={false}
                 ref={power}
                 id="vm-action"
-                className={stopped ? "quiet" : "power"}
+                className={stopped ? "primary" : "power"}
                 disabled={busy && !confirmingStop}
                 title={stopped ? "随 VM 一并启动反向隧道" : undefined}
                 onClick={() =>
@@ -465,7 +438,7 @@ export default function Dashboard({ env = "", Pairing }) {
                   : stopped
                     ? "启动 VM"
                     : "停止 VM"}
-              </button>
+              </GlassButton>
             )}
           </div>
         </div>
@@ -485,8 +458,8 @@ export default function Dashboard({ env = "", Pairing }) {
             </span>
           </div>
         )}
-        <Lifecycle state={state} cancel={cancel} closeConfirm={closeConfirm} />
-        {issue && !localError && (
+        <Lifecycle state={state} closeConfirm={closeConfirm} />
+        {issue && !localError && (!stopped || c[issue]?.status === "fail") && (
           <div className="incident">
             <Icon name="alert" />
             <strong>
@@ -502,13 +475,15 @@ export default function Dashboard({ env = "", Pairing }) {
             </button>
           </div>
         )}
-        {!recordError && (!env || local) && <>
-          {Pairing && <Pairing env={env} state={state.pairing} />}
+        {Pairing && local && !recordError && state.pairing.canVerify &&
+          <Acceptance key={state.pairing.item?.login} kind="vm" name={env} inlineVM login={state.pairing.item?.login}
+            disabled={disabled || state.pairing.checking} onTest={state.markPreviousSamples}/>}
+        {!recordError && (!env || local) && (
           <div className="workspace">
-            <ExitArea state={state} disabled={disabled} open={open} />
+            <ExitArea state={state} disabled={disabled} open={open} home={home} />
             <FirefoxArea state={state} disabled={disabled} open={open} />
           </div>
-        </>}
+        )}
         {report && (
           <Report
             kind={report}
@@ -520,6 +495,8 @@ export default function Dashboard({ env = "", Pairing }) {
             close={close}
           />
         )}
+        {!recordError && local && Pairing &&
+          <Pairing env={env} state={state.pairing} disabled={disabled} />}
         <Checks
           state={state}
           issues={issues}

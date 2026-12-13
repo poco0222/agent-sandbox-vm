@@ -17,7 +17,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from vmsetup import ActionRequired, network, network_probe
+from vmsetup import ActionRequired, egress, guest, hosts, network, network_probe
 from vmsetup.network_catalog import LIMIT, concrete
 
 
@@ -159,6 +159,109 @@ class VMNetworkTest(unittest.TestCase):
                         {'type': 'direct'}, {'server': 'example.test'}, {'port': True}, {'port': 65536}):
             with self.subTest(changes=changes), self.assertRaises(ActionRequired):
                 network.validate_landing({**base, **changes})
+
+    def test_pinned_domain_and_timezone_use_distinct_hops(self):
+        request = dict(self.request, landing=dict(type='trojan', server='gateway.example', port=443, password='demo'))
+        answer = {'Status': 0, 'Answer': [{'type': 1, 'data': '1.1.1.1'}]}
+        meta = {'country': 'FR', 'city': 'Paris', 'loc': '48.86,2.35'}
+        report = dict(meta, ip='8.8.8.8', timezone='Europe/Paris', org='not displayed')
+        with patch.object(egress, 'fetch', side_effect=[answer, report]) as fetch:
+            measured = egress.measure(request)
+        (first, url), (both, ip_url) = [call.args for call in fetch.call_args_list]
+        self.assertEqual(both[:-1], first)
+        self.assertEqual(both[-1]['dialer-proxy'], first[0]['name'])
+        self.assertEqual(both[-1]['sni'], 'gateway.example')
+        self.assertEqual(measured['landing']['server'], '1.1.1.1')
+        self.assertEqual(measured['egress_ip'], '8.8.8.8')
+        self.assertEqual(measured['timezone'], 'Europe/Paris')
+        self.assertEqual(measured['meta'], meta)
+        self.assertEqual(egress.location(dict(country='invalid', city='bad\ncity', loc='91,182')), {})
+        self.assertNotIn('demo', url + ip_url)
+        with self.assertRaises(ActionRequired):
+            network.selection(dict(measured, source_digest='changed'))
+        for result in ({'ip': '127.0.0.1', 'timezone': 'Europe/Paris'}, {'ip': '8.8.8.8', 'timezone': 'bad/timezone'}):
+            with patch.object(egress, 'fetch', side_effect=[answer, result]), self.assertRaises(ActionRequired):
+                egress.measure(request)
+        with patch.object(egress, 'fetch') as fetch, self.assertRaises(ActionRequired):
+            egress.measure(dict(request, landing=dict(request['landing'], type='hysteria2')))
+        fetch.assert_not_called()
+
+    def test_two_vps_pin_domains_and_only_resolve_first_locally(self):
+        first = dict(type='trojan', server='first.example', password='fixture', port=443)
+        request = dict(first_hop=first, landing=dict(type='socks5', server='exit.example', port=1080))
+        answer = {'Status': 0, 'Answer': [{'type': 1, 'data': '1.1.1.1'}]}
+        with patch.object(socket, 'getaddrinfo', return_value=[(0, 0, 0, '', ('8.8.4.4', 0))]) as dns, \
+                patch.object(egress, 'fetch', side_effect=[answer, {'ip':'8.8.8.8', 'timezone':'Europe/Paris'}]) as fetch:
+            measured = egress.measure(request)
+        dns.assert_called_once_with('first.example', None, socket.AF_INET, socket.SOCK_STREAM)
+        (hops, url), (both, _) = [call.args for call in fetch.call_args_list]
+        self.assertEqual(hops[0]['sni'], 'first.example')
+        self.assertEqual(hops[0]['server'], '8.8.4.4')
+        self.assertIn('exit.example', url)
+        self.assertEqual(both[:-1], hops)
+        self.assertEqual(both[-1]['dialer-proxy'], hops[0]['name'])
+        self.assertEqual(network.selection(measured)[1], measured['first_hop'])
+        with self.assertRaises(ActionRequired):
+            network.selection(dict(measured, first_hop=dict(measured['first_hop'], password='changed')))
+        with patch.object(egress, 'fetch') as fetch:
+            for bad in (dict(server='127.0.0.1'), dict(server='10.0.0.8'), {'dialer-proxy':'DIRECT'}):
+                with self.assertRaises(ActionRequired):
+                    egress.measure(dict(request, first_hop={**first, **bad}))
+            with self.assertRaises(ActionRequired):
+                egress.measure(dict(first_hop=dict(type='http',server='8.8.4.4',port=8080),
+                                    landing=dict(type='hysteria2',server='1.1.1.1',port=443,password='demo')))
+            fetch.assert_not_called()
+
+    def test_host_route_is_private_pinned_idempotent_and_protected(self):
+        self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
+        self.fixture(proxies=SUBSCRIPTION['proxies'][:1])
+        request = dict(self.request, source_digest=network.node_digest(SUBSCRIPTION['proxies'][0]))
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        plan, chain, first, _ = network._plan(request, host_port=41788)
+        self.assertTrue(plan.changed)
+        network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
+        path = next((self.root / 'profiles').glob('m-asvm-*.yaml'))
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        data = network.helper('parse', path.read_bytes())
+        self.assertTrue(network.runtime.protected_rules(data['rules']))
+        self.assertIn(first, data['proxies'])
+        self.assertEqual(data['listeners'][0]['listen'], '127.0.0.1')
+        self.assertEqual(data['listeners'][0]['proxy'], plan.group)
+        self.assertEqual(data['proxies'][0]['dialer-proxy'], chain[-1])
+        self.assertIn(plan.group, hosts.group_options()[0].values())
+        self.assertFalse(network._plan(request, host_port=41788)[0].changed)
+        data['proxies'][0]['dialer-proxy'] = 'DIRECT'
+        path.write_text(json.dumps(data))
+        with self.assertRaises(ActionRequired):
+            network._plan(request, host_port=41788)
+
+    def test_udp_landing_keeps_guest_on_restricted_tcp_tunnel(self):
+        key = b64encode(bytes(range(32))).decode()
+        wg = {'type': 'wireguard', 'private-key': key, 'public-key': key, 'ip': '10.0.0.2'}
+        hy = {'type': 'hysteria2', 'password': 'demo'}
+        first = dict(name=NODE, type='socks5', server='127.0.0.1', port=1080, udp=True)
+        self.fixture(proxies=[first])
+        self.write('config.yaml', {'mode':'rule', 'mixed-port':7890})
+        core = os.environ.get('ASVM_TEST_MIHOMO')
+        if core:
+            self.start_patch(patch.object(network.clash, 'installed_mihomo', return_value=Path(core)))
+        else:
+            self.start_patch(patch.object(network.clash, 'offline_validate'))
+        for proto in (wg, hy):
+            landing = dict(proto, port=443, server=LANDING_IP)
+            req = dict(self.request, source_digest=network.node_digest(first), landing=landing)
+            plan, chain, _, _ = network._plan(req)
+            self.assertNotEqual(plan.port, 7890)
+            proxy = json.loads(guest._proxy_config({'landing': guest._landing(landing)}))
+            self.assertEqual(proxy['proxies'], [dict(name='asvm-landing', type='http', server='127.0.0.1',
+                                                      port=guest.TUNNEL_PORT)])
+            route = network.dedicated_route(req, chain[-1])
+            group = plan.group
+            record = {'metadata': {'inboundName': group+'-in', 'specialProxy': group}, 'chains':[group+'-exit',group]}
+            inner = {'metadata': {'type':'Inner','network':'udp','destinationIP':LANDING_IP,'destinationPort':443}, 'chains':chain}
+            self.assertTrue(network_probe.dedicated_matches(record, [inner], route))
+            self.assertFalse(network_probe.dedicated_matches(record, [dict(inner, chains=['DIRECT'])], route))
 
     def test_preview_requires_confirmation_and_reload_applies_only_profile_overlay(self):
         self.write('config.yaml', {'mixed-port': 7890, 'mode': 'rule'})
@@ -459,6 +562,46 @@ class VMNetworkTest(unittest.TestCase):
                     self.assertNotIn('fixture-auth', str(failed.exception))
                     if scenario in ('global', 'stale-profile'):
                         self.assertEqual(observed, {})
+
+    @unittest.skipUnless(os.environ.get('ASVM_TEST_MIHOMO'), 'optional isolated Mihomo binary')
+    def test_real_udp_handshakes_reach_socks_first_hop(self):
+        core = Path(os.environ['ASVM_TEST_MIHOMO']).resolve()
+        self.start_patch(patch.object(network.clash, 'installed_mihomo', return_value=core))
+        policy = '(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip "localhost:*"))'
+        launch = subprocess.Popen
+
+        def restricted(args, **kwargs):
+            if args[0] == core:
+                args = ['/usr/bin/sandbox-exec', '-p', policy, *args]
+            return launch(args, **kwargs)
+
+        self.start_patch(patch.object(subprocess, 'Popen', restricted))
+        wg = {'type': 'wireguard', 'private-key': b64encode(bytes(range(32))).decode(), 'ip': '10.0.0.2',
+              'public-key': b64encode(bytes(range(1, 33))).decode()}
+        for settings in (wg, {'type':'hysteria2', 'password':'demo', 'sni':'gateway.example'}):
+            with self.subTest(protocol=settings['type']), socket.socket() as server, \
+                    socket.socket(type=socket.SOCK_DGRAM) as relay:
+                for sock in (server, relay):
+                    sock.bind(('127.0.0.1', 0))
+                    sock.settimeout(4)
+                server.listen()
+                first = dict(type='socks5', name='first', server='127.0.0.1', port=server.getsockname()[1], udp=True)
+                outbound = dict(settings, name='exit', server=LANDING_IP, port=443, **{'dialer-proxy':'first'})
+                with egress.probe_proxy([first, outbound]) as (port, auth), \
+                        socket.create_connection(('127.0.0.1', port), timeout=3) as client:
+                    client.sendall(b'CONNECT 192.0.2.2:443 HTTP/1.1\r\nHost: 192.0.2.2:443\r\nProxy-Authorization: Basic '
+                                   + b64encode(auth.encode()) + b'\r\n\r\n')
+                    upstream, _ = server.accept()
+                    with upstream:
+                        upstream.settimeout(3)
+                        self.assertEqual(upstream.recv(3, socket.MSG_WAITALL), bytes([5, 1, 0]))
+                        upstream.sendall(bytes([5, 0]))
+                        self.assertEqual(upstream.recv(10, socket.MSG_WAITALL)[:3], bytes([5, 3, 0]))
+                        upstream.sendall(bytes([5, 0, 0, 1, 127, 0, 0, 1]) + relay.getsockname()[1].to_bytes(2, 'big'))
+                        datagram = relay.recv(4096)
+                        self.assertEqual(datagram[:10], bytes([0, 0, 0, 1]) + socket.inet_aton(LANDING_IP)
+                                         + (443).to_bytes(2, 'big'))
+                        self.assertGreater(len(datagram), 10)
 
     @unittest.skipUnless(os.environ.get('ASVM_TEST_MIHOMO'), 'optional isolated Mihomo binary')
     def test_real_core_offline_validation_and_outbound_connect(self):

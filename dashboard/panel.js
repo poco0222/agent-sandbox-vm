@@ -603,7 +603,7 @@ export {
 };
 
 // Each mounted detail owns its samples, operation monitor and requests.
-export function createPanel(env) {
+export function createPanel(env, probeOnOpen = true) {
   const controller = new AbortController();
   const { signal } = controller;
   async function request(path, write = false) {
@@ -622,7 +622,7 @@ export function createPanel(env) {
   let recordError = false;
   let controlBlocked = false;
   let lastSample = null;
-  let openingEgress = true;
+  let openingEgress = probeOnOpen;
   let sampleExpiryTimer;
   let firefoxAudit = null;
   let busy = "";
@@ -674,7 +674,7 @@ export function createPanel(env) {
     if (signal.aborted) return;
     const pairing = {item: instance, checking, error: pairingError, canVerify: canVerifyPairing(), verify: verifyPairing};
     const blocker = !recordError && local?.checks?.vm?.status === "pass" && routeContext(local).blocker;
-    snapshot = {pairing, probe, setAutoEgress, runFirefoxAudit, startVmOperation, dismissOperationError,
+    snapshot = {pairing, markPreviousSamples, probe, setAutoEgress, runFirefoxAudit, startVmOperation, dismissOperationError,
       local, recordError, lastSample, firefoxAudit, busy, localError, probeError, opError,
       isolationWarning: Boolean(blocker), isolationReason: blocker ? labels[blocker][0] : "",
       activeOperation, externalLock, opSubmitting, confirmingStop, elapsed: currentOpElapsed(),
@@ -682,6 +682,13 @@ export function createPanel(env) {
     for (const listener of listeners) listener();
   }
   render();
+
+  // The combined test samples both channels separately from the detailed panel.
+  function markPreviousSamples() {
+    if (lastSample) lastSample.stale = true;
+    if (firefoxAudit) firefoxAudit.stale = true;
+    render();
+  }
 
   function subscribe(listener) {
     listeners.add(listener);

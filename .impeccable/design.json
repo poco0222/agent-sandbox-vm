@@ -1,22 +1,22 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-09T08:52:46Z",
+  "generatedAt": "2026-12-13T03:33:20Z",
   "title": "Design System: Sandbox VM 状态面板",
   "extensions": {
     "colorMeta": {
       "page": {
         "displayName": "画布",
         "role": "neutral",
-        "canonical": "#f5f5f7",
+        "canonical": "#f5f6f7",
         "tonalRamp": [
-          "oklch(15% 0.0027 286.4)",
-          "oklch(27% 0.0027 286.4)",
-          "oklch(38% 0.0027 286.4)",
-          "oklch(49% 0.0027 286.4)",
-          "oklch(60% 0.0027 286.4)",
-          "oklch(71% 0.0027 286.4)",
-          "oklch(83% 0.0027 286.4)",
-          "oklch(95% 0.0027 286.4)"
+          "oklch(15% 0.0017 247.8)",
+          "oklch(27% 0.0017 247.8)",
+          "oklch(38% 0.0017 247.8)",
+          "oklch(49% 0.0017 247.8)",
+          "oklch(60% 0.0017 247.8)",
+          "oklch(71% 0.0017 247.8)",
+          "oklch(83% 0.0017 247.8)",
+          "oklch(95% 0.0017 247.8)"
         ]
       },
       "surface": {
@@ -37,46 +37,46 @@
       "ink": {
         "displayName": "主文字",
         "role": "neutral",
-        "canonical": "#1c1d21",
+        "canonical": "#181b20",
         "tonalRamp": [
-          "oklch(15% 0.0078 274.6)",
-          "oklch(27% 0.0078 274.6)",
-          "oklch(38% 0.0078 274.6)",
-          "oklch(49% 0.0078 274.6)",
-          "oklch(60% 0.0078 274.6)",
-          "oklch(71% 0.0078 274.6)",
-          "oklch(83% 0.0078 274.6)",
-          "oklch(95% 0.0078 274.6)"
+          "oklch(15% 0.0108 260.7)",
+          "oklch(27% 0.0108 260.7)",
+          "oklch(38% 0.0108 260.7)",
+          "oklch(49% 0.0108 260.7)",
+          "oklch(60% 0.0108 260.7)",
+          "oklch(71% 0.0108 260.7)",
+          "oklch(83% 0.0108 260.7)",
+          "oklch(95% 0.0108 260.7)"
         ]
       },
       "muted": {
         "displayName": "次级文字",
         "role": "neutral",
-        "canonical": "#60636d",
+        "canonical": "#505760",
         "tonalRamp": [
-          "oklch(15% 0.0163 272.5)",
-          "oklch(27% 0.0163 272.5)",
-          "oklch(38% 0.0163 272.5)",
-          "oklch(49% 0.0163 272.5)",
-          "oklch(60% 0.0163 272.5)",
-          "oklch(71% 0.0163 272.5)",
-          "oklch(83% 0.0163 272.5)",
-          "oklch(95% 0.0163 272.5)"
+          "oklch(15% 0.0172 254.7)",
+          "oklch(27% 0.0172 254.7)",
+          "oklch(38% 0.0172 254.7)",
+          "oklch(49% 0.0172 254.7)",
+          "oklch(60% 0.0172 254.7)",
+          "oklch(71% 0.0172 254.7)",
+          "oklch(83% 0.0172 254.7)",
+          "oklch(95% 0.0172 254.7)"
         ]
       },
       "exit": {
-        "displayName": "深蓝出口",
+        "displayName": "深蓝灰出口",
         "role": "neutral",
-        "canonical": "#121a2a",
+        "canonical": "#15202c",
         "tonalRamp": [
-          "oklch(15% 0.0338 263.5)",
-          "oklch(27% 0.0338 263.5)",
-          "oklch(38% 0.0338 263.5)",
-          "oklch(49% 0.0338 263.5)",
-          "oklch(60% 0.0338 263.5)",
-          "oklch(71% 0.0338 263.5)",
-          "oklch(83% 0.0338 263.5)",
-          "oklch(95% 0.0300 263.5)"
+          "oklch(15% 0.0280 251.2)",
+          "oklch(27% 0.0280 251.2)",
+          "oklch(38% 0.0280 251.2)",
+          "oklch(49% 0.0280 251.2)",
+          "oklch(60% 0.0280 251.2)",
+          "oklch(71% 0.0280 251.2)",
+          "oklch(83% 0.0280 251.2)",
+          "oklch(95% 0.0280 251.2)"
         ]
       },
       "expected": {
@@ -95,33 +95,78 @@
         ]
       },
       "action": {
-        "displayName": "检测按钮",
+        "displayName": "主操作",
         "role": "primary",
-        "canonical": "#0067d5",
+        "canonical": "#232932",
         "tonalRamp": [
-          "oklch(15% 0.0750 256.9)",
-          "oklch(27% 0.1350 256.9)",
-          "oklch(38% 0.1874 256.9)",
-          "oklch(49% 0.1874 256.9)",
-          "oklch(60% 0.1874 256.9)",
-          "oklch(71% 0.1740 256.9)",
-          "oklch(83% 0.1020 256.9)",
-          "oklch(95% 0.0300 256.9)"
+          "oklch(15% 0.0187 258.4)",
+          "oklch(27% 0.0187 258.4)",
+          "oklch(38% 0.0187 258.4)",
+          "oklch(49% 0.0187 258.4)",
+          "oklch(60% 0.0187 258.4)",
+          "oklch(71% 0.0187 258.4)",
+          "oklch(83% 0.0187 258.4)",
+          "oklch(95% 0.0187 258.4)"
+        ]
+      },
+      "route": {
+        "displayName": "路径底色",
+        "role": "primary",
+        "canonical": "#253241",
+        "tonalRamp": [
+          "oklch(15% 0.0323 252.4)",
+          "oklch(27% 0.0323 252.4)",
+          "oklch(38% 0.0323 252.4)",
+          "oklch(49% 0.0323 252.4)",
+          "oklch(60% 0.0323 252.4)",
+          "oklch(71% 0.0323 252.4)",
+          "oklch(83% 0.0323 252.4)",
+          "oklch(95% 0.0300 252.4)"
+        ]
+      },
+      "signal": {
+        "displayName": "已填节点",
+        "role": "secondary",
+        "canonical": "#8ddcfe",
+        "tonalRamp": [
+          "oklch(15% 0.0750 227.2)",
+          "oklch(27% 0.0908 227.2)",
+          "oklch(38% 0.0908 227.2)",
+          "oklch(49% 0.0908 227.2)",
+          "oklch(60% 0.0908 227.2)",
+          "oklch(71% 0.0908 227.2)",
+          "oklch(83% 0.0908 227.2)",
+          "oklch(95% 0.0300 227.2)"
+        ]
+      },
+      "route-label": {
+        "displayName": "路径文字",
+        "role": "neutral",
+        "canonical": "#dce8f4",
+        "tonalRamp": [
+          "oklch(15% 0.0208 248.1)",
+          "oklch(27% 0.0208 248.1)",
+          "oklch(38% 0.0208 248.1)",
+          "oklch(49% 0.0208 248.1)",
+          "oklch(60% 0.0208 248.1)",
+          "oklch(71% 0.0208 248.1)",
+          "oklch(83% 0.0208 248.1)",
+          "oklch(95% 0.0208 248.1)"
         ]
       },
       "coverage": {
         "displayName": "已采信号",
         "role": "secondary",
-        "canonical": "#6999d5",
+        "canonical": "#527ea0",
         "tonalRamp": [
-          "oklch(15% 0.0750 254.5)",
-          "oklch(27% 0.1036 254.5)",
-          "oklch(38% 0.1036 254.5)",
-          "oklch(49% 0.1036 254.5)",
-          "oklch(60% 0.1036 254.5)",
-          "oklch(71% 0.1036 254.5)",
-          "oklch(83% 0.1020 254.5)",
-          "oklch(95% 0.0300 254.5)"
+          "oklch(15% 0.0716 242.7)",
+          "oklch(27% 0.0716 242.7)",
+          "oklch(38% 0.0716 242.7)",
+          "oklch(49% 0.0716 242.7)",
+          "oklch(60% 0.0716 242.7)",
+          "oklch(71% 0.0716 242.7)",
+          "oklch(83% 0.0716 242.7)",
+          "oklch(95% 0.0300 242.7)"
         ]
       },
       "unmeasured": {
@@ -179,23 +224,36 @@
       "sample-meta": {
         "displayName": "采样记录",
         "purpose": "时间与补充说明。"
+      },
+      "setup-heading": {
+        "displayName": "部署标题",
+        "purpose": "区分 VM 与主机部署。"
+      },
+      "setup-section": {
+        "displayName": "配置小标题",
+        "purpose": "选择首跳节点与连接落地 VPS。"
       }
     },
     "shadows": [
       {
-        "name": "exit-card",
-        "value": "0 11px 23px -19px rgba(13,29,54,.47)",
-        "purpose": "深色出口卡的外缘。"
+        "name": "setup",
+        "value": "inset 0 1px 1px white, inset 0 -1px 2px #ffffffab, 0 14px 38px -18px #17283230, 0 2px 6px #14212f08",
+        "purpose": "表单和路径共用的外缘。"
       },
       {
-        "name": "report-card",
-        "value": "0 5px 22px -14px rgba(34,47,70,.28), 0 0 0 1px rgba(36,45,62,.045)",
-        "purpose": "白色报告卡与画布之间。"
+        "name": "selected-mode",
+        "value": "inset 0 1px 1px white, inset 0 -1px 2px #ffffffab, inset 0 -2px 5px #62727e23, 0 3px 8px #17222e20",
+        "purpose": "当前选中的配置方式。"
       },
       {
-        "name": "check-list",
-        "value": "0 1px 3px rgba(35,38,53,.055)",
-        "purpose": "整组检查项共享的外缘。"
+        "name": "elevation",
+        "value": "inset 0 1px 1px white, inset 0 -1px 2px #ffffffab, 0 14px 38px -18px #17283230, 0 2px 6px #14212f08",
+        "purpose": "诊断卡与检查列表。"
+      },
+      {
+        "name": "report-sheet",
+        "value": "0 5px 24px -18px #38465b75",
+        "purpose": "展开的报告。"
       }
     ],
     "motion": [
@@ -203,22 +261,76 @@
         "name": "report-reveal",
         "value": "reveal 0.2s ease-out",
         "purpose": "打开报告时展开，减少动态效果时关闭。"
+      },
+      {
+        "name": "station",
+        "value": "color .2s, border-color .2s, background-color .2s",
+        "purpose": "节点填写后，图标和连接线同步变色。"
+      },
+      {
+        "name": "dario-search",
+        "value": "dario-search 1.6s ease-in-out infinite alternate",
+        "purpose": "仅在采样时播放，减少动态效果时关闭。"
       }
     ],
     "breakpoints": [
       {
         "name": "large-desktop",
         "value": "2240px"
+      },
+      {
+        "name": "compact-desktop",
+        "value": "88rem"
+      },
+      {
+        "name": "compact-setup",
+        "value": "77rem"
+      },
+      {
+        "name": "stacked-reports",
+        "value": "70rem"
+      },
+      {
+        "name": "stacked-setup",
+        "value": "59rem"
+      },
+      {
+        "name": "single-field",
+        "value": "40rem"
       }
     ]
   },
   "components": [
     {
+      "name": "粘贴解析",
+      "kind": "input",
+      "refersTo": "landing-input",
+      "description": "链接以密码框遮挡，允许一次粘贴一个节点。",
+      "html": "<label class=\"ds-paste\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9 17H7a5 5 0 0 1 0-10h2m6 0h2a5 5 0 0 1 0 10h-2M8 12h8\"/></svg><input type=\"password\" required aria-label=\"VPS 节点链接\" autocomplete=\"new-password\" placeholder=\"粘贴 VPS 分享链接，自动识别节点\"></label>",
+      "css": ".ds-paste{position:relative;display:block;color:var(--muted,#505760)}.ds-paste svg{position:absolute;top:50%;left:1rem;width:1.19rem;height:1.19rem;translate:0 -50%;pointer-events:none}.ds-paste input{box-sizing:border-box;width:100%;min-height:3.3rem;padding:.5rem .78rem .5rem 2.8rem;font:420 .97rem/1.46 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;color:var(--ink,#181b20);background:white;border:1px solid var(--control-edge,#bfc7cc);border-radius:.92rem;caret-color:var(--accent,#232932)}.ds-paste input::placeholder{color:#666e7d;opacity:1}.ds-paste input:hover:enabled{border-color:#899bb2}.ds-paste input:focus,.ds-paste input:active{border-color:var(--focus,#326398);outline:2px solid #e8eef3;outline-offset:1px}.ds-paste input:focus-visible{outline-color:var(--focus,#326398)}.ds-paste input:user-invalid{border-color:#ba3f34}"
+    },
+    {
+      "name": "一键部署",
+      "kind": "button",
+      "refersTo": "deploy-action",
+      "description": "VM 和主机共用整行主按钮，文案指明目标。",
+      "html": "<button class=\"ds-deploy\" type=\"button\">一键部署 VM 环境<svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12h14m-7-7 7 7-7 7\"/></svg></button>",
+      "css": ".ds-deploy{display:flex;align-items:center;justify-content:center;gap:.7rem;width:100%;min-height:3.3rem;padding:.75rem 1rem;border:0;border-radius:2rem;color:white;background:var(--accent,#232932);cursor:pointer;font:620 1.03rem/1.18 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;letter-spacing:-.01em}.ds-deploy svg{width:1.18rem;height:1.18rem}.ds-deploy:hover:enabled{background:#12171e}.ds-deploy:focus-visible{outline:2px solid var(--focus,#326398);outline-offset:3px}.ds-deploy:active:enabled{filter:brightness(.94)}.ds-deploy:disabled{background:#e6eaed;color:#505760;cursor:default}"
+    },
+    {
+      "name": "部署路径",
+      "kind": "custom",
+      "refersTo": "route-summary",
+      "description": "已填写的节点亮起，待填项与尚未实测的出口各自有文字说明。",
+      "html": "<aside class=\"ds-route\" aria-label=\"部署路径\"><div><i><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10\"/></svg></i>虚拟机<strong>VM</strong></div><div><i><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 9h16M4 15h16M9 4v16m6-16v16\"/></svg></i>首跳节点<strong>待选择</strong></div><div><i><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 3h18v7H3zM3 14h18v7H3zM7 6.5h.01M7 17.5h.01\"/></svg></i>落地 VPS<strong>待填写</strong></div><p>公网出口 <b>待选择首跳</b></p></aside>",
+      "css": ".ds-route{padding:0 2.45rem 2rem;background:radial-gradient(ellipse 90% 58% at 57% 8%, #4b6076, transparent), linear-gradient(148deg, #253241 32%, #131b25);color:#dce8f4;font:.94rem/1.46 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;overflow-wrap:anywhere}.ds-route div{position:relative;display:grid;grid-template-columns:2rem auto minmax(0,1fr);align-items:center;gap:.9rem;min-height:3.32rem}.ds-route i{box-sizing:border-box;display:grid;place-items:center;width:1.95rem;height:1.95rem;border:1px dashed #ffffff9c;border-radius:50%}.ds-route svg{width:1.05rem;height:1.05rem}.ds-route div:first-child i{color:#15202c;background:#8ddcfe;border-color:transparent}.ds-route div+div:before{content:'';position:absolute;left:.975rem;bottom:calc(50% + .975rem);height:1.37rem;border-left:1px dashed #ffffff8c}.ds-route strong{text-align:right;font-weight:430}.ds-route div:first-child strong{color:white;font-weight:560}.ds-route p{margin:1.25rem 0 0;padding-top:1.5rem;border-top:1px dashed #ffffff8c;color:white;display:flex;flex-wrap:wrap;justify-content:space-between}"
+    },
+    {
       "name": "运行 Firefox 检测",
       "kind": "button",
-      "description": "首屏蓝色主按钮，执行包含公网 STUN 的完整检测。",
+      "description": "首屏石墨灰主按钮，执行包含公网 STUN 的完整检测。",
       "html": "<button class=\"ds-stun\">运行 Firefox 检测</button>",
-      "css": ".ds-stun{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#0067d5;color:#fff;border:0}.ds-stun:hover:enabled{background:#0057b8}.ds-stun:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-stun:active:enabled{transform:scale(.98)}.ds-stun:disabled{opacity:.46}",
+      "css": ".ds-stun{min-height:2.4rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:var(--accent,#232932);color:#fff;border:0}.ds-stun:hover:enabled{background:#12171e}.ds-stun:focus-visible{outline:2px solid #326398;outline-offset:3px}.ds-stun:active:enabled{filter:brightness(.94)}.ds-stun:disabled{opacity:.58}",
       "refersTo": "primary-action"
     },
     {
@@ -226,73 +338,61 @@
       "kind": "button",
       "description": "检测明细中的次要操作，检查本地浏览器配置。",
       "html": "<button class=\"ds-local\">仅检查浏览器配置</button>",
-      "css": ".ds-local{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#edeff3;color:#2b3542;border:0}.ds-local:hover:enabled{background:#e0e4ea}.ds-local:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-local:active:enabled{transform:scale(.98)}.ds-local:disabled{opacity:.46}"
+      "css": ".ds-local{min-height:2.4rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#edeff3;color:#2b3542;border:0}.ds-local:hover:enabled{background:#e0e4ea}.ds-local:focus-visible{outline:2px solid #326398;outline-offset:3px}.ds-local:active:enabled{filter:brightness(.94)}.ds-local:disabled{opacity:.58}"
     },
     {
       "name": "重新检测出口",
       "kind": "button",
       "description": "深色卡的主操作。",
       "html": "<button class=\"ds-probe\">重新检测出口</button>",
-      "css": ".ds-probe{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#f3f5f9;color:#172239;border:0}.ds-probe:hover:enabled{background:#dae5f2}.ds-probe:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-probe:active:enabled{transform:scale(.98)}.ds-probe:disabled{opacity:.46}"
+      "css": ".ds-probe{min-height:2.4rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#f3f5f9;color:#181b20;border:0}.ds-probe:hover:enabled{background:#dae5f2}.ds-probe:focus-visible{outline:2px solid #98cbff;outline-offset:3px}.ds-probe:active:enabled{filter:brightness(.94)}.ds-probe:disabled{opacity:.58}"
     },
     {
       "name": "刷新状态",
       "kind": "button",
       "description": "页头的本地刷新。",
       "html": "<button class=\"ds-refresh\">刷新状态</button>",
-      "css": ".ds-refresh{min-height:2.35rem;padding:.25rem .9rem;border-radius:1.5rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:rgba(255,255,255,.9);color:var(--ink,#1c1d21);border:1px solid #d9dae0}.ds-refresh:hover:enabled{background:#ebeef1}.ds-refresh:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-refresh:active:enabled{transform:scale(.98)}.ds-refresh:disabled{opacity:.46}"
-    },
-    {
-      "name": "采样模式",
-      "kind": "chip",
-      "description": "报告右上角的样本范围。",
-      "html": "<span class=\"ds-mode\">完整采样</span>",
-      "css": ".ds-mode{display:inline-block;background:#f2f3f6;color:#565c67;padding:.25rem .6rem;border-radius:1rem;font:500 .82rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif}"
+      "css": ".ds-refresh{min-height:2.4rem;padding:.25rem .85rem;border-radius:2rem;cursor:pointer;font:530 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:rgba(255,255,255,.9);color:var(--ink,#181b20);border:1px solid #ccd1db}.ds-refresh:hover:enabled{background:#e8eef3;border-color:#bfc7cc;color:#232932}.ds-refresh:focus-visible{outline:2px solid #326398;outline-offset:3px}.ds-refresh:active:enabled{filter:brightness(.94)}.ds-refresh:disabled{opacity:.58}"
     },
     {
       "name": "出口读数",
       "kind": "card",
-      "description": "实测与预期 IP 共用字号。",
-      "html": "<section class=\"ds-exit\"><span>实测公网 IP</span><strong>203.0.113.42</strong><span>预期出口 IP</span><strong class=\"ds-expected\">203.0.113.42</strong></section>",
-      "css": ".ds-exit{padding:1.85rem;border-radius:1.5rem;background:#121a2a;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;box-shadow:0 11px 23px -19px rgba(13,29,54,.47)}.ds-exit span{display:block;color:#c1ccdc;font-size:.77rem}.ds-exit strong{display:block;margin:.13rem 0 .54rem;font-size:2.82rem;line-height:1.06;letter-spacing:-.034em;font-weight:565;font-variant-numeric:tabular-nums lining-nums}.ds-exit .ds-expected{color:#abb9cc;font-weight:395}",
+      "description": "实测与预期 IP 共用字号。有控制权限时显示自动检测开关。",
+      "html": "<section class=\"ds-exit\"><span>实测公网 IP</span><strong>203.0.113.42</strong><span>预期出口 IP</span><strong class=\"ds-expected\">203.0.113.42</strong><label class=\"ds-switch\"><input type=\"checkbox\" role=\"switch\"><span class=\"ds-switch-track\" aria-hidden=\"true\"><i></i></span>打开时自动检测</label></section>",
+      "css": ".ds-exit{padding:1.85rem;border-radius:1rem;background:#15202c;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;box-shadow:var(--elevation,inset 0 1px 1px white, inset 0 -1px 2px #ffffffab, 0 14px 38px -18px #17283230, 0 2px 6px #14212f08)}.ds-exit>span{display:block;color:#c1ccdc;font-size:.77rem}.ds-exit strong{display:block;margin:.13rem 0 .54rem;font-size:2.82rem;line-height:1.06;letter-spacing:-.034em;font-weight:565;font-variant-numeric:tabular-nums lining-nums}.ds-exit .ds-expected{color:#abb9cc;font-weight:395}.ds-switch{position:relative;display:inline-flex;align-items:center;gap:.43rem;color:#d4dce8;background:#15202c;padding:.6rem;font:.79rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;cursor:pointer}.ds-switch input{position:absolute;opacity:0}.ds-switch-track{box-sizing:border-box;display:flex;align-items:center;width:1.78rem;height:1.06rem;padding:.12rem;border-radius:2rem;background:#626877}.ds-switch-track i{width:.82rem;height:.82rem;border-radius:50%;background:#fff}.ds-switch input:checked+.ds-switch-track{background:#34865c}.ds-switch input:checked+.ds-switch-track i{transform:translateX(.7rem)}.ds-switch input:focus-visible+.ds-switch-track{outline:2px solid #98cbff;outline-offset:3px}",
       "refersTo": "exit-card"
     },
     {
       "name": "采样覆盖",
       "kind": "custom",
-      "description": "每段对应一项信号。",
-      "html": "<div class=\"ds-coverage\"><div class=\"ds-legend\"><span>采样覆盖</span><span>9 / 10 项</span></div><div class=\"ds-track\" aria-hidden=\"true\"><i></i><i></i><i></i><i></i><i class=\"ds-missing\"></i><i></i><i></i><i></i><i></i><i></i></div></div>",
-      "css": ".ds-coverage{color:var(--muted,#60636d);font:.78rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif}.ds-legend,.ds-track{display:flex;justify-content:space-between}.ds-track{margin-top:.38rem;gap:.27rem}.ds-track i{background:#6999d5;border-radius:1rem;flex:1;height:.29rem}.ds-track .ds-missing{background:#dde0e7}"
+      "description": "模式标明样本范围，覆盖条每段对应一项信号。",
+      "html": "<span class=\"ds-mode\">仅本地采样</span><div class=\"ds-coverage\"><div class=\"ds-legend\"><span>采样覆盖</span><span>9 / 10 项</span></div><div class=\"ds-track\" aria-hidden=\"true\"><i></i><i></i><i></i><i></i><i class=\"ds-missing\"></i><i></i><i></i><i></i><i></i><i></i></div></div>",
+      "css": ".ds-mode{display:inline-block;background:#f2f3f6;color:#565c67;padding:.25rem .6rem;border-radius:1rem;font:500 .82rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif}.ds-coverage{color:var(--muted,#505760);font:.78rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif}.ds-legend,.ds-track{display:flex;justify-content:space-between}.ds-track{margin-top:.38rem;gap:.27rem}.ds-track i{background:#527ea0;border-radius:1rem;flex:1;height:.29rem}.ds-track .ds-missing{background:#dde0e7}"
     },
     {
       "name": "报告入口",
       "kind": "nav",
       "description": "操作带右侧进入检测明细，首次采样前也可打开。",
       "html": "<button class=\"ds-report\">检测明细 <svg aria-hidden=\"true\" width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\"><path d=\"m9 5 7 7-7 7\"/></svg></button>",
-      "css": ".ds-report{display:inline-flex;align-items:center;gap:.16rem;min-height:2.35rem;padding:.25rem .05rem;border:0;background:transparent;color:#075fbc;font:510 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;cursor:pointer}.ds-report:hover{text-decoration:underline;text-underline-offset:.22em}.ds-report:focus-visible{outline:3px solid #69acfb;outline-offset:3px}.ds-report:active{transform:scale(.98)}"
-    },
-    {
-      "name": "打开时自动检测",
-      "kind": "input",
-      "description": "有控制权限时显示的开关。",
-      "html": "<label class=\"ds-switch\"><input type=\"checkbox\" role=\"switch\"><span class=\"ds-switch-track\" aria-hidden=\"true\"><i></i></span>打开时自动检测</label>",
-      "css": ".ds-switch{position:relative;display:inline-flex;align-items:center;gap:.43rem;color:#d4dce8;background:#121a2a;padding:.6rem;font:.79rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;cursor:pointer}.ds-switch input{position:absolute;opacity:0}.ds-switch-track{box-sizing:border-box;display:flex;align-items:center;width:1.78rem;height:1.06rem;padding:.12rem;border-radius:2rem;background:#626877}.ds-switch-track i{width:.82rem;height:.82rem;border-radius:50%;background:#fff}.ds-switch input:checked+.ds-switch-track{background:#34865c}.ds-switch input:checked+.ds-switch-track i{transform:translateX(.7rem)}.ds-switch input:focus-visible+.ds-switch-track{outline:3px solid #69acfb;outline-offset:3px}"
+      "css": ".ds-report{display:inline-flex;align-items:center;gap:.16rem;min-height:2.4rem;padding:.25rem .05rem;border:0;background:transparent;color:#232932;font:510 .9rem -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;cursor:pointer}.ds-report:hover{text-decoration:underline;text-underline-offset:.22em}.ds-report:focus-visible{outline:2px solid #326398;outline-offset:3px}.ds-report:active{filter:brightness(.94)}"
     }
   ],
   "narrative": {
-    "northStar": "macOS 系统设置",
-    "overview": "进入面板就能核对公网出口，再读 Firefox 的检测结论。灰白画布留出两侧空白，两张并排的卡片分别承载一件常做的事。检查项按组收起，需要核实结果时再查看观测值与来源。",
+    "northStar": "银灰网格上的 Liquid Glass 控制台",
+    "overview": "顶栏并列放置「VM 环境」和「主机环境」。新建环境时，左侧浅色半透明表单用四步引导配置和部署，右侧深蓝灰色区域用地球插画和节点列表展示路径。填好首跳和 VPS 后，页面自动测量公网 IP 与时区，在确认步骤集中列出结果，地球保留地点标记。\n\n打开已部署的 VM，先核对公网出口，再读 Dario 旁的 Firefox 检测结论。深浅两张卡片并排，主要读数和采样时间分开。异常提示能直达证据，常规检查按组收起。",
     "keyCharacteristics": [
-      "公网出口使用深底与地球图，Firefox 报告使用白底与黑色读数。",
-      "主要数据和采样时间分层，状态用短句说明。",
-      "异常可从首屏进入证据，常规明细按需展开。"
+      "VM 和主机的部署表单顺序一致，主按钮写明部署目标。",
+      "路径区用图标、连线和文字区分已填项与待填项。",
+      "诊断页以深色出口卡和白色 Firefox 报告并列呈现两项检测。"
     ],
     "rules": [],
     "dos": [
+      "Do 在部署按钮下方说明将检测的内容。",
       "Do 保留实测和预期的完整标签，以及采样时间。",
       "Do 让完整采样、部分采样、过期样本和检测失败各有明确文字。"
     ],
     "donts": [
+      "Don't 将已填节点的亮色标记当作连通性验证结果。",
       "Don't 把采样覆盖条当作风险表盘。",
       "Don't 用固定地点标记填补缺失的坐标。"
     ]

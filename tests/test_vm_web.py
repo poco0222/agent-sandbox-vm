@@ -174,7 +174,7 @@ class WebTests(ConsoleTestCase):
             with self.subTest(header=header):
                 self.post("catalog", headers=header, expected=403)
         nonce_only = {"Origin": self.server.origin, "Content-Type": "application/json", "X-Panel-Nonce": self.nonce}
-        for path in ("catalog", "preview", "run", "status", "instances", "ready", "panel/status", "panel/vm/start",
+        for path in ("catalog", "measure", "local/measure", "preview", "run", "status", "instances", "ready", "panel/status", "panel/vm/start",
                      "panel/summary", "panel/egress", "panel/firefox-audit", "panel/egress/auto/on"):
             with self.subTest(path=path):
                 code, _, _ = self.call("POST", f"/api/{path}", b"{}", nonce_only)
@@ -202,6 +202,54 @@ class WebTests(ConsoleTestCase):
         conn.endheaders(b"{}")
         self.assertEqual(conn.getresponse().status, 403)
         self.assertEqual(self.engine.calls, [])
+
+    def test_exit_measurement_is_read_only_and_prepare_rechecks_both_targets(self):
+        body = {k: v for k, v in request_body().items() if k in ("env", "subscription", "node", "landing")}
+        body["mounts"] = []
+        meta = {"country":"FR", "city":"Paris", "loc":"48.86,2.35"}
+        seen = {"egress_ip":"198.51.100.3", "timezone":"Europe/Paris"}
+        def measure(request):
+            return dict(request, **seen, meta=meta, source_digest="a" * 64)
+        with patch.object(web.egress, "measure", side_effect=measure) as probe, patch.object(web.local, "plan") as plan:
+            for prefix, payload in (("", body), ("local/", dict(body, resume=False))):
+                path = prefix + "measure"
+                self.post(path, dict(body, egress_ip="198.51.100.3"), expected=400)
+                self.post(path, dict(body, mounts=["/tmp/share"]), expected=400)
+                self.assertEqual(self.post(path, body), dict(seen, meta=meta))
+                changed = dict(seen, timezone="Europe/London")
+                self.post(prefix + "prepare", dict(payload, seen_exit=changed), expected=409)
+                self.assertFalse(self.server.checking)
+                self.assertFalse(self.server.tickets)
+            self.assertEqual(probe.call_count, 4)
+            self.assertEqual(self.engine.calls, [])
+            plan.assert_not_called()
+            self.post("prepare", dict(body, seen_exit=seen))
+            self.assertEqual(probe.call_count, 5)
+            self.assertNotIn("meta", self.engine.calls[-1][1])
+            self.assertNotIn("seen_exit", self.engine.calls[-1][1])
+
+    def test_automatic_preflight_only_accepts_server_measurements(self):
+        body = {k: v for k, v in request_body().items() if k in ("env", "subscription", "node", "landing")}
+        body["mounts"] = []
+        body["landing"]["server"] = "gateway.example"
+        measured = dict(body, egress_ip="198.51.100.3", timezone="Europe/Paris", source_digest="a"*64,
+                        landing=dict(body["landing"], server="192.0.2.33"))
+        with patch.object(web.egress, "measure", return_value=measured) as probe:
+            for key in ("egress_ip", "timezone", "source_digest", "route"):
+                self.post("prepare", {**body, key: "forged"}, expected=400)
+            probe.assert_not_called()
+            data = self.post("prepare", body)
+            self.assertEqual(data["timezone"], "Europe/Paris")
+            self.assertEqual(data["egress_ip"], "198.51.100.3")
+            self.assertNotIn(LANDING_VALUE, json.dumps(data))
+            self.assertEqual(self.engine.calls[-1][1], measured)
+            with patch.object(web.local, "plan", return_value=(web.local.InstallOnly({"action":"publish"}), None)) as plan:
+                data = self.post("local/prepare", dict(body, resume=False))
+                self.assertEqual(plan.call_args.args[0]["route"], measured)
+                self.assertNotIn(LANDING_VALUE, json.dumps(data))
+            probe.side_effect = SetupError("检测失败")
+            self.post("prepare", body, expected=422)
+            self.assertFalse(self.server.checking)
 
     def test_subscription_gate_and_offline_preview(self):
         self.engine.available = False
@@ -590,6 +638,15 @@ echo '{{"status":"pass","source":"{env}"}}'
         self.server.server_close()
         with engine._instance_lock(ledger, create=True) as acquired:
             self.assertTrue(acquired)
+
+    def test_web_deployment_excludes_collector(self):
+        body = request_body()
+        self.post("preview", {**body, "agentspeed": True}, expected=400)
+        self.post("preview", body)
+        self.assertNotIn("agentspeed", self.engine.calls[-1][1])
+        del body["agentspeed"]
+        self.post("preview", body)
+        self.assertNotIn("agentspeed", self.engine.calls[-1][1])
 
     def test_landing_yaml_and_json_import_and_assets_contract(self):
         body = request_body()

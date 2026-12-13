@@ -1,21 +1,25 @@
+import {GlassButton} from "./liquid-glass/glass-button";
+import "./utilities.css";
+import {setGlassTempo} from "./liquid-glass/engine";
 import {Checkup, Acceptance} from "./Care";
 import Maintenance from "./Maintenance";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { HashRouter, Link, Navigate, Route, Routes, useLocation, useParams } from "react-router";
-import { Box, ChevronRight, Layers, Link2, Monitor, Plus, Power, RefreshCw, Server, Terminal } from "lucide-react";
-import { api, instances, mode, stages, writeToken, summaryPairing, type Instance, type Summary, type PairingState } from "./api";
-import { label } from "./panel.js";
+import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
+import { ArrowRight, Box, Monitor, Link2, RefreshCw, Terminal } from "lucide-react";
+import { api, instances, mode, stages, writeToken, currentVM, type Instance, type PairingState } from "./api";
 import Dashboard from "./Dashboard.jsx";
 import Deployment from "./Deployment";
-import Local, { LocalCard } from "./Local";
+import Local from "./Local";
+import {NavigationGlass} from "./Glass";
+import {GlassLens} from "./liquid-glass/glass-lens";
 import css from "./Console.module.css";
 
-const loginText = { ready: "已确认", pending: "待本人登录", unverified: "待本人确认" };
-const pairingText = { ready: "核验就绪", pending: "待配对", failed: "核验未通过", unverified: "待配对或核验" };
+const loginText = { ready: "已登录", pending: "待登录", unverified: "无法验证" };
+const pairingText = { ready: "核验就绪", pending: "待配对", failed: "核验未通过", unverified: "未核验" };
 
 // A slow or stalled summary request must not extend a successful verification.
-function useVerification<T extends Instance | Summary>(item?: T) {
+function useVerification(item?: Instance) {
   const deadline = item?.checked_at ? Date.parse(item.checked_at) + 180000 : 0;
   const [expiredAt, setExpiredAt] = useState(0);
   useEffect(() => {
@@ -33,153 +37,71 @@ function VerificationTime({item}:{item?:Pick<Instance,"checked_at"|"expired">}) 
   return <small>核验于 {new Date(item.checked_at).toLocaleTimeString()}{item.expired ? " · 已过期，请重新核验" : " · 3 分钟有效"}</small>;
 }
 
-function InstanceRow({ item, revision, refresh }: {item: Instance; revision: number; refresh:()=>void}) {
-  const { env, deployed, state } = item;
-  const [latest, setSummary] = useState<Summary>();
-  const summary = useVerification(latest);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [controller] = useState(() => new AbortController());
-  useEffect(() => () => controller.abort(), [controller]);
-  const available = deployed && !item.control_blocked && state !== "running";
-  useEffect(() => {
-    setSummary(undefined);
-    if (!available || submitting) return;
-    const request = new AbortController();
-    const {signal} = request;
-    let timer: number;
-    async function load() {
-      try {
-        const result = await api<Summary>("panel/summary", {env}, signal);
-        if (signal.aborted) return;
-        setSummary(result);
-        const active = result.operation?.state === "running" || result.external_lock;
-        timer = window.setTimeout(load, active ? 1500 : 5000);
-      } catch {
-        if (signal.aborted) return;
-        setSummary({vm:"unknown", operation:null, external_lock:false, pairing:"unverified"});
-        timer = window.setTimeout(load, 5000);
-      }
-    }
-    load();
-    return () => { request.abort(); clearTimeout(timer); };
-  }, [env, available, revision, submitting]);
-
-  const operation = summary?.operation;
-  const busy = submitting || operation?.state === "running" || summary?.external_lock;
-  const vm = available ? summary?.vm : undefined;
-  const vmText = !available ? "—" : submitting ? "提交中" : busy
-    ? operation?.state !== "running" ? "启停中" : operation.action === "vm_stop" ? "停止中" : "启动中"
-    : vm ? {Running:"运行中", Stopped:"已停止", Broken:"异常", unknown:"未知"}[vm] : "读取中";
-  const pairing = summaryPairing(summary, !available || submitting);
-  const failed = operation?.state === "failed" && !busy;
-  async function power(action: "start" | "stop") {
-    if (busy || !available || vm !== (action === "start" ? "Stopped" : "Running")) return;
-    setSubmitting(true);
-    setError("");
-    try {
-      await api("panel/vm/" + action, {env}, controller.signal);
-    } catch (e) {
-      setError(label((e as Error).message));
-    } finally {
-      setSubmitting(false);
-    }
-  }
-  const missing = item.managed && !deployed && state === "complete";
-  const continuing = !item.record_error && !missing && (!deployed || state === "failed" || state === "action_required" || state === "running");
-  return <tr>
-    <th scope="row"><div className={css.name}><Box />{env}</div></th>
-    <td><span className={css.status} data-state={busy ? "running" : vm}>{vmText}</span></td>
-    <td><span data-state={state}>{item.control_blocked ? "部署状态无法核实" : item.record_error ? "部署记录无法读取" : missing ? "入口已移除或缺失" : deployed && state === "idle" ? "已有实例" : stages[state]}</span></td>
-    <td>{deployed ? loginText[item.login] : "—"}</td>
-    <td>{deployed ? <><span data-state={pairing}>{pairingText[pairing]}</span><br/><VerificationTime item={summary}/></> : "—"}</td>
-    <td>
-      <div className={css.buttons}>
-        {!busy && (vm === "Running" || (!item.record_error && vm === "Stopped")) &&
-          <button className={vm === "Stopped" ? "quiet" : "power"} onClick={() => vm === "Stopped" ? power("start") : dialog.current?.showModal()}>
-            <Power />{vm === "Stopped" ? "启动 VM" : "停止 VM"}
-          </button>}
-        {!item.record_error && item.managed && state !== "running" && !busy && <Maintenance kind="vm" name={env} refresh={refresh} />}
-        {continuing && <Link className={css.link} to={"/deploy/" + env} state={{follow:state === "running" ? env : ""}}>{state === "running" ? "查看进度" : "继续部署"}</Link>}
-        {deployed && !item.record_error && <Link className={css.link} to={"/accept/vm/"+env}>验收</Link>}
-        {available && <Link className={css.link} to={"/instances/" + env}>查看详情<ChevronRight /></Link>}
-      </div>
-      {item.record_error && <p className={css.error}>{item.error || "暂时无法读取部署进度，请稍后刷新。"}</p>}
-      {(error || failed) && <p role="alert" className={css.error}>{error || label(operation?.error || "上次启停失败")}</p>}
-      <dialog ref={dialog} className={css.dialog} aria-label={"确认停止 " + env}>
-        <h2>停止 {env}？</h2>
-        <p>将先切断反向隧道，并中断 Orca 与 Firefox 会话。</p>
-        <div className={css.buttons}>
-          <button className="quiet" onClick={() => dialog.current?.close()}>取消</button>
-          <button className={css.danger} onClick={() => { dialog.current?.close(); power("stop"); }}>确认停止</button>
-        </div>
-      </dialog>
-    </td>
-  </tr>;
-}
-
-function Home() {
-  const [items, setItems] = useState<Instance[]>();
-  const [error, setError] = useState("");
-  const [revision, setRevision] = useState(0);
-  const [loading, setLoading] = useState(true);
-  useEffect(() => {
+function Workspace({env,deploy}:{env?:string;deploy:boolean}) {
+  const [items,setItems] = useState<Instance[]>();
+  const [error,setError] = useState("");
+  const [revision,reload] = useState(0);
+  const {state} = useLocation();
+  const navigate = useNavigate();
+  const [chosen,choose] = useState(() => {
+    try { return sessionStorage.getItem("asvm_current_vm") || ""; } catch { return ""; }
+  });
+  const refresh = () => { setItems(undefined); setError(""); reload(n=>n+1); };
+  useEffect(()=>{
+    if (env) {setItems(undefined);return;}
     const controller = new AbortController();
     const {signal} = controller;
-    let timer: number;
-    async function load() {
-      try {
-        const result = await instances(signal);
-        if (signal.aborted) return;
-        setItems(result);
-        setError("");
-        if (result.some(i => i.state === "running")) timer = window.setTimeout(load, 2500);
-      } catch (e) {
-        if (!signal.aborted) setError((e as Error).message);
-      } finally {
-        if (!signal.aborted) setLoading(false);
-      }
-    }
-    load();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [revision]);
-  const create = <Link className={css.primary} to="/deploy"><Plus />创建实例</Link>;
-  return <main className="wrap">
-    <div className="page-head">
-      <div>
-        <h1>实例管理</h1>
-        <p className="health">{items ? `本机共 ${items.length} 个实例` : "本机实例"} · 列表仅查询本机状态，不检测公网出口</p>
-      </div>
-      <div className="page-actions">
-        <Link className={css.link} to="/checkup">环境体检</Link>
-        <Maintenance kind="project" />
-        <button className="quiet" aria-busy={loading} disabled={loading} onClick={() => {setLoading(true); setRevision(r => r+1);}}>
-          <RefreshCw />{loading ? "正在刷新…" : "刷新列表"}
-        </button>
-        {(items ? items.length > 0 : Boolean(error)) && create}
-      </div>
-    </div>
-    {items && !items.length && <section className={css.card+" "+css.line}>
-      <strong>首次使用</strong><span>先核对本机设置，无需订阅或清理原环境。</span>
-      <Link className={css.link+" "+css.push} to="/checkup">开始体检<ChevronRight /></Link></section>}
-    <LocalCard revision={revision} />
-    {error && <p className="incident" role="alert">{error}</p>}
-    {items && (items.length ? <div className={css.list}>
-      <table aria-label="本机实例">
-        <thead><tr>{["实例名称", "运行状态", "部署进度", "账号登录", "Orca 派单", "操作"].map(text => <th key={text}>{text}</th>)}</tr></thead>
-        <tbody>{items.map(item => <InstanceRow key={item.env} item={item} revision={revision} refresh={()=>setRevision(n=>n+1)} />)}</tbody>
-      </table>
-    </div> : <div className={css.empty}>
-      <Server /><h2>还没有实例</h2>
-      <p>创建第一个 VM 后，就能在这里查看运行状态和部署进度。</p>
-      {create}
-    </div>)}
+    instances(signal).then(result=>{
+      if (!signal.aborted) setItems(result);
+    }).catch(e=>{ if(!signal.aborted) setError(e.message); });
+    return ()=>controller.abort();
+  },[env,revision,state]);
+  function select(name:string) {
+    try { sessionStorage.setItem("asvm_current_vm",name); } catch { /* Use the current view. */ }
+    choose(name);
+    navigate("/",{replace:true});
+  }
+  if (env) return deploy ? <Deployment env={env}/> : <Dashboard key={"detail-"+env} env={env} Pairing={Pairing}/>;
+  if (error || !items) return <main className={"wrap "+css.center}>
+    {error ? <><p role="alert">{error}</p><GlassButton tint={.82} className="quiet" onClick={refresh}><RefreshCw/>重试</GlassButton></>
+      : <p role="status">正在查找本机 VM…</p>}
   </main>;
+  if (!items.length) return <Deployment/>;
+  const item = currentVM(items, state?.choose ? "" : chosen);
+  if (!item) return <main className={"wrap "+css.center}>
+    <h1>打开哪个 VM？</h1><p>本机有多个旧环境。只打开所选环境，其他环境保持原样。</p>
+    <section className={css.card}>{items.map(vm=>
+      <button key={vm.env} className={css.hostRow} onClick={()=>select(vm.env)}>
+        <Box/><strong>{vm.env}</strong><span>{vm.record_error ? "记录异常" : vm.deployed && vm.state==="idle" ? "已配置" : stages[vm.state]}</span><ArrowRight/>
+      </button>)}</section>
+  </main>;
+  const change = items.length > 1 && <Link className={css.link} to="/" state={{choose:true}}>切换已有环境</Link>;
+  if (item.control_blocked || (!item.deployed && (item.record_error || item.state==="complete"))) {
+    return <main className={"wrap "+css.center}>
+      <h1>{item.env} · {item.control_blocked || item.record_error ? "无法读取 VM 状态" : "VM 入口已移除"}</h1>
+      <p>{item.error || (item.control_blocked || item.record_error ? "请检查部署记录与目录权限，现有数据会保留。" : "磁盘和配置仍然保留，可通过维护恢复入口。")}</p>
+      <div className={css.buttons}>{change}
+        <GlassButton tint={.82} className="quiet" onClick={refresh}><RefreshCw/>重新检查</GlassButton>
+        {item.managed && !item.record_error && !item.control_blocked && <Maintenance kind="vm" name={item.env} refresh={refresh}/>}
+      </div>
+    </main>;
+  }
+  if (!item.deployed || item.state==="running") return <>
+    <Deployment env={item.env} follow={item.state==="running"}/>
+    <div className={"wrap "+css.footLinks}>{change}
+      {item.managed && !item.record_error && item.state!=="running" && <Maintenance kind="vm" name={item.env} refresh={refresh}/>}
+    </div>
+  </>;
+  return <>
+    <Dashboard key={item.env} env={item.env} Pairing={Pairing} home/>
+    {change && <div className={"wrap "+css.footLinks}>{change}</div>}
+  </>;
 }
 
-function Pairing({env, state}: {env: string; state: PairingState}) {
+function Pairing({env, state, disabled}: {env: string; state: PairingState; disabled:boolean}) {
   const {checking, error, verify, canVerify} = state;
+  const {pathname} = useLocation();
+  const navigate = useNavigate();
   const item = useVerification(state.item);
   const [notice,setNotice] = useState("");
   async function openPair() {
@@ -190,27 +112,32 @@ function Pairing({env, state}: {env: string; state: PairingState}) {
     } catch(e) {setNotice((e as Error).message);}
   }
   const pairing = canVerify && item && !checking ? item.pairing : "unverified";
-  return <section className={css.pairing} aria-label="账号与 Orca">
-    <div className={css.line}>
-      <Link2 /><strong>Orca 派单</strong><span role="status" data-state={pairing}>{checking ? "核验中…" : pairingText[pairing]}</span>
-      <VerificationTime item={item}/>
-      <Link className={css.link} to={"/accept/vm/"+env}>登录前后验收</Link>
-      <strong>账号登录</strong>{item ? loginText[item.login] : "—"}
-      <span className={css.push}>核验会检查服务和公网出口</span>
-      <button id="ready" className="quiet" disabled={checking || !canVerify} onClick={verify}>
-        {checking ? "正在核验…" : "核验 Orca 派单"}
-      </button>
-    </div>
-    {item && <details open={pairing !== "ready"}>
-      <summary>登录与配对说明{!item.can_pair && " · 此实例无配对脚本"}</summary>
-      {item.managed && item.can_pair && <button className={css.link} disabled={!canVerify || checking} onClick={openPair}>在本机终端生成配对链接</button>}
+  return <section className={css.pairing} aria-label="连接与维护">
+    {item && ["failed","action_required"].includes(item.state) && !item.record_error &&
+      <p className="incident">上次初始化未完成。<Link className={css.link} to={"/deploy/"+env}>查看进度并继续 <ArrowRight/></Link></p>}
+    <details open={pairing==="pending" || pairing==="failed" || item?.login==="pending"}>
+      <summary><Link2/>Orca 与账号 <span data-state={pairing}>{checking ? "核验中…" : pairingText[pairing]}</span></summary>
+      <div className={css.line}>
+        <strong>账号登录</strong>{item ? loginText[item.login] : "—"}
+        <VerificationTime item={item}/>
+        <span className={css.push}>核验派单会检查公网出口</span>
+        <GlassButton tint={.82} id="ready" className="quiet" disabled={disabled || checking || !canVerify} onClick={verify}>
+          {checking ? "正在核验…" : "核验 Orca 派单"}
+        </GlassButton>
+      </div>
+      {item?.managed && item.can_pair && <button className={css.link} disabled={disabled || !canVerify || checking} onClick={openPair}>在本机终端生成配对链接</button>}
       {notice && <p role="status">{notice}</p>}
-      <p>请本人在客机中完成账号登录。{item.can_pair
-        ? <>也可在本机终端运行 <code>~/DevTools/state/{env}-vm/pair-orca</code>，将配对链接添加到 Orca 的远程服务设置，以实例名保存。</>
-        : "此实例未提供 pair-orca 脚本，请按原有方式在 Orca 中配对。"}
-      </p>
-    </details>}
+      {item && <p>在客机中登录后，用 /status 查看账号和认证方式。{item.can_pair
+        ? <>也可在本机终端运行 <code>~/DevTools/state/{env}-vm/pair-orca</code>，将配对链接添加到 Orca 的远程服务设置，以 {env} 保存。</>
+        : "请按原有方式在 Orca 中配对。"}</p>}
+    </details>
     {error && <p role="alert" className={css.error}>{error}</p>}
+    <div className={css.footLinks}>
+      {!pathname.startsWith("/instances/") && <Link className={css.link} to={"/instances/"+env}>VM 详情（可自动检测出口）</Link>}
+      <Link className={css.link} to={"/deploy/"+env}>初始化记录</Link>
+      {item?.managed && !item.record_error && item.state!=="running" &&
+        <Maintenance kind="vm" name={env} refresh={()=>navigate("/",{replace:true,state:{reload:true}})}/>}
+    </div>
   </section>;
 }
 
@@ -220,31 +147,41 @@ function Console() {
   const deploy = pathname.toLowerCase().startsWith("/deploy");
   const local = /^\/local\/?$/i.test(pathname);
   const checkup = /^\/checkup\/?$/i.test(pathname);
-  const current = checkup ? "环境体检" : kind ? "环境验收" : local ? "主机隔离" : deploy ? env ? "继续部署" : "创建实例" : env;
+  const onHost = checkup || local || kind==="host";
+  const current = checkup ? "缓存与备份" : kind ? "环境检查" : local ? "主机环境" : deploy ? "部署 VM 环境" : env || "VM 环境";
   useEffect(() => {
-    document.title = (current || "实例管理") + " · Sandbox VM";
+    document.title = current + " · Sandbox VM";
     window.scrollTo(0,0);
   }, [current]);
   if (env && (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(env) || env.length > 32 || env === "example")) return <Navigate replace to="/" />;
   return <>
     <header className="appbar">
-      <nav className={"wrap bar-inner " + css.nav} aria-label="控制台导航">
-        <Link to="/" className="brand"><Layers /><b>Sandbox VM</b></Link>
-        <Link className="environment" aria-current={current ? undefined : "page"} to="/">实例管理</Link>
-        {current && <><ChevronRight /><strong aria-current="page">{current}</strong></>}
-        <span className={css.push}><Monitor />本机控制台</span>
+      <nav className={"wrap bar-inner " + css.nav} aria-label="主导航" data-glass-host="">
+        <NavigationGlass/>
+        <Link to="/" className="brand"><svg viewBox="0 0 36 36" fill="currentColor" aria-hidden="true">
+            <path d="M18 0 34 8.5 18 17 2 8.5Z M1 11l15.5 8.3V36L1 27.5Z"/>
+            <path d="m19.5 19.3 15.5-8.3v7.2l-9 4.9v2.8l9-4.9v6.5L19.5 36Z"/>
+          </svg><b>Sandbox VM</b></Link>
+        <div className={css.tabs}>
+          <Link to="/" aria-current={!onHost ? "page" : undefined}>{!onHost && <i data-glass-highlight="" aria-hidden="true"/>}<Box/>VM 环境</Link>
+          <Link to="/local" aria-current={onHost ? "page" : undefined}>{onHost && <i data-glass-highlight="" aria-hidden="true"/>}<Monitor/>主机环境</Link>
+          <GlassLens value={Number(onHost)}/>
+        </div>
+        {writeToken && <Maintenance kind="project" />}
       </nav>
     </header>
     {!writeToken ? <main className="wrap"><p className="incident" role="alert"><Terminal />请运行 asvm 重新打开此页。</p></main>
       : checkup ? <Checkup />
-      : kind && env ? ["vm","host"].includes(kind) ? <Acceptance key={kind+":"+env} name={env} kind={kind}/> : <Navigate replace to="/" />
+      : kind && env ? ["vm","host"].includes(kind) ? <main className="wrap">
+          <div className="page-head"><h1>{env} · 环境检查</h1><Link className={css.link} to={kind==="vm"?"/instances/"+env:"/local"}>返回环境</Link></div>
+          <section className={css.card}><Acceptance key={kind+":"+env} name={env} kind={kind}/></section>
+        </main> : <Navigate replace to="/" />
       : local ? <Local />
-      : deploy ? <Deployment env={env} />
-      : env ? <Dashboard key={env} env={env} Pairing={Pairing} />
-      : <Home />}
+      : <Workspace env={env} deploy={deploy}/>}
   </>;
 }
 
+setGlassTempo("quick");
 createRoot(document.getElementById("root")!).render(
   mode === "console" ? <HashRouter><Routes>
     <Route path="/" element={<Console />} />

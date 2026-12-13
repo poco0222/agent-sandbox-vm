@@ -14,7 +14,7 @@ from . import guest, guest_assets, network
 
 
 STEPS = (
-    ('catalog', '检查订阅和首跳节点'),
+    ('catalog', '检查首跳节点'),
     ('preview', '核对部署配置和维护许可'),
     ('first_hop', '实测宿主首跳'),
     ('prepare', '准备客机首启材料'),
@@ -42,8 +42,8 @@ RUN_STATES = {'idle', 'running', 'failed', 'complete', 'action_required'}
 GUEST_PORTS = {'SSH_LOCAL_PORT', 'ORCA_PORT', 'BROWSER_VNC_PORT'}
 DRIFT = '部署预览已发生变化，请重新预览并确认。'
 RESERVED_NODES = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL', 'MATCH'}
-REQUEST_FIELDS = {'env', 'subscription', 'node', 'landing', 'egress_ip', 'timezone', 'mounts',
-                  'agentspeed', 'maintenance', 'subscription_file', 'assets'}
+REQUEST_FIELDS = {'env', 'subscription', 'node', 'first_hop', 'landing', 'egress_ip', 'timezone', 'mounts',
+                  'maintenance', 'subscription_file', 'assets', 'source_digest'}
 
 
 def _text(value, limit=512):
@@ -95,6 +95,9 @@ def catalog(subscription_file=None):
 def _select(request):
     if not isinstance(request, dict):
         raise ActionRequired('部署配置须为一个 JSON 对象。')
+    if 'first_hop' in request:
+        network.selection(request)
+        return
     sources = catalog(request.get('subscription_file'))
     if not any(source['id'] == request.get('subscription') and request.get('node') in source['nodes']
                for source in sources):
@@ -121,7 +124,7 @@ def _mounts(values):
 def _validated(request):
     if request.keys() - REQUEST_FIELDS:
         raise ActionRequired('部署配置包含未知字段。')
-    config = {'timezone': DEFAULT_TIMEZONE, 'agentspeed': False, 'maintenance': False, **request,
+    config = {'timezone': DEFAULT_TIMEZONE, 'maintenance': False, **request,
               'env': _env(request.get('env')), 'landing': network.validate_landing(request.get('landing')),
               'mounts': _mounts(request.get('mounts', [])),
               'subscription_file': _subscription_file(request.get('subscription_file'))}
@@ -162,14 +165,15 @@ def _plan(request):
     ports = guest_plan['ports']
     instance_summary = ('复用已有 VM，保留现有磁盘和数据。' if guest_plan['instance'] == 'existing'
                         else '新建 VM 和磁盘，并安装独立的宿主控制入口。')
-    summary = [f"实例 {request['env']}：VM → 所选订阅节点 → 落地 VPS → 公网。",
+    first = "首跳 VPS" if "first_hop" in request else "所选订阅节点"
+    summary = [f"实例 {request['env']}：VM → {first} → 落地 VPS → 公网。",
                instance_summary,
                f"落地连接端口 {request['landing']['port']}，预期出口时区 {request['timezone']}。",
                f'宿主首跳监听端口 {host_port}。',
                f"实例回环端口：SSH {ports['SSH_LOCAL_PORT']}，Orca {ports['ORCA_PORT']}，"
                f"浏览器转发 {ports['BROWSER_VNC_PORT']}。",
-               f"只读挂载：{len(request['mounts'])} 个目录。",
-               '启用 AgentSpeed 只读采集。' if request['agentspeed'] else 'AgentSpeed 只读采集关闭。']
+               ("沿用原有目录权限。" if 'source_digest' in request and guest_plan['instance'] == 'existing'
+                else f"只读挂载：{len(request['mounts'])} 个目录。")]
     network_summary = result.get('summary')
     if _text(network_summary, 1000):
         summary.append(network_summary)
@@ -359,7 +363,7 @@ def _record_verification(progress, result):
     if not isinstance(result, dict) or result.get('deployed') is not True or result.get('pairing') not in ('ready','pending'):
         raise SetupError(FAILURES['verify'])
     progress.update(deployed=True, **_readiness(result))
-    login = {'ready': '账号已登录', 'pending': '账号待登录', 'unverified': '账号登录待本人确认'}
+    login = {'ready': '账号已登录', 'pending': '账号待登录', 'unverified': '无法验证账号登录状态'}
     pairing = {'ready': 'Orca 派单已就绪', 'pending': 'Orca 派单待配对或检查',
                'failed': 'Orca 派单核验未通过', 'unverified': 'Orca 派单待核验'}
     return f"安装及必检项已完成。{login[progress['login']]}。{pairing[progress['pairing']]}。"
@@ -381,7 +385,7 @@ def run(request, *, expected_plan=None):
         return current
     progress = _progress(env, 'running')
     steps = iter(progress['steps'])
-    next(steps).update(state='complete', message='已核对订阅和选定节点。')
+    next(steps).update(state='complete', message='已核对首跳节点。')
     step = next(steps)
     try:
         request = _validated(request)

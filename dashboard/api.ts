@@ -61,7 +61,7 @@ export function watchAcceptance(subject: object, expires: number, invalidate: (m
   const {signal} = controller;
   let checking = false, recheck = false;
   const channel = evidenceChannel(subject);
-  function expire(message = "验收结果已过期，请重新检查。") {
+  function expire(message = "检测结果已过期或环境已变化，请重新检测。") {
     if (signal.aborted) return;
     stop();
     invalidate(message);
@@ -124,6 +124,11 @@ export interface Instance extends Verification {
   can_pair: boolean;
   managed?: boolean;
 }
+// Never infer which legacy VM to operate from the ordering of the discovery result.
+export function currentVM(items: Instance[], chosen:string) {
+  return items.length === 1 ? items[0] : items.find(item=>item.env===chosen);
+}
+
 export interface Progress extends Omit<Instance, "can_pair"> {
   steps: {id: string; label: string; state: DeploymentState | "pending" | "skipped"; message: string}[];
   error: string;
@@ -132,8 +137,10 @@ export const stages = {
   idle: "未开始", pending: "待执行", running: "进行中", complete: "已完成",
   skipped: "已跳过", failed: "失败", action_required: "需你操作",
 };
-export function instances(signal: AbortSignal) {
-  return api<{instances: Instance[]}>("instances", {}, signal).then(result => result.instances);
+export async function instances(signal: AbortSignal) {
+  const result = await api<{instances: Instance[]}>("instances", {}, signal);
+  if (!Array.isArray(result?.instances)) throw new Error("无法读取本机 VM 信息，请重试。");
+  return result.instances;
 }
 
 export interface Summary extends Verification {

@@ -21,7 +21,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from native import runtime, network_setup as clash
 from . import ActionRequired, SetupError, guest_assets as assets
 from .guest_assets import GuestError
-from .network import validate_landing
+from .network import UDP_TYPES, route_name, selection, validate_landing
+from .network_catalog import document
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,10 +125,15 @@ def _spec(request, host_port, home):
     if (not isinstance(env, str) or len(env) > 40 or env == "example"
             or not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", env)):
         raise GuestError("实例名最多 40 位，须以小写字母开头，只用小写字母、数字和短横线。")
-    for key in ("subscription", "node"):
-        value = request.get(key)
-        if not isinstance(value, str) or not value.strip() or len(value) > 1024 or not value.isprintable():
-            raise GuestError("请选择已有订阅中的具体首跳节点。")
+    if "first_hop" in request:
+        if not request.get("source_digest"):
+            raise GuestError("请先检测首跳 VPS 和落地出口。")
+        selection(request)
+    else:
+        for key in ("subscription", "node"):
+            value = request.get(key)
+            if not isinstance(value, str) or not value.strip() or len(value) > 1024 or not value.isprintable():
+                raise GuestError("请选择已有订阅中的具体首跳节点。")
     if not _port(host_port):
         raise GuestError("宿主 Clash 首跳端口无效。")
     timezone = request.get("timezone", "America/Los_Angeles")
@@ -137,14 +143,13 @@ def _spec(request, host_port, home):
         ZoneInfo(timezone)
     except (ZoneInfoNotFoundError, ValueError, OSError):
         raise GuestError("时区须为有效的 IANA 时区名称，例如 America/Los_Angeles。") from None
-    for key in ("agentspeed", "maintenance"):
-        if type(request.get(key, False)) is not bool:
-            raise GuestError("维护许可和采集选项须明确选择。")
+    if type(request.get("maintenance", False)) is not bool:
+        raise GuestError("维护许可须明确选择。")
     return {
         "name": env, "timezone": timezone, "mounts": _mounts(request.get("mounts", []), home),
         "host_port": host_port, "landing": _landing(request.get("landing")),
         "egress_ip": _ipv4(request.get("egress_ip"), "预期公网出口需要有效的 IPv4 地址。"),
-        "agentspeed": request.get("agentspeed", False), "maintenance": request.get("maintenance", False),
+        "maintenance": request.get("maintenance", False),
     }
 
 
@@ -186,6 +191,10 @@ def _yaml(ctx):
 
 def _proxy_config(ctx):
     resolver = "https://1.1.1.1/dns-query#asvm-landing"
+    tunnel = {"name": "asvm-first-hop", "type": "http", "server": "127.0.0.1", "port": TUNNEL_PORT}
+    # SSH transports TCP only. For UDP-based exits the host terminates both hops.
+    proxies = ([dict(tunnel, name="asvm-landing")] if ctx["landing"]["type"] in UDP_TYPES
+               else [tunnel, ctx["landing"]])
     return json.dumps({
         "mode": "rule", "log-level": "silent", "ipv6": False, "allow-lan": False,
         "tun": {
@@ -197,10 +206,7 @@ def _proxy_config(ctx):
             "enable": True, "listen": "127.0.0.1:53", "ipv6": False, "enhanced-mode": "fake-ip",
             "default-nameserver": ["1.1.1.1"], "nameserver": [resolver],
         },
-        "proxies": [
-            {"name": "asvm-first-hop", "type": "http", "server": "127.0.0.1", "port": TUNNEL_PORT},
-            ctx["landing"],
-        ],
+        "proxies": proxies,
         "rules": ["MATCH,asvm-landing"],
     }, ensure_ascii=False, sort_keys=True).encode()
 
@@ -213,6 +219,7 @@ def _host_profile(ctx):
         **ctx["ports"], "VM_TUNNEL_PORT": TUNNEL_PORT, "HOST_PROXY_PORT": ctx["host_port"],
         "EGRESS_IP": ctx["egress_ip"], "EGRESS_TZ": ctx["timezone"], "LANDING_IP": ctx["landing"]["server"],
         "FIRST_HOP_SHA256": ctx["first_hop_sha256"],
+        **({"ASVM_UDP_GROUP": ctx["udp_group"]} if ctx.get("udp_group") else {}),
         "ASVM_COMMAND_PATH": "", "AGENTSPEED_KEY_FILE": "",
     }.items()).encode()
 
@@ -321,7 +328,10 @@ def _proxy_fingerprint(ctx):
     key = _read_file(ctx["state_dir"] / ".asvm-config-key")
     if len(key) != 32:
         raise GuestError("客机配置匹配记录无效。")
-    return hmac.new(key, _proxy_config(ctx), "sha256").hexdigest()
+    config = _proxy_config(ctx)
+    if ctx["landing"]["type"] in UDP_TYPES:
+        config += json.dumps(ctx["landing"], sort_keys=True).encode()
+    return hmac.new(key, config, "sha256").hexdigest()
 
 
 def _guest_active(ctx):
@@ -353,6 +363,12 @@ def _selection(ctx, *, formal=False):
         if (owner["version"] != 1 or set(ctx["ports"]) != {"SSH_LOCAL_PORT", "ORCA_PORT", "BROWSER_VNC_PORT"}
                 or len(set(ctx["ports"].values())) != 3 or not all(map(_port, ctx["ports"].values()))):
             raise GuestError("实例归属记录无效。")
+        if ctx.get("reuse_mounts") and os.path.lexists(ctx["source"]):
+            # Never adopt paths from an edited file. Regeneration below also verifies every mount option.
+            source = _read_file(ctx["source"])
+            if assets.digest(source) != owner["yaml_sha256"]:
+                raise GuestError("实例源 YAML 与安装记录不一致，请核对后重试。")
+            ctx["mounts"] = _mounts([row["location"] for row in document(source)["mounts"]], ctx["home"])
         ctx["yaml"] = _yaml(ctx)
         if assets.digest(ctx["yaml"]) != owner["yaml_sha256"]:
             raise GuestError("现有实例的挂载、镜像、客机 UID 或时区有变更，需先安排实例配置维护。")
@@ -434,6 +450,7 @@ def _prepare_profile(ctx, owner):
 def _context(request, host_port):
     home = Path.home().resolve()
     ctx = _spec(request, host_port, home)
+    ctx["reuse_mounts"] = "source_digest" in request and not ctx["mounts"]
     name = ctx["name"]
     profile_dir = profiles() / name
     lima_home = home / ".lima-asvm"
@@ -488,6 +505,8 @@ def prepare(request, host_port, *, expected_preview=None, report=None):
             raise GuestError("缺少有效的首跳绑定，请重新预览。")
         ctx = _context(request, host_port)
         ctx["first_hop_sha256"] = binding
+        if ctx["landing"]["type"] in UDP_TYPES:
+            ctx["udp_group"] = route_name(request, host=False)
         home, lima_home, cache = ctx["home"], ctx["lima_home"], ctx["cache"]
         _match_preview(_selection(ctx)[0], expected_preview)
         for path in (lima_home, cache):
@@ -839,36 +858,6 @@ def _pair_launcher(ctx, orca_sha):
     _save_owner(ctx, owner)
 
 
-def _agentspeed(ctx):
-    if ctx["agentspeed"]:
-        private = ctx["state_dir"] / "asvm-collector-id_ed25519"
-        if not os.path.lexists(private):
-            with tempfile.TemporaryDirectory(dir=ctx["state_dir"]) as work:
-                key = Path(work) / "identity"
-                assets.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "asvm-collector",
-                            "-f", str(key)], "无法为只读采集生成专用 SSH 密钥。")
-                os.link(key, private)
-        key_stat = private.lstat()
-        if not stat.S_ISREG(key_stat.st_mode) or key_stat.st_uid != os.getuid() or key_stat.st_mode & 0o077:
-            raise GuestError("只读采集密钥的路径或权限有异常。")
-        public = assets.run(["/usr/bin/ssh-keygen", "-y", "-f", str(private)],
-                            "无法读取只读采集专用公钥。").stdout
-        existing = TEMPLATES / "guest/claude-review"
-        _put(ctx, "agentspeed.pub", b"restrict " + public)
-        _put(ctx, "agentspeed-exec", (existing / "agentspeed-nnp-exec").read_bytes())
-        _put(ctx, "agentspeed.service", (existing / "agentspeed-claude-projects.service").read_bytes())
-        _put(ctx, "agentspeed-sshd", (existing / "90-agentspeed.conf").read_bytes() + b"\nMatch all\n")
-        mount = (existing / "mount-agentspeed-claude-projects.sh").read_text()
-        mount = mount.replace('exec /usr/bin/mount', """test -d "$SRC" && test ! -L "$SRC" && test ! -L /home/reviewer/.claude
-exec /usr/bin/mount""")
-        mount = mount.replace("u:1000:1001:1 g:1001:1002:1",
-                              "u:$(id -u reviewer):$(id -u agentspeed):1 g:$(id -g reviewer):$(id -g agentspeed):1")
-        _put(ctx, "agentspeed-mount", mount.encode())
-    _guest_script(ctx, _render("guest/managed/agentspeed-install.sh.tmpl", {
-        "INCOMING": INCOMING, "AGENTSPEED": int(ctx["agentspeed"]),
-    }), "只读项目采集服务配置失败。", timeout=60)
-
-
 def _browser_script(ctx):
     template = TEMPLATES / "guest/claude-review/claude-browser-session.sh"
     return (template.read_text().replace("TZ=America/New_York", f"TZ={ctx['timezone']}")
@@ -893,7 +882,6 @@ def apps(ctx, report=lambda message: None):
         _put(ctx, "orca.service", unit.encode())
         _install_app(ctx, "orca", report)
         _pair_launcher(ctx, orca_sha)
-        _agentspeed(ctx)
     except OSError:
         raise GuestError("无法读取受管的客机安装文件。") from None
 
@@ -1015,10 +1003,6 @@ def verify(ctx):
             raise GuestError(message)
         time.sleep(1)
     _browser_session(ctx)
-    if ctx["agentspeed"]:
-        _ssh(ctx, "systemctl is-active --quiet agentspeed-claude-projects.service && "
-             "findmnt -n -o VFS-OPTIONS -M /home/agentspeed/.claude/projects | grep -Eq '(^|,)ro(,|$)'",
-             "AgentSpeed 项目采集未通过只读检查。")
     status = _ctl(ctx, ["status", "--json"], "无法读取现有控制面状态。", timeout=65, allowed=(0, 1))
     ready = _ctl(ctx, ["ready", "--json"], "无法检查 Orca 派单就绪状态。", timeout=105, allowed=(0, 1))
     return {"deployed": True, "pairing": diagnostics(ctx["name"], status, ready), "login": "unverified",

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import ctypes
 import errno
+from hashlib import sha256
 import ipaddress
 import json
 import os
@@ -160,6 +161,17 @@ def proxy_url(port):
     return f'http://127.0.0.1:{port}'
 
 
+def node_digest(node):
+    data = {k: v for k, v in node.items() if k != 'name'}
+    return sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def route_digest(first_digest, landing):
+    exit_node = {k: v for k, v in landing.items() if k not in ('name', 'dialer-proxy')}
+    exit_node['ip-version'] = 'ipv4'
+    return sha256((first_digest + node_digest(exit_node)).encode()).hexdigest()[:20]
+
+
 def check_listener(home, port, ruby, group):
     path = home_dir(home / CLASH_DIR, home) / 'clash-verge.yaml'
     if own_path(path, directory=False) is None:
@@ -202,8 +214,22 @@ groups = Array(config['proxy-groups']).count { |g| g['name'] == ARGV[2] }
 exit 5 unless groups == 1 && entries.first['proxy'] == ARGV[2] &&
   Array(config['proxies']).none? { |p| p['name'] == ARGV[2] } &&
   !entries.first.key?('rule') && !entries.first.key?('rule-set')
+route = nil
+if ARGV[2].match?(/\Aasvm-host-[a-z0-9-]+-[a-f0-9]{20}\z/)
+  name = ARGV[2]
+  selector = config['proxy-groups'].find { |g| g['name'] == name }
+  exit 5 unless selector == {'name'=>name, 'type'=>'select', 'proxies'=>[name+'-exit']}
+  unique = lambda do |key|
+    rows = config['proxies'].select { |row| row['name'] == key }
+    exit 5 unless rows.size == 1 && config['proxy-groups'].none? { |g| g['name'] == key }
+    rows.first
+  end
+  outbound = unique.call(name+'-exit')
+  exit 5 unless outbound['dialer-proxy'].to_s.start_with?('asvm-host-') && outbound['ip-version'] == 'ipv4'
+  route = [unique.call(outbound['dialer-proxy']), outbound]
+end
 puts JSON.generate([config.fetch('mode','rule'), config['rules'], config.dig('tun','enable'), config['ipv6'],
-                    config['dns'].is_a?(Hash) ? config['dns']['ipv6'] : nil])
+                    config['dns'].is_a?(Hash) ? config['dns']['ipv6'] : nil, route])
 ''', str(path), str(port), group], capture_output=True, timeout=5,
                             env={'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8'})
     if result.returncode == 2:
@@ -214,12 +240,14 @@ puts JSON.generate([config.fetch('mode','rule'), config['rules'], config.dig('tu
         raise SetupError('专用监听没有绑定所选代理组，请重新加载正确的订阅')
     if result.returncode != 0:
         raise SetupError('Clash 生效配置中未确认唯一的 127.0.0.1 HTTP/mixed 专用监听')
-    mode, rules, tun, ipv6, dns_ipv6 = json.loads(result.stdout)
+    mode, rules, tun, ipv6, dns_ipv6, route = json.loads(result.stdout)
+    if route and route_digest(node_digest(route[0]), route[1]) != group[-20:]:
+        raise SetupError('专用入口的首跳或落地配置发生变化，请恢复原订阅扩展')
     return {'reject': mode == 'rule' and protected_rules(rules), 'tun': tun is True, 'ipv6': ipv6 is False,
             'dns_ipv6': dns_ipv6 is False if type(dns_ipv6) is bool else None}
 
 
-# Public service targets to check in the effective policy, never injected into a subscription.
+# The same policy is used for the local overlay and runtime checks.
 SUFFIXES = ('anthropic.com', 'claude.ai', 'claude.com', 'clau.de', 'claudemcpclient.com',
             'claudemcpcontent.com', 'claudeusercontent.com')
 EXACT = ('anthropic.auth0.com', 'anthropic.com.cdn.cloudflare.net', 'servd-anthropic-website.b-cdn.net',

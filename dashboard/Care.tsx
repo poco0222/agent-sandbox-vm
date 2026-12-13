@@ -1,11 +1,34 @@
-import {useEffect, useRef, useState} from "react";
+import {GlassButton} from "./liquid-glass/glass-button";
+import {GlassDialog, GlassDialogContent, GlassDialogTitle, GlassDialogDescription, GlassDialogClose, GlassDialogFooter} from "./liquid-glass/glass-dialog";
+import {GlassPopover, GlassPopoverTrigger, GlassPopoverContent, GlassPopoverTitle, GlassPopoverClose} from "./liquid-glass/glass-popover";
+import {useEffect, useRef, useState, type ReactNode} from "react";
 import {Link} from "react-router";
-import {Activity, ArchiveRestore, ArrowRight, ClipboardCheck, RefreshCw, ShieldCheck} from "lucide-react";
+import {ArchiveRestore, ArrowRight, Brush, Copy, Info, RefreshCw, ShieldCheck} from "lucide-react";
 import {api, watchAcceptance} from "./api";
-import {Command, exitNotice} from "./Local";
 import css from "./Console.module.css";
 
-const labels = {active:"运行中", inactive:"未运行", pass:"通过", fail:"未通过", found:"已发现", absent:"未发现", review:"请核对", manual:"需本人核对",
+export const exitNotice = "通过专用代理访问 api.ipify.org 和 api6.ipify.org，对方可见来源。若 IPv6 握手提前中断且本机条件符合，会向同一代理额外请求两次 IPv6 隧道和一次 IPv4 对照，均不发送 TLS 数据。";
+export function Help({title, children}:{title:string; children:ReactNode}) {
+  return <GlassPopover>
+    <GlassPopoverTrigger className={css.help} type="button"><Info aria-hidden="true"/>{title}</GlassPopoverTrigger>
+    <GlassPopoverContent over="edge" align="start" className={css.helpPanel}>
+      <GlassPopoverTitle>{title}</GlassPopoverTitle>
+      <div className={css.helpBody}>{children}</div>
+      <GlassPopoverClose>关闭</GlassPopoverClose>
+    </GlassPopoverContent>
+  </GlassPopover>;
+}
+
+export function Command({value}:{value:string}) {
+  const [note, setNote] = useState("");
+  return <div className={css.command}><code>{value}</code>
+    <GlassButton size="sm" tint={.9} onClick={async()=>{
+      try {await navigator.clipboard.writeText(value); setNote("已复制");}
+      catch {setNote("请选中复制");}
+    }}><Copy />{note || "复制"}</GlassButton></div>;
+}
+
+const labels = {active:"运行中", inactive:"未运行", pass:"通过", fail:"未通过", found:"已发现", absent:"未发现", review:"需注意", manual:"无法自动验证",
   unknown:"无法确认", missing:"未找到", untested:"未测", na:"不适用", observed:"已采样"};
 interface Item {title:string; state:keyof typeof labels; detail:string}
 interface Scan {
@@ -15,130 +38,170 @@ interface Scan {
 }
 interface Preview {name:string; changes:string[]; ticket:string; restore:boolean}
 
-function Results({items}:{items:Item[]}) {
+function Rows({items}:{items:Item[]}) {
   return <dl className={css.results}>{items.map(item=><div key={item.title}>
     <dt>{item.title}<span data-state={item.state}>{labels[item.state]}</span></dt>
     <dd>{item.detail}</dd>
   </div>)}</dl>;
 }
 
+function Results({items,online=false}:{items:Item[];online?:boolean}) {
+  const issues = items.filter(i=>["fail","review","missing","unknown"].includes(i.state));
+  const highlights = items.filter(i=>online && !issues.includes(i) && /出口|实测/.test(i.title));
+  const rest = items.filter(i=>!issues.includes(i) && !highlights.includes(i));
+  const unchecked = items.filter(i=>i.state==="untested" || i.state==="manual").length;
+  const passed = items.filter(i=>i.state==="pass").length;
+  if (!items.length) return <p className={css.gate}>未取得检查结果</p>;
+  return <>
+    <p role="status" className={issues.length ? css.gate : undefined}>
+      {issues.length ? issues.length+" 项需关注" : passed ? "已检查" : "共 "+items.length+" 项"}
+      {passed > 0 && " · "+passed+" 项通过"}{unchecked > 0 && " · "+unchecked+" 项未测或无法自动验证"}
+    </p>
+    {issues.length > 0 && <Rows items={issues}/>}
+    {highlights.length > 0 && <div className={css.highlights}>
+      {highlights.map(i=><span key={i.title}>{i.title} · <strong data-state={i.state}>{labels[i.state]}</strong></span>)}
+    </div>}
+    {rest.length + highlights.length > 0 && <details><summary>{issues.length ? "其余检查" : "检查明细"}（{rest.length+highlights.length}）</summary><Rows items={[...highlights,...rest]}/></details>}
+  </>;
+}
+
 export function Checkup(){
   const [data,setData]=useState<Scan>();
-  const [selected,select]=useState<string[]>([]);
   const [preview,setPreview]=useState<Preview>();
-  const [consent,setConsent]=useState(false);
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState("");
-  const dialog=useRef<HTMLDialogElement>(null);
-  async function run(action="scan", name="", backup=""){
+  const [open,setOpen]=useState(false);
+  async function run(action="scan", name="", backup="", selected:string[]=[]){
     setBusy(true);setMessage("");
+    if (action==="scan") setData(undefined);
     try {
       if (action==="scan" || action==="apply") {
-        const report=await api<Scan>("checkup/"+action,action==="scan"?{}:{ticket:preview?.ticket,confirmed:consent});
-        setData(report);select([]);
-        if(action==="apply") setMessage(preview?.restore?"已恢复原始资料并复查。":"已完成备份和复查。登录状态仍需本人核对。");
+        const report=await api<Scan>("checkup/"+action,action==="scan"?{}:{ticket:preview?.ticket,confirmed:true});
+        setData(report);
+        if(action==="apply") setMessage(preview?.restore?"已恢复原始资料并复查。":"已完成备份和复查。此操作不会注销账号。");
       } else {
-        const plan=await api<Preview>("checkup/preview",{scan:data?.scan,action,name,backup,selected:action==="cache"?selected:[]});
-        setPreview({...plan,restore:action==="restore"});setConsent(false);
-        dialog.current?.showModal();
+        const plan=await api<Preview>("checkup/preview",{scan:data?.scan,action,name,backup,selected});
+        setPreview({...plan,restore:action==="restore"});
+        setOpen(true);
       }
     } catch(e) {setMessage((e as Error).message);}
-    finally {setBusy(false);if(action==="apply"){dialog.current?.close();setPreview(undefined);}}
+    finally {setBusy(false);if(action==="apply") setOpen(false);}
   }
   useEffect(()=>{run();},[]);
-  return <main className="wrap">
-    <div className="page-head"><div><h1>环境体检</h1>
-      <p className="health">仅查看本机 · 无需订阅或部署 · 不启动应用、不访问公网</p></div>
-      <button className="quiet" disabled={busy} onClick={()=>run()}><RefreshCw />重新体检</button>
+  const pending=data?.backups.some(b=>b.pending);
+  return <main className={"wrap "+css.focusPage}>
+    <div className="page-head">
+      <div><h1>缓存与备份</h1>
+        <p className="health">只扫描这台 Mac。清理前先备份，VM 磁盘和项目文件不受影响。</p>
+      </div>
+      <GlassButton tint={.82} className="quiet" disabled={busy} onClick={()=>run()}><RefreshCw />重新扫描</GlassButton>
     </div>
-    <div className={css.layout}><section className={css.card}>
-      <h2><Activity />本机检查</h2><p>已有配置可以保留。未发现只表示在已知位置没有找到，动态加载的设置需本人检查。</p>
-      {data && <Results items={data.items}/>}
-    </section>
-    <aside>
-      <section className={css.card}>
-        <h2><ShieldCheck />保留原数据，创建独立环境</h2>
-        <p>推荐。为 Claude Code 和 Chrome 分配专用目录。创建 VM 也无需先清理这台 Mac。</p>
-        <div className={css.buttons}><Link className={css.link} to="/deploy">创建 VM</Link>
-          <Link className={css.primary} to="/local" state={{create:true}}>新建主机环境 <ArrowRight /></Link></div>
-      </section>
-      <section className={css.card}>
-        <h2>按需处理</h2><p>先退出 Claude Code、Desktop 和所选专用 Chrome。操作前会再请你确认。</p>
-        <div role="status" className={css.gate}>{busy?"正在核对…":message}</div>
-        <h3>重置受管主机</h3>
-        <p>备份后重新初始化专用 Chrome。命令目录仅含已知缓存时重建，含自定义内容时仅处理已知缓存。项目、Skills、MCP、账号配置和钥匙串不清理。</p>
-        {data && !data.managed.length && <p>暂无可重置的受管环境。原装环境只读。</p>}
-        {data?.managed.map(name=><button key={name} className={css.hostRow} disabled={busy} onClick={()=>run("reset",name)}>
-          <strong>{name}</strong><span>预览重置</span><ArrowRight /></button>)}
-        <h3>选择历史缓存</h3><p>仅处理原始 Claude Code 目录中的指定项目。原工具下次运行可能重新生成缓存。</p>
-        {data?.caches.map(item=><label key={item.id} className={css.check}>
-          <input type="checkbox" checked={selected.includes(item.id)} disabled={busy}
-            onChange={e=>select(e.target.checked?[...selected,item.id]:selected.filter(k=>k!==item.id))}/>{item.title}</label>)}
-        {data && (data.caches.length?<button className={css.link} disabled={busy||!selected.length} onClick={()=>run("cache")}>预览所选缓存</button>:
-          <p>未发现可安全处理的缓存。</p>)}
-        <details><summary>其他项目如何处理？</summary>
-          <p>在原应用导出配置并退出旧账号。核对上方列出的启动文件，备份后只移除本人确认不再需要的变量设置。
-          检查 IDE 和第三方工具是否再次注入。重开终端运行 asvm，重新体检。勿粘贴密钥或删除整个配置目录。</p></details>
-      </section>
-      <section className={css.card}><h2><ArchiveRestore />私有备份</h2>
-        <p>恢复会核对原件和新资料，已有变化时停止。请先保留两份资料，必要时在本人目录内手动核对。</p>
-        <code>~/DevTools/state/claude-env-kit/backups</code>
-        {data && !data.backups.length && <p>暂无待恢复的备份。</p>}
-        {data?.backups.map(b=><div key={b.id}>
-          <h3>{b.name || "历史缓存"} · {new Date(b.date*1000).toLocaleString()}</h3>
-          <p>{b.labels.join("、")}</p>
-          <button className={css.link} disabled={busy} onClick={()=>run("restore","",b.id)}>{b.pending?"恢复中断操作":"预览恢复"}</button>
-        </div>)}
-      </section>
-    </aside></div>
-    <dialog className={css.dialog+" "+css.card} ref={dialog} aria-label="确认资料变更" onCancel={e=>{if(busy)e.preventDefault();}}>
-      <h2>{preview?.name || "历史缓存"} · {preview?.restore?"恢复原资料":"备份与处理"}</h2>
-      <p>{preview?.restore?"将原资料移回原位，新创建且未变化的资料保留在备份内。":preview?.name?
-        "将以下项目移入私有备份。专用资料目录会重新初始化，登录、扩展和偏好可能需要重新设置。":
-        "只把以下缓存移入私有备份，原工具下次启动时可能重新生成。"}</p>
-      <ul>{preview?.changes.map(c=><li key={c}>{c}</li>)}</ul>
-      <p>系统钥匙串和登录状态需本人另行核对。新资料变化后，自动恢复会停止。</p>
-      <label className={css.check}><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我已退出相关应用并核对所选范围</label>
-      <div className={css.buttons}><button className="quiet" disabled={busy} onClick={()=>dialog.current?.close()}>取消</button>
-        <button className={css.danger} disabled={busy||!consent} onClick={()=>run("apply")}>{preview?.restore?"确认恢复":"确认备份并处理"}</button></div>
-    </dialog>
+    <div role="status" className={css.scanStatus}>{busy ? "正在检查…" : message}</div>
+    {data && <div className={css.layout+" "+css.cleanup}>
+      <div>
+        <section className={css.card}>
+          <h2><Brush/>历史缓存</h2>
+          {data.caches.length ? <>
+            <p>只移动以下缓存。下次打开 Claude Code 时可能重新生成。</p>
+            {data.caches.map(item=><button key={item.id} className={css.hostRow} disabled={busy || pending}
+              onClick={()=>run("cache","","",[item.id])}><strong>{item.title}</strong><span>预览清理</span><ArrowRight /></button>)}
+            {data.caches.length>1 && <div className={css.buttons}>
+              <GlassButton material="tinted" className={css.primary} disabled={busy || pending} onClick={()=>run("cache","","",data.caches.map(item=>item.id))}>
+                预览清理这 {data.caches.length} 项</GlassButton></div>}
+          </> : <p>没有发现可安全清理的缓存。</p>}
+        </section>
+        {data.managed.length>0 && <section className={css.card}>
+          <h2>重置专用浏览器</h2>
+          <p>备份并重建专用 Chrome 资料，同时处理该环境的命令缓存。登录、扩展和偏好可能需要重新设置。</p>
+          {data.managed.map(name=><button key={name} className={css.hostRow} disabled={busy || pending} onClick={()=>run("reset",name)}>
+            <strong>{name}</strong><span>预览重置</span><ArrowRight /></button>)}
+        </section>}
+        <section className={css.card}>
+          <h2><ShieldCheck/>本机检查</h2>
+          <Results items={data.items}/>
+          <details><summary>哪些内容会保留？</summary>
+            <p>不会清除账号配置、系统钥匙串、Skills、MCP、项目或第三方工具。移动缓存不会注销账号。
+            如需切换账号，请在原应用退出。启动文件只做静态检查，动态导入、IDE 和登录项需自行检查。</p>
+            <Link className={css.link} to="/local">返回主机环境 <ArrowRight/></Link>
+          </details>
+        </section>
+      </div>
+      <aside>
+        <section className={css.card}>
+          <h2><ArchiveRestore/>备份与恢复</h2>
+          {pending && <p className={css.gate}>上次操作中断，请先恢复对应资料。</p>}
+          {!data.backups.length ? <p>暂无备份。清理后可以在这里恢复。</p> :
+            <p>如果资料已变化，恢复会自动停止，避免覆盖新数据。</p>}
+          {data.backups.map(b=><div key={b.id} className={css.backup}>
+            <h3>{b.name || "历史缓存"}</h3><p>{new Date(b.date*1000).toLocaleString()}</p>
+            <p>{b.labels.join("、")}</p>
+            <GlassButton material={b.pending?"tinted":"clear"} className={b.pending?css.primary:"quiet"} disabled={busy || (pending && !b.pending)} onClick={()=>run("restore","",b.id)}>{b.pending?"恢复中断操作":"预览恢复"}</GlassButton>
+          </div>)}
+          <details><summary>备份位置</summary><code>~/DevTools/state/claude-env-kit/backups</code>
+            <p>备份可能含有浏览器资料，请保存在本机。</p></details>
+        </section>
+      </aside>
+    </div>}
+    <GlassDialog alert open={open} onOpenChange={setOpen} dismissible={!busy}
+      onOpenChangeComplete={shown=>{if(!shown)setPreview(undefined);}}>
+      <GlassDialogContent className="panel-dialog" tint={.92}>
+        <GlassDialogTitle>{preview?.name || "历史缓存"} · {preview?.restore?"恢复原资料":"备份与处理"}</GlassDialogTitle>
+        <div className={css.dialogBody}>
+          <GlassDialogDescription>{preview?.restore?"将原资料移回原位，新创建且未变化的资料保留在备份内。":preview?.name?
+            "将以下项目移入私有备份。专用资料目录会重新初始化，登录、扩展和偏好可能需要重新设置。":
+            "只把以下缓存移入私有备份，原工具下次启动时可能重新生成。"}</GlassDialogDescription>
+          <ul>{preview?.changes.map(c=><li key={c}>{c}</li>)}</ul>
+          <p>请先退出相关应用。钥匙串不会更改，新资料变化后将停止自动恢复。</p>
+        </div>
+        <GlassDialogFooter>
+          <GlassDialogClose disabled={busy}>取消</GlassDialogClose>
+          <GlassButton material="tinted" size="lg" pull={false} className={css.danger} disabled={busy||!preview}
+            onClick={()=>run("apply")}>{preview?.restore?"确认恢复":"确认备份并处理"}</GlassButton>
+        </GlassDialogFooter>
+      </GlassDialogContent>
+    </GlassDialog>
   </main>;
 }
 
 interface Report {ticket:string;items:Item[];online:boolean;expires:number}
-export function Acceptance({kind,name}:{kind:string;name:string}) {
-  const [phase,setPhase]=useState("before");
+export function Acceptance({kind,name,disabled=false,login,inlineVM=false,onTest}:{
+  kind:string; name:string; disabled?:boolean; login?:string; inlineVM?:boolean; onTest?:()=>void;
+}) {
+  // The API binds tickets to a phase. Both phases run the same checks.
+  const phase = login==="ready" ? "after" : "before";
   const [report,setReport]=useState<Report>();
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
-  const [consent,confirm]=useState(false);
-  const [method,setMethod]=useState("");
-  const [manual,setManual]=useState<string[]>([]);
   const [pending,setPending]=useState("");
   const [guide,setGuide]=useState("");
   const measurement=useRef<AbortController | null>(null);
   const stopWatching=useRef<(() => void) | null>(null);
   const vm=kind==="vm";
   const ny=!vm && name==="ny";
-  function clear(){setReport(undefined);confirm(false);setManual([]);setMethod("");}
   async function measure(online=false){
     stopWatching.current?.();
     measurement.current?.abort();
     measurement.current=new AbortController();
     const {signal}=measurement.current;
-    const extra=online?{ticket:report?.ticket,confirmed:consent}:{};
-    if(online && report)setPending(report.ticket);
-    clear();setError("");setBusy(true);
+    setReport(undefined);setError("");setBusy(true);
     try{
-      const result=await api<Report>("accept/"+(online?"test":"read"),{kind,name,phase,...extra},signal);
+      const subject={kind,name,phase};
+      let result=await api<Report>("accept/read",subject,signal);
+      if(signal.aborted) return;
+      if(online) {
+        setPending(result.ticket);
+        onTest?.();
+        result=await api<Report>("accept/test",{...subject,ticket:result.ticket,confirmed:true},signal);
+      }
       if(!signal.aborted)setReport({...result,online,expires:Date.now()+180000});
     }catch(e){if(!signal.aborted)setError((e as Error).message);}
     finally{if(!signal.aborted){setBusy(false);setPending("");setGuide("");}}
   }
   useEffect(()=>{
-    measure();
+    // VM details already collect the full passive panel. Avoid a second guest query on open.
+    if(!inlineVM) measure();
     return ()=>measurement.current?.abort();
-  },[kind,name,phase]);
+  },[kind,name,phase,inlineVM]);
   useEffect(()=>{
     if(!ny || !pending || guide)return;
     const controller=new AbortController();
@@ -153,51 +216,33 @@ export function Acceptance({kind,name}:{kind:string;name:string}) {
   useEffect(()=>{
     if(!report)return;
     stopWatching.current=watchAcceptance({kind,name,phase,ticket:report.ticket},report.expires,
-      message=>{clear();setError(message);});
+      message=>{
+        setReport(undefined);
+        setError(message);
+      });
     return stopWatching.current;
   },[report]);
-  const instructions=phase==="before"
-    ? [vm?"已在客机核对旧登录和目标账号":"已核对旧登录和钥匙串，确认使用正确账号","已核对项目设置与第三方注入来源"]
-    : ["已在专用环境本人登录并核对账号","已核对命令端与浏览器的登录身份"];
-  if(vm) instructions.push("已在客机核对 Firefox 资料和启动参数","已用客机 Firefox 核对出口与命令端一致");
-  return <main className="wrap">
-    <div className="page-head"><div><h1>{ny?"NY":name} · {vm?"VM 验收":"主机验收"}</h1>
-      <p className="health">每次重新采样 · 切换阶段清除原结果 · 人工确认仅在本页有效</p></div>
-      <div className="segmented" role="group" aria-label="验收阶段">
-        {["before","after"].map(v=><button key={v} disabled={busy} aria-pressed={phase===v} onClick={()=>setPhase(v)}>
-          {v==="before"?"登录前":"登录后"}</button>)}
-      </div></div>
-    <div className={css.layout}><section className={css.card}>
-      <div className={css.heading}><h2><Activity />{pending?"正在联网实测":report?.online?"本次联网实测":"本机只读检查"}</h2>
-        <button className="quiet" disabled={busy} onClick={()=>measure()}><RefreshCw />重新检查</button></div>
-      <p role="status">{busy?"正在检查，请保持页面打开…":error || "未测项目不计为通过。结果最多保留三分钟，配置或登录状态变化后请重测。"}</p>
-      {guide && <div aria-live="polite"><h3>在已打开的 NY 专用 Chrome 中采样</h3>
-        <p>请立即复制到该窗口地址栏打开。链接约一分钟内有效，只用于本次采样，请勿分享。</p>
-        <Command value={guide}/></div>}
-      {report && <Results items={report.items}/>}
-    </section>
-    <aside><section className={css.card}><h2>主动联网</h2>
-        {vm && <p>VM 启动服务、网络服务、防火墙、DNS、IPv6、时区、宿主代理、隧道和首跳检查须通过。明确没有活动连接时可继续采样。</p>}
-        {ny && <p>NY 只读。网页不会执行原装脚本、启动浏览器或修改偏好。请先通过本人信任的原入口打开 NY 专用 Chrome，重新检查后再确认。参数匹配且网络检查符合条件时会显示采样链接。</p>}
-        <p>{vm?"运行中的客机将访问 ipinfo.io，必要时访问 1.1.1.1，启用信誉检查时还会访问 fuck-claude.vercel.app。实例保留最近一次出口样本。会使用专用 Firefox 或临时会话，不启动已停 VM。":
-          exitNotice + "浏览器采样使用专用 Chrome 和一次性本机页面，普通浏览器结果无效。"}</p>
-        <p>WebRTC 会尝试访问 stun.l.google.com{vm && " 和备用主机 stun1.l.google.com"}。服务提供方可看到连接来源。不会调用模型或提交账号信息。</p>
-        <label className={css.check}><input type="checkbox" checked={consent} disabled={!report || report.online}
-          onChange={e=>confirm(e.target.checked)}/>同意本次联网与浏览器采样</label>
-        <div className={css.buttons}>{report?.online?<button className="quiet" onClick={()=>measure()}>重新开始验收</button>:
-          <button className={css.primary} disabled={!report||!consent||busy} onClick={()=>measure(true)}>确认联网实测</button>}</div>
-    </section>
-    <section className={css.card}><h2><ClipboardCheck />本人核对</h2>
-      <p>在{vm?"客机终端":"专用入口"}使用 Claude Code 的 /status 核对认证方式。请勿粘贴任何账号或密钥。</p>
-      {instructions.map(text=><label key={text} className={css.check}>
-        <input type="checkbox" disabled={!report} checked={manual.includes(text)}
-          onChange={e=>setManual(e.target.checked?[...manual,text]:manual.filter(t=>t!==text))}/>{text}</label>)}
-      <h3>{phase==="before"?"计划使用":"本人核对的"}认证方式</h3>
-      {["订阅登录","API 或云服务","其他或不确定"].map(text=><label className={css.check} key={text}>
-        <input type="radio" disabled={!report} name="method" checked={method===text} onChange={()=>setMethod(text)}/>{text}</label>)}
-      <p>{method && method!=="订阅登录"?"请核对服务提供方、授权和计费方式，再决定是否继续。":"手动勾选不代表系统已验证账号、额度或风控结果。"}</p>
-      <h3>下一步</h3><p>{phase==="before"?"先处理未通过或无法确认的项目。本人完成登录后，切换到「登录后」重新验收。":"核对两端身份和认证方式。环境变化后重新检查，遇到异常请暂停使用。"}</p>
-      <Link className={css.link} to={vm?"/instances/"+name:"/local"}>{vm?"返回实例详情":"返回主机隔离"}</Link>
-    </section></aside></div>
-  </main>;
+  return <div className={css.inspection} data-inline={inlineVM}>
+    <div className={css.line}>
+      <strong>{busy ? pending ? "正在联网检测…" : "正在检查环境…" :
+        report?.online ? "本次联网结果" : vm ? "出口与 Firefox" : "环境检查"}</strong>
+      {inlineVM && <span>联网检查出口和 WebRTC，可能启动临时 Firefox 会话。</span>}
+      {!vm && <span>账号登录 · 无法验证</span>}
+      <GlassButton material="tinted" className={css.primary+" "+css.push} disabled={disabled || busy} onClick={()=>measure(true)}>
+        <RefreshCw aria-hidden="true"/>{busy ? "检测中…" : report?.online ? "重新联网检测" : "联网检测"}</GlassButton>
+    </div>
+    {ny && <p>请先从原入口打开 NY 专用 Chrome。检测时需要在该窗口打开一次性链接。</p>}
+    {!inlineVM && <p>检测会{vm ? "使用客机 Firefox，可能启动临时会话" : ny ? "在原装环境只读采样" : "使用专用 Chrome，可能打开浏览器"}，访问公网并检查 WebRTC。</p>}
+    <Help title="检测范围与隐私">
+      <p>{vm ? "客机访问 ipinfo.io，必要时访问 1.1.1.1，启用信誉检查时还会访问 fuck-claude.vercel.app。实例保留最近一次出口样本。" : exitNotice}</p>
+      <p>WebRTC 会尝试访问 stun.l.google.com{vm && " 和备用主机 stun1.l.google.com"}。服务方可见连接来源。不会调用模型或提交账号信息。</p>
+      <p>在专用入口用 /status 查看登录身份和计费方式。联网结果最多保留三分钟，未测项目不计为通过。</p>
+    </Help>
+    {guide && <div aria-live="polite"><h3>在 NY 专用 Chrome 中打开</h3>
+      <p>复制到该窗口的地址栏，链接约一分钟内有效，请勿分享。</p><Command value={guide}/></div>}
+    {error && <p role="alert" className={css.error}>{error}</p>}
+    {report && <Results items={report.items} online={report.online}/>}
+    {!inlineVM && (error || report?.online) && <button className={css.link} disabled={busy || disabled}
+      onClick={()=>measure()}>重新检查环境</button>}
+  </div>;
 }

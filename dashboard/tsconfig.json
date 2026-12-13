@@ -7,6 +7,7 @@
     "types": ["vite/client"],
     "allowJs": true,
     "strict": true,
+    "allowImportingTsExtensions": true,
     "noEmit": true
   },
   "include": ["*.tsx", "*.ts", "*.jsx", "*.js"]

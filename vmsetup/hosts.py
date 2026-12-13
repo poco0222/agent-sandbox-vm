@@ -9,7 +9,7 @@ import socket
 import subprocess
 
 from native import environments as envs, install, links, network_setup as clash, runtime
-from . import engine, guest, instances, network_catalog as catalog
+from . import engine, guest, instances, network, network_catalog as catalog
 
 
 class Problem(Exception):
@@ -31,7 +31,7 @@ def reserved():
     return result
 
 
-def group_options():
+def group_options(*, allow_empty=False):
     home = Path.home().resolve()
     try:
         root = clash.clash_root(home / runtime.CLASH_DIR)
@@ -53,6 +53,10 @@ def group_options():
                 continue
             choices[name] = row
         reachable = set(nodes)
+        for proxy in data.get('proxies', []):
+            if (proxy.get('name', '').startswith('asvm-host-') and proxy.get('dialer-proxy') in nodes
+                    and proxy.get('type') in network.PROXY_OPTIONS):
+                reachable.add(proxy['name'])
         for _ in range(16):
             before = len(reachable)
             for name, row in choices.items():
@@ -66,7 +70,7 @@ def group_options():
         fingerprint = sha256(repr((info['snapshots'], files.snapshots)).encode()).digest()
     except INVALID:
         raise Problem(SOURCE_FIX) from None
-    if not options:
+    if not options and not allow_empty:
         raise Problem('当前订阅没有可用的代理组。请在订阅中创建一个选择组，加入可用节点，保存并重载后再检测。')
     return options, data, fingerprint
 
@@ -163,7 +167,8 @@ def select(request):
                    for left in (profile, account, app, host.entry.parent, host.config.parent, host.state)
                    for right in paths):
                 raise Problem('数据目录与已有环境重叠，请换一个环境名。')
-        options, data, fingerprint = group_options()
+        route = request.get('route')
+        options, data, fingerprint = group_options(allow_empty=True) if route else group_options()
         if runtime.file_stat(host.config):
             if 'choice_id' in request or 'egress_ip' in request:
                 raise Problem('此环境已经保存配置，请沿用原设置。')
@@ -171,12 +176,14 @@ def select(request):
             if group not in options.values():
                 raise Problem('原出口组已不可用，请恢复部署时的订阅和代理组。')
         else:
-            group = options.get(request.get('choice_id'))
+            group = network.route_name(route, host=True) if route else options.get(request.get('choice_id'))
             if not group:
                 raise Problem('订阅或选择已变化，请重新获取出口列表。')
             _, expected = runtime.proxy_settings('1', request.get('egress_ip', ''))
         if owner:
             port = owner['port']
+            if 'egress' in owner and owner['egress'] != str(expected):
+                raise Problem('实际出口与首次部署时不一致，请恢复原出口。')
             if port in claimed or owner['choice'] != envs.choice_digest(group):
                 raise Problem('原端口已被占用或出口选择发生变化，请恢复原设置后再继续。')
         else:

@@ -38,7 +38,7 @@ def vm_plan(candidate, uid, request)
                  '当前订阅已切换，请重新检测并选择首跳节点')
   require_config(candidate.fetch('mode', 'rule').to_s.downcase == 'rule', '请在 Clash Verge 切换到规则模式后重新检测')
   port = %w[mixed-port port].map { |key| candidate[key].to_s }.find { |value| value.match?(/\A[1-9]\d{0,4}\z/) && value.to_i <= 65535 }
-  require_config(port, '请先在 Clash Verge 启用普通 mixed 或 HTTP 监听')
+  require_config(port || request['route'], '请先在 Clash Verge 启用普通 mixed 或 HTTP 监听')
   ip = request['ip']
   proxies = sequence(candidate['proxies']).map { |row| mapping(row) }
   groups = sequence(candidate['proxy-groups']).map { |row| mapping(row) }
@@ -46,6 +46,14 @@ def vm_plan(candidate, uid, request)
   node = request['node']
   alias_name = request['alias']
   alias_node = node.merge('name' => alias_name)
+  if request['protect']
+    changes = {}
+    policy = request['protect']
+    protected_rules = policy + (rules - policy)
+    changes['rules'] = protected_rules unless protected_rules == rules
+    add_unique(candidate, changes, 'proxies', alias_node)
+    return [changes, {chain: [alias_name]}]
+  end
   exact = rules.map do |rule|
     kind, network, target, = rule.to_s.split(',').map(&:strip)
     next unless kind == 'IP-CIDR' && target
@@ -74,6 +82,36 @@ def vm_plan(candidate, uid, request)
   [changes, result.merge(chain: [alias_name])]
 end
 
+def add_unique(config, changes, key, entry)
+  rows = changes[key] || sequence(config[key])
+  matching = rows.select { |item| item['name'] == entry['name'] }
+  if key != 'listeners'
+    other = key == 'proxies' ? 'proxy-groups' : 'proxies'
+    require_config(sequence(config[other]).none? { |item| item['name'] == entry['name'] }, '专用代理名称冲突')
+  end
+  return if matching == [entry]
+  require_config(matching.empty?, '已有同名专用配置与所选双跳不符，请检查当前订阅扩展')
+  changes[key] = [entry] + rows
+end
+
+def route_plan(config, uid, request)
+  changes, result = vm_plan(config, uid, request)
+  route = request['route']
+  return [changes, result] unless route
+  route['proxies']['dialer-proxy'] = result[:chain].last
+  listener = route['listeners']
+  port = listener['port']
+  ports = %w[mixed-port port socks-port redir-port tproxy-port]
+  endpoints = config.values_at('external-controller', 'external-controller-tls')
+  endpoints << mapping(config['dns'])['listen'] if mapping(config['dns'])['enable']
+  conflicts = sequence(config['listeners']).select { |item| port_in?(item['port'], port) }
+  require_config(ports.none? { |key| port_in?(config[key], port) } &&
+                 endpoints.compact.none? { |addr| addr.to_s.end_with?(":#{port}") } &&
+                 (conflicts.empty? || conflicts == [listener]), '专用端口与已有监听冲突')
+  route.each { |key, entry| add_unique(config, changes, key, entry) }
+  [changes, result.merge(port: port, new_listener: conflicts.empty?)]
+end
+
 mode, root, stage = ARGV
 run_merge do
   case mode
@@ -92,7 +130,7 @@ run_merge do
     end)
   when 'plan'
     request = JSON.parse(STDIN.read)
-    build_plan(root, stage, nil, nil, vm: ->(config, uid) { vm_plan(config, uid, request) })
+    build_plan(root, stage, nil, nil, vm: ->(config, uid) { route_plan(config, uid, request) })
   else
     raise ConfigError, '未知的 Clash 离线操作'
   end

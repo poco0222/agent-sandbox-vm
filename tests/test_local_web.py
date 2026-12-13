@@ -49,6 +49,68 @@ class LocalTests(HostCase):
         self.effective()
         return {**request, "resume": True}
 
+    def test_host_auto_route_publication_and_drift(self):
+        from vmsetup import network
+        self.mac.write(self.mac.subscription, json.dumps({'proxies':self.network['proxies'], 'rules':['MATCH,DIRECT']}))
+        source = network.catalog()[0]
+        node = self.network['proxies'][0]
+        body = dict(env='work', landing=dict(server='192.0.2.10', port=443, type='socks5'),
+                    resume=False, subscription=source['id'], node=node['name'], mounts=[])
+        self.mock(patch.object(web.egress, 'measure', side_effect=lambda req: dict(
+            req, source_digest=network.node_digest(node), egress_ip='203.0.113.8', timezone='Europe/Paris')))
+        self.mock(patch.object(network.clash, 'offline_validate'))
+        verify = self.mock(patch.object(network, 'verify_connection'))
+        plan = self.post('local/prepare', body)
+        self.assertTrue(plan['maintenance'])
+        paused = self.run_stage(plan)
+        self.assertEqual(paused['state'], 'action_required', paused)
+        self.assertEqual([(s["id"], s["state"]) for s in paused["steps"]], [
+            ("check", "complete"), ("dependencies", "complete"), ("listener", "complete"),
+            ("reload", "action_required")])
+        body['resume'] = True
+        self.assertEqual(self.post('local/prepare', body)['action'], 'reload')
+        overlay = next(self.mac.subscription.parent.glob('m-asvm-*.yaml'))
+        self.network.update(network.helper('parse', overlay.read_bytes()))
+        self.effective()
+        ready = self.post('local/prepare', body)
+        self.assertEqual(ready['action'], 'publish')
+        self.assertEqual(self.run_stage(ready)['state'], 'complete')
+        verify.assert_called()
+        self.network['proxies'][0]['server'] = '192.0.2.20'
+        self.effective()
+        self.assertFalse(self.post('local/list')['hosts'][0]['checks']['listener'])
+
+    def test_two_vps_without_subscription_nodes_survive_reload(self):
+        from vmsetup import network
+        self.network.update({'proxies': [], 'proxy-groups': []})
+        self.mac.write(self.mac.subscription, json.dumps(self.network))
+        self.effective()
+        with self.assertRaisesRegex(web.SetupError, '未找到'):
+            network.catalog()
+        first = dict(type='socks5', server='8.8.4.4', port=1080, username='demo', password='entry-fixture')
+        body = dict(env='work', first_hop=first, mounts=[],
+                    landing=dict(type='socks5', server='1.1.1.1', port=443, username='demo', password='exit-fixture'))
+        self.mock(patch.object(web.egress, 'fetch', return_value=dict(ip='8.8.8.8', timezone='Europe/Paris')))
+        self.mock(patch.object(network.clash, 'offline_validate'))
+        verify = self.mock(patch.object(network, 'verify_connection'))
+        seen = self.post('local/measure', body)
+        self.assertNotIn('fixture', json.dumps(seen))
+        body.update(resume=False, seen_exit={k:seen[k] for k in ('egress_ip','timezone')})
+        plan = self.post('local/prepare', body)
+        self.assertNotIn('fixture', json.dumps(plan))
+        self.assertEqual(self.run_stage(plan)['state'], 'action_required')
+        body['resume'] = True
+        self.assertEqual(self.post('local/prepare', body)['action'], 'reload')
+        overlay = next(self.mac.subscription.parent.glob('m-asvm-*.yaml'))
+        self.network.update(network.helper('parse', overlay.read_bytes()))
+        self.effective()
+        ready = self.post('local/prepare', body)
+        self.assertEqual(ready['action'], 'publish')
+        self.assertEqual(self.run_stage(ready)['state'], 'complete')
+        self.assertEqual(verify.call_args.args[5]['server'], first['server'])
+        self.assertEqual(verify.call_args.kwargs['route']['proxies']['dialer-proxy'], verify.call_args.args[5]['name'])
+        self.assertNotIn('fixture', json.dumps(self.post('local/status')))
+
     def test_first_retry_reuse_and_private_progress(self):
         self.assertEqual(self.post("local/status"), {"state": "idle"})
         request = self.prepare_publish()
@@ -60,6 +122,8 @@ class LocalTests(HostCase):
         with patch.object(local.runtime, "check_proxy", side_effect=ValueError("private-value")):
             result = self.run_stage(plan)
         self.assertEqual(result["state"], "failed")
+        self.assertEqual([s["state"] for s in result["steps"]],
+                         ["complete"] * 3 + ["failed"] + ["pending"] * 3)
         self.assertFalse(host.config.exists())
         self.assertFalse(host.entry.exists())
         self.assertEqual(self.run_stage(self.post("local/preview", request))["state"], "complete")
@@ -67,6 +131,7 @@ class LocalTests(HostCase):
         config_time = host.config.stat().st_mtime_ns
         again = self.run_stage(self.post("local/preview", {"name":"work", "resume":True}))
         self.assertEqual(again["state"], "complete")
+        self.assertEqual([s["state"] for s in again["steps"]], ["complete"] * 7)
         self.assertEqual(host.config.stat().st_mtime_ns, config_time)
         ledger = self.directory / "status.json"
         self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
@@ -77,6 +142,12 @@ class LocalTests(HostCase):
         with engine._instance_lock(self.directory, create=True):
             self.assertEqual(self.post("local/status")["state"], "running")
         self.assertEqual(self.post("local/status")["state"], "action_required")
+        self.assertNotIn("steps", self.post("local/status"))
+        engine._write_progress(self.directory, {"name":"work", "state":"running", "step":"check",
+                                                "code":"check", "action":"publish", "review":True})
+        interrupted = self.post("local/status")
+        self.assertEqual(interrupted["steps"][4]["id"], "review")
+        self.assertEqual(interrupted["steps"][4]["state"], "action_required")
 
     def test_legacy_web_disabled_and_progress_ignored(self):
         self.mac.write(self.mac.config, "broken")
@@ -132,7 +203,10 @@ class LocalTests(HostCase):
             self.post("local/run", start, expected=202)
             self.post("run", start_vm, expected=409)
             self.assertEqual(self.post("instances")["instances"], [])
-            self.assertEqual(self.post("local/status")["state"], "running")
+            progress = self.post("local/status")
+            self.assertEqual(progress["state"], "running")
+            self.assertEqual([(s["id"], s["state"]) for s in progress["steps"] if s["state"] == "running"],
+                             [("exit", "running")])
             release.set()
             self.server.thread.join(5)
             self.assertEqual(verify.call_count, 1)
@@ -164,6 +238,7 @@ class LocalTests(HostCase):
             self.server.thread.join(8)
             result = self.post("local/status")
             self.assertEqual(result["state"], "action_required")
+            self.assertEqual([s["id"] for s in result["steps"]], ["check", "dependencies"])
             self.assertEqual(self.post("local/status"), result)
             self.post("local/preview", request)
             self.assertEqual(fetch.call_count, 1)
@@ -188,7 +263,9 @@ class LocalTests(HostCase):
             self.post("local/run", {"ticket": plan["ticket"], "maintenance": False}, expected=409)
             apply.assert_not_called()
             apply.side_effect = local.runtime.SetupError("更新扩展引用前，需退出")
-            self.assertIn("完全退出", self.run_stage(plan)["message"])
+            waiting = self.run_stage(plan)
+            self.assertIn("完全退出", waiting["message"])
+            self.assertEqual([s["state"] for s in waiting["steps"]], ["complete", "complete", "action_required", "pending"])
             request["resume"] = True
             apply.side_effect = None
             result = self.run_stage(self.post("local/preview", request))

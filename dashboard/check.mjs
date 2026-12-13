@@ -1,7 +1,20 @@
 // No DOM renderer, real instance, or network access required.
 import assert from "node:assert/strict";
 import { mock } from "node:test";
-import { deploymentRequest } from "./request.ts";
+import { readFileSync } from "node:fs";
+import { parseLanding, parseLandingInput } from "./landing.ts";
+import { canDeploy, deploymentRequest, vmAction, hostAction } from "./request.ts";
+
+// Keep secrets and diagnostics out of the wallpaper captured by Liquid Glass.
+const html = readFileSync(new URL("../host/status-panel.html", import.meta.url), "utf8");
+assert.ok(html.includes('</div><div id="root" data-glass-skip="">'), "Exclude the app from glass backdrop sampling");
+assert.ok(html.includes('<meta property="csp-nonce" nonce="__PANEL_NONCE__">'), "UI SDK styles need the panel nonce");
+
+const measured = {result:{egress_ip:"192.0.2.1", timezone:"Asia/Tokyo"}};
+assert.equal(canDeploy(3, measured), true);
+for (const step of [1, 2, 4]) assert.equal(canDeploy(step, measured), false);
+for (const probe of [{}, {...measured, checking:true}, {...measured, failure:"changed"}])
+  assert.equal(canDeploy(3, probe), false);
 
 const token = "x".repeat(43);
 const storage = new Map();
@@ -29,6 +42,14 @@ location.hash = "#/instances/second";
 const restored = await import("./api.ts?reload");
 assert.equal(restored.writeToken, token);
 assert.equal(location.hash, "#/instances/second");
+const firstVM = {env:"one"}, secondVM = {env:"two"};
+assert.equal(restored.currentVM([], "one"), undefined);
+assert.equal(restored.currentVM([firstVM], "old"), firstVM);
+assert.equal(restored.currentVM([firstVM, secondVM], ""), undefined);
+assert.equal(restored.currentVM([firstVM, secondVM], "old"), undefined);
+assert.equal(restored.currentVM([firstVM, secondVM], "two"), secondVM);
+globalThis.fetch = async () => Response.json({});
+await assert.rejects(restored.instances(), /无法读取本机 VM/);
 
 const calls = [];
 let pending;
@@ -47,6 +68,8 @@ globalThis.fetch = async (path, options) => {
     pending = signal;
     return Response.json({operation:{state:"running",action:"vm_stop"}});
   }
+  if (path === "/api/panel/egress/auto/on") return Response.json({auto_egress:true});
+  if (path === "/api/panel/egress/auto/off") return Response.json({}, {status:409});
   return Response.json({environment:env, checks:{vm:{status:"pass"}}, panel:{writable:true},
     last_egress:{source:env}});
 };
@@ -65,6 +88,11 @@ first.dispose();
 assert.equal(pending.aborted, true);
 await first.refresh();
 assert.deepEqual(calls, [["first","/api/panel/status"],["second","/api/panel/status"],["first","/api/panel/vm/stop"]]);
+await second.getSnapshot().setAutoEgress(true);
+assert.equal(second.getSnapshot().local.panel.auto_egress, true);
+await second.getSnapshot().setAutoEgress(false);
+assert.equal(second.getSnapshot().probeError, "preference_failed");
+assert.equal(second.getSnapshot().local.panel.auto_egress, true);
 second.dispose();
 
 const damaged = createPanel("damaged");
@@ -244,6 +272,11 @@ for (const id of ["clash_rules","host_proxy","firewall","dns_isolation","tunnel_
   checks[id].status = "pass";
 }
 checks.clash_connections = {status:"not_run",value:0};
+const home = createPanel("route", false);
+await home.refresh();
+await settle();
+assert.deepEqual(routeCalls, []);
+home.dispose();
 const route = createPanel("route");
 await route.refresh();
 await settle();
@@ -257,6 +290,8 @@ await oldCheck;
 await settle();
 assert.equal(route.getSnapshot().pairing.item.pairing,"unverified");
 assert.equal(route.getSnapshot().lastSample.status,"fail");
+route.getSnapshot().markPreviousSamples();
+assert.equal(route.getSnapshot().lastSample.stale,true);
 route.dispose();
 
 globalThis.window = Object.assign(new EventTarget(), {setTimeout, clearTimeout, setInterval, clearInterval});
@@ -324,6 +359,29 @@ mode = "readonly";
 const readonly = await import("./api.ts?readonly");
 assert.equal(readonly.writeToken, "");
 
+const vmPlan = {
+  ticket:"test", summary:"demo", host_port:8080, mounts:[],
+  ports:{SSH_LOCAL_PORT:1001, ORCA_PORT:1002, BROWSER_VNC_PORT:1003},
+  requires_maintenance:false, host_maintenance:false, vm_maintenance:false
+};
+assert.equal(vmAction(vmPlan), "deploy");
+for (const side of ["host_maintenance","vm_maintenance"]) {
+  assert.equal(vmAction({...vmPlan,[side]:true,requires_maintenance:true}), "maintenance");
+  assert.throws(()=>vmAction({...vmPlan,[side]:true}));
+  assert.throws(()=>vmAction({...vmPlan,[side]:undefined}));
+}
+for (const missing of ["ticket","summary","ports","mounts","requires_maintenance"])
+  assert.throws(()=>vmAction({...vmPlan,[missing]:undefined}));
+const hostPlan = {ticket:"test", maintenance:false, action:"publish"};
+assert.equal(hostAction(hostPlan),"deploy");
+assert.equal(hostAction({...hostPlan,action:"listener",maintenance:true}),"maintenance");
+assert.equal(hostAction({...hostPlan,action:"install",package:"demo"}),"install");
+assert.equal(hostAction({action:"reload",maintenance:false}),"reload");
+for (const drift of [{action:"listener"},{action:"install"},{action:"unknown"},{ticket:""},
+  {maintenance:true},{maintenance:undefined},{package:"unexpected"}])
+  assert.throws(()=>hostAction({...hostPlan,...drift}));
+console.log("PASS · VM and host preflight, maintenance, installation, reload and incomplete plans");
+
 const fields = new FormData();
 for (const [key,value] of Object.entries({
   protocol:"vmess",server:"192.0.2.1",port: "443",tls:"on", sni:"test.invalid",
@@ -334,8 +392,76 @@ assert.deepEqual(request.landing, {
   type:"vmess", server:"192.0.2.1", port:443, tls:true, servername:"test.invalid",
   uuid:"synthetic", alterId:0, cipher:"auto"
 });
-assert.deepEqual(request.mounts, ["/one","/two"]);
-assert.equal(request.agentspeed, true);
+assert.deepEqual(request.mounts, []);
+for (const key of ["egress_ip","timezone","assets","agentspeed"]) assert.equal(key in request,false);
+const server = "192.0.2.1", port = 443;
+const endpoint = server+":"+port;
+const auth = {type:"socks5",server,port,username:"demo",password:"test"};
+for (const input of [endpoint+":demo:test", "demo:test@"+endpoint, "socks5://demo:test@"+endpoint,
+  "socks://"+btoa("demo:test")+"@"+endpoint]) assert.deepEqual(parseLanding(input),auth);
+assert.deepEqual(parseLanding("https://demo:t%40st@"+endpoint),{...auth,type:"http",password:"t@st",tls:true});
+const shared = "socks://"+encodeURIComponent(btoa("demo:abc"))+"@gateway.example:443#test%2B%E7%BE%8E";
+assert.match(shared,/%3D@/);
+assert.deepEqual(parseLanding(shared),{...auth,server:"gateway.example",password:"abc"});
+assert.equal(parseLanding("mixed://"+endpoint).type,"socks5");
+assert.deepEqual(parseLanding("socks://"+btoa("demo:test@"+endpoint)),auth);
+assert.deepEqual(parseLanding("hy2://test@gateway.example:443/?sni=example.org&obfs=salamander&obfs-password=demo"),
+  {type:"hysteria2",server:"gateway.example",port,password:"test",sni:"example.org",obfs:"salamander","obfs-password":"demo"});
+const wgKey = btoa("a".repeat(32));
+const wgText = ["[Interface]","PrivateKey = "+wgKey,"Address = 10.0.0.2/32","[Peer]","PublicKey = "+wgKey,
+  "AllowedIPs = 0.0.0.0/0, ::/0","Endpoint = gateway.example:443"].join("\n");
+const wg = {type:"wireguard",server:"gateway.example",port,ip:"10.0.0.2","private-key":wgKey,"public-key":wgKey};
+assert.deepEqual(parseLanding(wgText),wg);
+assert.deepEqual(parseLanding("wg://"+wgKey+"@gateway.example:443?address=10.0.0.2/32&publickey="+wgKey),wg);
+fields.set("landing-link",wgText.replaceAll("\n","\\n"));
+assert.deepEqual(parseLandingInput(fields.get("landing-link")), wg);
+assert.deepEqual((await deploymentRequest(fields)).landing,wg);
+for (const bad of [wgText+"\nPostUp=secret",wgText+"\n[Peer]",wgText.replace("0.0.0.0/0","10.0.0.0/8"),
+  "hy2://test@gateway.example:443?insecure=1","socks://bad..example:443"]) assert.throws(()=>parseLanding(bad));
+const ss = {type:"ss",server,port,cipher:"aes-128-gcm",password:"test"};
+assert.deepEqual(parseLanding("ss://"+btoa("aes-128-gcm:test")+"@"+endpoint+"#test"),ss);
+assert.deepEqual(parseLanding("ss://"+btoa("aes-128-gcm:test@"+endpoint)),ss);
+assert.equal(parseLanding("ss://"+btoa("aes-128-gcm:10%41@"+endpoint)).password,"10%41");
+assert.deepEqual(parseLanding("trojan://test@"+endpoint+"?sni=test.invalid"),{
+  type:"trojan",server,port,password:"test",tls:true,sni:"test.invalid"});
+assert.deepEqual(parseLanding("vmess://"+btoa(JSON.stringify({id:"demo",add:server,port:"443",net:"ws",tls:"tls",path:"/demo"}))),{
+  type:"vmess",server,port,uuid:"demo",cipher:"auto",alterId:0,tls:true,network:"ws","ws-opts":{path:"/demo"}});
+assert.deepEqual(parseLanding("vless://demo@"+endpoint+"?type=tcp&security=reality&pbk=test&sid=12&fp=chrome&flow=xtls-rprx-vision"),{
+  type:"vless",server,port,uuid:"demo",tls:true,flow:"xtls-rprx-vision","client-fingerprint":"chrome",
+  "reality-opts":{"public-key":"test","short-id":"12"}});
+for (const invalid of ["https://example.invalid/subscription", "198.51.100.258:443", "192.0.2.1:65536",
+  "ss://bad", "vmess://bad", "socks5://"+endpoint+"\n"+endpoint, "vless://test@"+endpoint+"?security=tls&security=none",
+  "vless://test@"+endpoint+"?unknown=secret", "trojan://secret@"+endpoint+"?security=none"])
+  assert.throws(()=>parseLanding(invalid),err=>!err.message.includes("secret"));
+fields.set("landing-link",endpoint+":demo:test");
+assert.deepEqual((await deploymentRequest(fields)).landing,auth);
+const pair = new FormData();
+pair.set("first-link","socks5://first.example:1080");
+pair.set("landing-link",endpoint+":demo:test");
+const two = await deploymentRequest(pair);
+assert.deepEqual(two.first_hop,{type:"socks5",server:"first.example",port:1080});
+assert.deepEqual(two.landing,auth);
+for (const key of ["node","subscription","subscription_file"]) assert.ok(!(key in two));
+pair.delete("first-link");
+pair.set("first-file",new File(["{}"],"first.json"));
+assert.equal((await deploymentRequest(pair)).first_hop_import,"{}");
+pair.delete("first-file");
+pair.delete("landing-link");
+for (const prefix of ["first-",""]) {
+  pair.set(prefix+"protocol","socks5");
+  pair.set(prefix+"server",prefix+"relay.example");
+  pair.set(prefix+"port","1080");
+  pair.set(prefix+"password",prefix+"demo");
+}
+pair.set("first-tls","on");
+const manual = await deploymentRequest(pair);
+assert.deepEqual(manual.first_hop,{type:"socks5",server:"first-relay.example",port:1080,password:"first-demo",tls:true});
+assert.deepEqual(manual.landing,{type:"socks5",server:"relay.example",port:1080,password:"demo",tls:false});
+console.log("PASS · separate first and landing VPS credentials, links, file import and manual fields");
+fields.set("landing-link","bad");
+await assert.rejects(deploymentRequest(fields),/未能识别/);
+fields.delete("landing-link");
+console.log("PASS · VPS paste, protocol options, malformed data and secret-free errors");
 fields.set("landing-file",new File(["{}"],"node.json"));
 const imported = await deploymentRequest(fields);
 assert.equal(imported.landing, undefined);

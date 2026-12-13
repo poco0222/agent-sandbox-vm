@@ -16,7 +16,7 @@ import subprocess
 import threading
 import time
 
-from . import SetupError, engine, guest, hosts, instances, local, maintenance, release, checkup, acceptance
+from . import SetupError, egress, engine, guest, hosts, instances, local, maintenance, release, checkup, acceptance
 
 
 # Import the same standalone script shipped to deployed instances, never a file from state.
@@ -159,52 +159,67 @@ def imported_proxy(raw):
         raise RequestError(message) from None
 
 
-def check_proxy_values(value, depth=0):
+def check_proxy_values(value, label, depth=0):
     if depth > 14:
-        raise RequestError("落地节点配置层级过深。")
+        raise RequestError(f"{label}节点配置层级过深。")
     if isinstance(value, dict):
         for key, child in value.items():
-            value_text(key, 128, "落地节点配置字段无效。")
+            value_text(key, 128, f"{label}节点配置字段无效。")
             if key.lower().replace("_", "-") in FORBIDDEN_PROXY_KEYS:
-                raise RequestError("落地配置只能包含一个代理节点。请移除路由、拨号链和全局设置。")
-            check_proxy_values(child, depth + 1)
+                raise RequestError(f"{label}配置只能包含一个代理节点。请移除路由、拨号链和全局设置。")
+            check_proxy_values(child, label, depth + 1)
     elif isinstance(value, list):
         for child in value:
-            check_proxy_values(child, depth + 1)
+            check_proxy_values(child, label, depth + 1)
 
 
-def deployment_request(body):
-    required = ("env", "subscription", "node", "egress_ip", "timezone", "mounts")
-    fields(body, (*required, "landing", "landing_import", "subscription_file", "agentspeed", "assets"), required)
-    if ("landing" in body) == ("landing_import" in body):
-        raise RequestError("请选择填写或导入落地配置。")
-    landing = body["landing"] if "landing" in body else imported_proxy(body["landing_import"])
-    if not isinstance(landing, dict) or not {"type", "server", "port"} <= landing.keys():
-        raise RequestError("落地节点需要协议、IPv4 连接地址和端口。")
-    check_proxy_values(landing)
-    protocol = landing["type"]
-    port = landing["port"]
+def proxy_input(body, key):
+    imported = key + "_import"
+    label = "首跳" if key == "first_hop" else "落地"
+    if (key in body) == (imported in body):
+        raise RequestError(f"请选择填写或导入{label}配置。")
+    node = body[key] if key in body else imported_proxy(body[imported])
+    if not isinstance(node, dict) or not {"type", "server", "port"} <= node.keys():
+        raise RequestError(f"{label}节点需要协议、连接地址和端口。")
+    check_proxy_values(node, label)
+    protocol, port = node["type"], node["port"]
     if (not isinstance(protocol, str) or not PROXY_TYPE.fullmatch(protocol) or protocol in {"direct", "reject"}
             or type(port) is not int or not 1 <= port <= 65535):
-        raise RequestError("请检查落地节点的协议和端口。")
-    landing["server"] = ipv4(landing["server"], "落地节点的连接地址须为 IPv4。")
+        raise RequestError(f"请检查{label}节点的协议和端口。")
+    return node
+
+
+def deployment_request(body, *, automatic=False):
+    custom = automatic and isinstance(body, dict) and bool(body.keys() & {"first_hop", "first_hop_import"})
+    required = ("env", "mounts") if custom else ("env", "subscription", "node", "mounts")
+    if not automatic:
+        required += ("egress_ip", "timezone")
+    source = ("first_hop", "first_hop_import") if custom else ("subscription_file",)
+    legacy = () if automatic else ("agentspeed", "assets")
+    fields(body, (*required, "landing", "landing_import", *source, *legacy), required)
+    landing = proxy_input(body, "landing")
+    if not automatic:
+        landing["server"] = ipv4(landing["server"], "落地节点的连接地址须为 IPv4。")
     paths = body["mounts"]
     if not isinstance(paths, list) or len(paths) > 32:
         raise RequestError("最多可指定 32 个只读目录。")
-    agentspeed = body.get("agentspeed", False)
-    if type(agentspeed) is not bool:
-        raise RequestError("采集设置无效。")
+    # Older pages explicitly send false. Never enable the retired installer.
+    if body.get("agentspeed", False) is not False:
+        raise RequestError("不再支持安装采集组件，请刷新页面。")
     output = {
         "env": instance(body["env"]),
-        "subscription": value_text(body["subscription"], 512, "请选择订阅。"),
-        "node": value_text(body["node"], 1024, "请选择具体首跳节点。"),
         "landing": landing,
-        "egress_ip": ipv4(body["egress_ip"], "预期公网出口须为 IPv4。"),
-        "timezone": value_text(body["timezone"], 128, "请填写 IANA 时区。"),
         "mounts": [absolute_path(path) for path in paths],
-        "agentspeed": agentspeed,
         "maintenance": False,
     }
+    if custom:
+        output["first_hop"] = proxy_input(body, "first_hop")
+    else:
+        output["subscription"] = value_text(body["subscription"], 512, "请选择订阅。")
+        output["node"] = value_text(body["node"], 1024, "请选择具体首跳节点。")
+    if not automatic:
+        output["egress_ip"] = ipv4(body["egress_ip"], "预期公网出口须为 IPv4。")
+        output["timezone"] = value_text(body["timezone"], 128, "请填写 IANA 时区。")
     if "subscription_file" in body:
         output["subscription_file"] = absolute_path(body["subscription_file"])
     if "assets" in body:
@@ -361,8 +376,44 @@ class Server(ThreadingHTTPServer):
         except Exception:
             raise RequestError("无法读取兼容订阅。请检查文件格式、权限与本地缓存，再重新检测。", 422) from None
 
-    def prepare(self, body):
-        request = deployment_request(body)
+    def auto_prepare(self, body, host, *, measure_only=False):
+        if not isinstance(body, dict):
+            raise RequestError("请提交一个节点。")
+        body = dict(body)
+        resume = body.pop("resume", None) if host and not measure_only else None
+        seen = None if measure_only else body.pop("seen_exit", None)
+        request = deployment_request(body, automatic=True)
+        if request["mounts"]:
+            raise RequestError("自动部署不接受新增共享目录。")
+        if host and ((not measure_only and type(resume) is not bool) or "subscription_file" in request
+                     or request["env"] in hosts.envs.RESERVED_NAMES):
+            raise RequestError("请检查主机名称和当前订阅。")
+        with self.lock:
+            if self.busy() or self.stopping:
+                raise RequestError("请等待其他操作完成。", 409)
+            self.checking = True
+        try:
+            measured = egress.measure(request)
+            # The route contains credentials. Only return the public observation.
+            observation = {"egress_ip": measured["egress_ip"], "timezone": measured["timezone"]}
+            meta = measured.pop("meta", {})
+            if measure_only:
+                return {**observation, "meta": meta}
+            if seen is not None and seen != observation:
+                raise RequestError("公网出口或时区已变化，请重新检测后再部署。", 409)
+            if host:
+                _, result = self.prepare_local({"name": measured["env"], "resume": resume,
+                                                "route": measured, "egress_ip": measured["egress_ip"]})
+            else:
+                result = self.prepare(measured)
+            return {**result, **observation, "meta": meta}
+        except SetupError as error:
+            raise RequestError(public_text(str(error), "未能确认双跳出口。"), 422) from None
+        finally:
+            with self.lock:
+                self.checking = False
+
+    def prepare(self, request):
         try:
             plan = self.engine.preview(request)
             summary = plan["summary"]
@@ -406,10 +457,12 @@ class Server(ThreadingHTTPServer):
                     row["last"] = local.status(row["name"])
             return {"hosts": rows}
         if path == "/api/local/options":
-            fields(body, ("resume",))
+            fields(body, ("resume", "automatic"))
             name = instance(body["resume"]) if "resume" in body else None
             if any(not local.deps.installed(name) for name in local.deps.DOWNLOADS):
                 return {"dependencies": True}
+            if body.get("automatic") is True:
+                return {"subscriptions": self.catalog(None)}
             groups, _, _ = hosts.group_options()
             if name:
                 host = hosts.envs.managed(Path.home().resolve(), name)
@@ -480,7 +533,9 @@ class Server(ThreadingHTTPServer):
             return 202, self.start_local(body)
         if path != "/api/local/preview":
             raise RequestError("页面不存在。", 404)
-        request = local_request(body)
+        return self.prepare_local(local_request(body))
+
+    def prepare_local(self, request):
         try:
             plan, _ = local.plan(request)
         except local.Problem as error:
@@ -1001,6 +1056,8 @@ class Server(ThreadingHTTPServer):
                 except hosts.INVALID + (release.Error, hosts.Problem):
                     raise RequestError("请确认托管 VM 已启动，或按下方说明手动配对。", 409) from None
             return 200, {"opened": True}
+        if path in ("/api/measure", "/api/local/measure", "/api/prepare", "/api/local/prepare"):
+            return 200, self.auto_prepare(body, path.startswith("/api/local/"), measure_only=path.endswith("/measure"))
         if path.startswith("/api/local/") and path != "/api/local/cancel":
             return self.local_api(path, body)
         if path == "/api/catalog":
@@ -1017,7 +1074,7 @@ class Server(ThreadingHTTPServer):
                     self.discard(ticket, "已取消")
             return 200, {"done": True}
         if path == "/api/preview":
-            return 200, self.prepare(body)
+            return 200, self.prepare(deployment_request(body))
         if path == "/api/run":
             return 202, self.start(body)
         if path == "/api/status":

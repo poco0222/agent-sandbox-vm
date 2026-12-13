@@ -22,7 +22,7 @@ FILES = {
     'native/network_merge.rb', 'vmsetup/network_merge.rb', 'templates/lima/managed.yaml.tmpl',
     'templates/asvm.sh.tmpl',
     *('vmsetup/' + name + '.py' for name in
-      '__init__ checkup acceptance browser_probe engine guest guest_assets hosts instances local network network_catalog network_probe web release maintenance'.split()),
+      '__init__ checkup acceptance browser_probe egress engine guest guest_assets hosts instances local network network_catalog network_probe web release maintenance'.split()),
     *('native/' + name + '.py' for name in 'dependencies environments install links network_setup runtime'.split()),
     *('host/' + name for name in
       'ctl.sh proxy-tunnel.sh open-claude-browser.sh status-panel.py status-panel.html guest-firefox-audit.py'.split()),

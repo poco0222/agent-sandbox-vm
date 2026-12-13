@@ -66,12 +66,17 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock = connection
 
 
-def controller_endpoint(root, proxy):
+def controller_endpoint(root, proxy, route=None):
     config = document(LocalFiles(root).read(Path('clash-verge.yaml')))
     rendered = config.get('proxies')
     if not isinstance(rendered, list) or [row for row in rendered if isinstance(row, dict) and
                                          row.get('name') == proxy['name']] != [proxy]:
         raise ActionRequired('Clash 生效配置中的节点与预览不符，请重新加载当前订阅。')
+    for key, entry in (route or {}).items():
+        rows = config.get(key)
+        if not isinstance(rows, list) or [row for row in rows if isinstance(row, dict) and
+                                          row.get('name') == entry['name']] != [entry]:
+            raise ActionRequired('Clash 专用监听或双跳配置发生变化，请重新加载当前订阅。')
     configured = config.get('external-controller-unix', DEFAULT_CONTROLLER)
     secret = config.get('secret') or ''
     if not isinstance(secret, str) or len(secret) > 4096 or not secret.isascii() or (secret and not secret.isprintable()):
@@ -165,17 +170,44 @@ def read_connect_header(probe):
     return b'\r\n\r\n' in data and re.match(rb'HTTP/1\.[01] 200(?: |\r\n)', data)
 
 
-def verify_connection(root, port, target, target_port, chain, proxy):
-    endpoint, headers = controller_endpoint(root, proxy)
+def dedicated_matches(record, rows, route):
+    meta = record['metadata']
+    listener, outbound = route['listeners'], route['proxies']
+    if (meta.get('inboundName') != listener['name'] or meta.get('specialProxy') != listener['proxy']
+            or record.get('chains') != [outbound['name'], listener['proxy']]):
+        return False
+    # Mihomo reports the underlying dialer as a separate Inner connection.
+    for row in rows:
+        meta = row['metadata']
+        if (meta.get('type') == 'Inner' and meta.get('destinationIP') == outbound['server']
+                and str(meta.get('destinationPort')) == str(outbound['port'])
+                and meta.get('network') == ('udp' if outbound['type'] in ('wireguard', 'hysteria2') else 'tcp')
+                and row.get('chains') == [outbound['dialer-proxy']]):
+            return True
+    return False
+
+
+def verify_connection(root, port, target, target_port, chain, proxy, *, route=None):
+    endpoint, headers = controller_endpoint(root, proxy, route)
     route_error = 'Clash 生效的监听或首跳规则与预览不符，请重新加载当前订阅并保持规则模式。'
     try:
         config = api_get(endpoint, headers, '/configs')
         rules = api_get(endpoint, headers, '/rules')['rules']
         proxies = api_get(endpoint, headers, '/proxies')['proxies']
-        if (config.get('mode') != 'rule' or port not in (config.get('mixed-port'), config.get('port'))
-                or not isinstance(rules, list) or not precise_rule(rules, target, chain[0])
-                or not active_chain(proxies, chain, proxy['type'])):
+        if config.get('mode') != 'rule' or not active_chain(proxies, chain, proxy['type']):
             raise ActionRequired(route_error)
+        if route:
+            outbound = route['proxies']
+            group = route['proxy-groups']['name']
+            if not active_chain(proxies, [group, outbound['name']], outbound['type']):
+                raise ActionRequired(route_error)
+        elif port not in (config.get('mixed-port'), config.get('port')):
+            raise ActionRequired(route_error)
+        if (not route or group.startswith('asvm-udp-')) and (
+                not isinstance(rules, list) or not precise_rule(rules, target, chain[0])):
+            raise ActionRequired(route_error)
+        if route:
+            target, target_port = '1.1.1.1', 443
     except ActionRequired:
         raise
     except (OSError, ValueError, AttributeError, KeyError, TypeError, http.client.HTTPException):
@@ -198,6 +230,10 @@ def verify_connection(root, port, target, target_port, chain, proxy):
                 matching = [row for row in rows if connection_matches(row, local_port, port, target, target_port)]
                 if matching:
                     record = matching[0]
+                    if route:
+                        if len(matching) == 1 and dedicated_matches(record, rows, route):
+                            return
+                        raise ActionRequired('未能核实专用入口的实际双跳链路，请检查首跳和落地节点。')
                     if (len(matching) != 1 or record.get('chains') != chain[::-1]
                             or record.get('rule', '').upper().replace('-', '') != 'IPCIDR'
                             or record.get('rulePayload') != f'{target}/32'):

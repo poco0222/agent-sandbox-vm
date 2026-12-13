@@ -166,7 +166,7 @@ def host_report(name, online, guide=None):
     items += [
         row('专用资料与账号目录', flag(isolated), '核对原装资料路径和账号目录权限。' if ny else '检查目录归属、权限及与其他环境的重叠。'),
         row('命令环境隔离', 'manual' if ny else flag(contract),
-            '原装脚本未执行。请本人在可信原入口核对变量过滤，勿粘贴变量值。' if ny else
+            '原装脚本未执行。可在可信原入口核对变量过滤，勿粘贴变量值。' if ny else
             '核对入口版本与合成变量过滤，包括 OPENAI_*、NODE_OPTIONS 和 Orca 必需变量。版本不一致请先维护入口。'),
         row('专用监听与拒绝规则', flag(checks.get('reject') and checks.get('listener')), '核对本地监听、分组与规则优先级。'),
         row('TUN 已启用', flag(checks.get('tun')), '来自当前生效配置。'),
@@ -176,7 +176,7 @@ def host_report(name, online, guide=None):
         row('Chrome WebRTC 策略', flag(checks.get('webrtc')), '偏好设置仅代表配置。')]
     command = ipv6 = compare = ice = 'untested'
     v6detail = '在命令端固定出口通过后，经同一专用代理访问 IPv6 目标。'
-    icedetail = '请单独确认联网后采样。'
+    icedetail = '点击「联网检测」后采样。'
     if online:
         if (not inspected['ready'] or not isolated or not (ny or contract)
                 or not all(checks.get(k) is True for k in ('webrtc','listener','reject','ipv6','tun'))):
@@ -185,11 +185,11 @@ def host_report(name, online, guide=None):
             ipv6, v6detail = web_egress(host, tools, checks, route, before)
             command = 'pass'
             if ipv6 != 'observed':
-                icedetail = 'IPv6 检查未满足采样条件，已暂停浏览器采样。核对网络后请重新验收。'
+                icedetail = 'IPv6 检查未满足采样条件，已暂停浏览器采样。核对网络后请重新检测。'
             else:
                 if browser == 'different' or (ny and browser != 'matching'):
-                    icedetail = ('请先用可信原入口打开 NY 专用 Chrome，再重新验收。网页不会启动原装程序。'
-                                 if ny else '请核对专用 Chrome 的启动参数后重新验收。')
+                    icedetail = ('请先用可信原入口打开 NY 专用 Chrome，再重新检测。网页不会启动原装程序。'
+                                 if ny else '请核对专用 Chrome 的启动参数后重新检测。')
                 else:
                     address, state = (browser_probe.measure(host, profile, port, guide) if ny
                                       else browser_probe.measure(host, profile, port))
@@ -262,7 +262,7 @@ def vm_report(name, target, controller, online, prior=None):
         return row(title, state(*(key for key, _ in keys)), '。'.join(failures + missing + [detail]))
 
     command = ice = 'untested'
-    icedetail = '仅确认联网且出口检查通过后才使用 Firefox 采样。'
+    icedetail = '点击「联网检测」且出口检查通过后，才使用 Firefox 采样。'
     if online:
         if not controller.can_probe({'checks': checks}):
             raise hosts.Problem('已暂停联网。请在实例详情核对 VM 启动服务、网络服务、防火墙、DNS、IPv6、时区、宿主代理、隧道及首跳规则与活动连接。')
@@ -323,7 +323,7 @@ def vm_report(name, target, controller, online, prior=None):
                 '未观测到活动连接，可继续联网采样。' if idle else '核对当前活动连接是否经过预期首跳。'),
             row('客机时区', state('guest_tz'), '核对客机系统、用户和 Firefox 启动脚本的时区。'),
             row('Orca 配对', 'manual' if unpaired else state('orca'),
-                '待本人配对，可继续验收。' if unpaired else '仅反映本机配对状态，派单就绪需单独核验。'),
+                '尚未配对，可继续检测。' if unpaired else '仅反映本机配对状态，派单就绪需单独核验。'),
             row('VM 启动服务', state('vm_agent'), '核对宿主 VM 启动服务。'),
             row('nftables 服务', state('nftables.service'), '核对客机防火墙服务。'),
             row('systemd-networkd 服务', state('systemd-networkd.service'), '核对客机网络服务。'),

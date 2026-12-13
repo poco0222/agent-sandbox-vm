@@ -214,6 +214,49 @@ class VMFlowTest(unittest.TestCase):
                         with self.assertRaises(clash.SetupError):
                             clash.offline_validate(root / 'empty', stage, [], core)
 
+    def test_two_vps_with_empty_local_profile(self):
+        from vmsetup import network
+        first = dict(type='socks5', server='8.8.4.4', port=1080, username='demo', password='first-fixture')
+        body = dict(env=ENV, first_hop_import=json.dumps(first), mounts=[],
+                    landing=dict(type='socks5', server='1.1.1.1', port=443, username='demo', password='last-fixture'))
+        with tempfile.TemporaryDirectory(prefix='avm-pair-', dir='/tmp') as directory:
+            home = Path(directory).resolve()
+            clash = home / CLASH_DIR
+            self.install_fixture(clash, home / 'control.sock', 7890)
+            base = clash / 'profiles/fixture.yaml'
+            base.write_text('rules: ["MATCH,DIRECT"]\n')
+            with patch.dict(os.environ, {'HOME': str(home), 'ASVM_APPLICATIONS_DIR': str(home / 'apps')}), \
+                    patch.object(guest, 'ROOT', home / 'repo'), patch.object(guest, 'offline_landing'), \
+                    patch.object(guest, 'prepare', side_effect=ActionRequired(PREPARE_BOUNDARY)) as prepare, \
+                    patch.object(network.clash, 'require_verge_closed'), patch.object(network.clash, 'offline_validate'), \
+                    patch.object(network, 'verify_connection') as verify, \
+                    patch.object(web.egress, 'fetch', return_value=dict(ip='8.8.8.8', timezone='Europe/Paris')) as fetch, \
+                    serving(web.Server(engine)) as server:
+                headers = self.session_headers(server)
+                for extra in ({'node':'foo'}, {'subscription':'foo'}, {'subscription_file':'/tmp/unused'}, {'first_hop':first}):
+                    self.post(server, headers, 'measure', {**body, **extra}, expected=400)
+                invalid = self.post(server, headers, 'measure', dict(body, first_hop_import=json.dumps(
+                    {**first, 'dialer-proxy':'DIRECT'})), expected=400)
+                self.assertIn('首跳', invalid['error'])
+                fetch.assert_not_called()
+                seen = self.post(server, headers, 'measure', body)
+                self.assertNotIn('fixture', json.dumps(seen))
+                body['seen_exit'] = {k:seen[k] for k in ('egress_ip','timezone')}
+                plan = self.post(server, headers, 'prepare', body)
+                self.assertIn('首跳 VPS', plan['summary'])
+                self.assertNotIn('first-fixture', json.dumps(plan))
+                self.assertTrue(plan['requires_maintenance'])
+                self.assertEqual(self.confirm(server, headers, plan)['state'], 'action_required')
+                verify.assert_not_called()
+                again = self.post(server, headers, 'prepare', body)
+                self.assertFalse(again['requires_maintenance'])
+                status = self.confirm(server, headers, again)
+                self.assertEqual(status['state'], 'action_required')
+                self.assertNotIn('first-fixture', json.dumps(status))
+                prepare.assert_called_once()
+                self.assertEqual(verify.call_args.args[5]['server'], first['server'])
+                self.assertEqual(base.read_text(), 'rules: ["MATCH,DIRECT"]\n')
+
     def test_web_first_hop_gate_and_recover_instance(self):
         connect = socket.create_connection
 

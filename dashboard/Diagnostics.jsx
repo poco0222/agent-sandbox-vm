@@ -1,4 +1,6 @@
+import {GlassButton} from "./liquid-glass/glass-button";
 import React from "react";
+import { Switch } from "./liquid-glass/controls/Switch";
 import Globe from "./Globe.jsx";
 import Dario from "./Dario.jsx";
 import {
@@ -113,7 +115,7 @@ function reachabilityText(s) {
   if (s.reachability === "unreachable") return "公网不可达";
   return s.status === "not_run" ? "未检测" : "待确认";
 }
-export function ExitArea({ state, disabled, open }) {
+export function ExitArea({ state, disabled, open, home }) {
   const s = state.lastSample,
     pending = state.busy === "probe",
     stopped = state.local?.checks?.vm?.status === "stopped";
@@ -215,7 +217,7 @@ export function ExitArea({ state, disabled, open }) {
       </div>
       {state.isolationWarning && <p role="alert">网络隔离未确认，已暂停自动检测。手动检测会访问公网，可能暴露当前出口，结果仅供诊断。</p>}
       <div className="actions">
-        <button
+        <GlassButton material="tinted"
           id="probe"
           className="primary"
           onClick={() => state.probe()}
@@ -223,30 +225,15 @@ export function ExitArea({ state, disabled, open }) {
         >
           <Icon name="refresh" />
           {pending ? "正在检测…" : s ? "重新检测出口" : "检测出口"}
-        </button>
-        {state.canControl && (
-          <label className="auto">
-            <input
-              type="checkbox"
-              role="switch"
-              id="auto-egress"
+        </GlassButton>
+        {!home && state.canControl && (
+          <div className="auto" id="auto-egress" aria-busy={state.busy === "preference"}>
+            <Switch label="打开时自动检测" size="sm" theme="dark" color="#34865c"
+              key={state.probeError === "preference_failed" ? "reset" : "saved"}
               checked={state.local?.panel?.auto_egress === true}
-              disabled={
-                !state.local ||
-                Boolean(
-                  state.busy ||
-                  state.opRunning ||
-                  state.opSubmitting ||
-                  state.confirmingStop,
-                )
-              }
-              onChange={(e) => state.setAutoEgress(e.target.checked)}
-            />
-            <span className="switch-track" aria-hidden="true">
-              <i />
-            </span>
-            打开时自动检测
-          </label>
+              disabled={!state.local || Boolean(state.busy || state.opRunning || state.opSubmitting || state.confirmingStop)}
+              onChange={state.setAutoEgress}/>
+          </div>
         )}
         <DetailsButton open={open} kind="exit" disabled={!s}>
           出口明细
@@ -527,7 +514,7 @@ export function FirefoxArea({ state, disabled, open }) {
         {state.isolationReason}未通过或无法确认，已暂停公网探测。可在「检测明细」中仅检查已打开的 Firefox 会话。
       </p>}
       <div className="actions">
-        <button
+        <GlassButton material="tinted"
           id="firefox-audit-stun"
           className="primary"
           title={"向 stun.l.google.com 和备用主机 stun1.l.google.com 发送探测，服务方可看到来源。计数受干扰时可能在原页面补测一次。" + sessionHint}
@@ -535,7 +522,7 @@ export function FirefoxArea({ state, disabled, open }) {
           onClick={() => state.runFirefoxAudit("stun")}
         >
           {state.busy === "firefox-stun" ? "正在完整检测…" : "运行 Firefox 检测"}
-        </button>
+        </GlassButton>
         <DetailsButton open={open} kind="firefox">
           检测明细
         </DetailsButton>

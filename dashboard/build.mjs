@@ -32,8 +32,10 @@ try {
   });
   const require = createRequire(join(temp, "package.json"));
   const { build } = await import(require.resolve("vite"));
+  const { default: tailwindcss } = await import(require.resolve("@tailwindcss/vite"));
   const [{ output: files }] = await build({
     root: temp,
+    plugins: [tailwindcss()],
     configFile: false,
     envDir: false,
     publicDir: false,
@@ -61,7 +63,8 @@ try {
   const notices =
     readFileSync(join(source, "assets/NOTICE"), "utf8") +
     "\n" +
-    ["react", "react-dom", "scheduler", "react-router", "@remix-run/route-pattern", "cookie-es", "lucide-react"]
+    ["react", "react-dom", "scheduler", "react-router", "@remix-run/route-pattern", "cookie-es", "lucide-react",
+      "@ui-sdk/core", "@ui-sdk/react", "tailwindcss"]
       .map(
         (name) =>
           name +
@@ -75,8 +78,9 @@ ${notices.replaceAll("--", "—")}
 -->
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="panel-mode" content="__PANEL_MODE__">
+<meta property="csp-nonce" nonce="__PANEL_NONCE__">
 <meta name="control-token" content="__PANEL_NONCE__"><title>Sandbox VM · 状态面板</title>
-<style nonce="__PANEL_NONCE__">${css}</style></head><body><div id="root"></div><script nonce="__PANEL_NONCE__">${js}</script></body></html>
+<style nonce="__PANEL_NONCE__">${css}</style></head><body><div class="refraction" aria-hidden="true"></div><div id="root" data-glass-skip=""></div><script nonce="__PANEL_NONCE__">${js}</script></body></html>
 `;
   if (process.argv.includes("--check")) {
     if (html !== readFileSync(output, "utf8"))
