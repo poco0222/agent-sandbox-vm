@@ -67,7 +67,7 @@ function counts(checks, ids, overall = false) {
     .filter(Boolean)
     .join(" · ");
 }
-function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
+function Checks({ state, issues, onlyIssues, setOnlyIssues, open, report }) {
   const [expanded, setExpanded] = useState([]);
   const checks = state.local?.checks;
   return (
@@ -78,7 +78,11 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
           {(expanded.length > 0 || issues.length > 0 || onlyIssues) && (
             <GlassTabs className="segmented" size="sm" aria-label="检查项筛选"
               options={[{ value: "all", label: "全部" }, { value: "issues", label: "异常 / 未知" }]}
-              value={onlyIssues ? "issues" : "all"} onValueChange={next => setOnlyIssues(next === "issues")}/>
+              value={onlyIssues ? "issues" : "all"} onValueChange={next => {
+                setOnlyIssues(next === "issues");
+                if (next === "issues") setExpanded(groups.filter(([, ,ids]) =>
+                  ids.some(id => issues.includes(id))).map(([name]) => name));
+              }}/>
           )}
           <p>
             {checks
@@ -91,7 +95,7 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
           </p>
         </div>
       </header>
-      <GlassAccordion variant="tiles" value={expanded}
+      <GlassAccordion variant="tiles" multiple value={expanded}
         onValueChange={setExpanded} tint={.88} bounce={false}>
         {groups.map(([name, icon, ids, gated], i) => {
           const displayed = onlyIssues
@@ -109,7 +113,7 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
                   </span>
                   {name}
                 </span>
-                <span className={"group-state" + (issue ? " problem" : "")}>
+                <span className={"group-state" + (issue ? " problem" : ids.some(id=>issues.includes(id)) ? " attention" : "")}>
                   {checks
                     ? counts(checks, gated) +
                       (observations ? " · " + observations + " 项观察" : "")
@@ -120,10 +124,10 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open }) {
                 {displayed.map((id) => {
                   const d = buildCheckDetails(id, state.local);
                   return (
-                    <button key={id} className="evidence-row" onClick={(e) => open(id, e.currentTarget)}>
+                    <button key={id} className="evidence-row" aria-current={report===id || undefined} onClick={(e) => open(id, e.currentTarget)}>
                       <span>{d.name}</span>
                       <span className="evidence-glance">{d.glance}</span>
-                      <span className={d.status === "fail" ? "problem" : ""}>
+                      <span className={d.status === "fail" ? "problem" : issues.includes(id) ? "attention" : ""}>
                         {d.badge}
                         <Icon name="chevron" />
                       </span>
@@ -192,14 +196,14 @@ function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
       {check ? (
         <>
           <p className="report-summary">
-            {checkScopeText(kind)} · {check.badge}
+            {checkScopeText(kind)} · {check.badge} · 第 {ordered.indexOf(kind)+1} / {ordered.length} 项
           </p>
           <Rows items={check.rows} />
           <GlassButtonGroup className="check-nav" aria-label="浏览检查证据" size="sm">
-            <GlassButtonGroupItem onClick={() => move(-1)}>上一项</GlassButtonGroupItem>
-            <GlassButtonGroupItem onClick={() => move(1)}>下一项</GlassButtonGroupItem>
+            <GlassButtonGroupItem disabled={ordered.length===1} onClick={() => move(-1)}>上一项</GlassButtonGroupItem>
+            <GlassButtonGroupItem disabled={ordered.length===1} onClick={() => move(1)}>下一项</GlassButtonGroupItem>
             <GlassButtonGroupSeparator/>
-            <GlassButtonGroupItem disabled={!issues.length} onClick={nextIssue}>下一项异常</GlassButtonGroupItem>
+            <GlassButtonGroupItem disabled={!issues.some(id=>id!==kind)} onClick={nextIssue}>下一项异常</GlassButtonGroupItem>
           </GlassButtonGroup>
         </>
       ) : kind === "firefox" ? (
@@ -399,7 +403,7 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
                     ? "未启动"
                     : label(c.browser?.value)}
               </span>
-              <span className={isolation === "隔离检查异常" ? "problem" : ""}>
+              <span className={isolation === "隔离检查异常" ? "problem" : isolation === "隔离状态待确认" ? "attention" : ""}>
                 {isolation}
               </span>
             </div>
@@ -463,7 +467,7 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
           <div className="incident">
             <Icon name="alert" />
             <strong>
-              {c[issue]?.status === "fail" ? "检查未通过" : "检查待确认"}
+              {issues.length} 项异常或待确认
             </strong>
             <span>
               {labels[issue][0]} ·{" "}
@@ -475,9 +479,10 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
             </button>
           </div>
         )}
-        {Pairing && local && !recordError && state.pairing.canVerify &&
-          <Acceptance key={state.pairing.item?.login} kind="vm" name={env} inlineVM login={state.pairing.item?.login}
-            disabled={disabled || state.pairing.checking} onTest={state.markPreviousSamples}/>}
+        {Pairing && local && !recordError && !localError && !state.opRunning && c.vm?.status==="pass" &&
+          state.pairing.item?.deployed && state.pairing.item.state!=="running" &&
+          <Acceptance key={state.pairing.canVerify ? state.pairing.item?.login : "paused"} kind="vm" name={env} inlineVM login={state.pairing.item?.login}
+            disabled={disabled || !state.pairing.canVerify || state.pairing.checking} onTest={state.markPreviousSamples}/>}
         {!recordError && (!env || local) && (
           <div className="workspace">
             <ExitArea state={state} disabled={disabled} open={open} home={home} />
@@ -498,6 +503,7 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
         {!recordError && local && Pairing &&
           <Pairing env={env} state={state.pairing} disabled={disabled} />}
         <Checks
+          report={report}
           state={state}
           issues={issues}
           onlyIssues={onlyIssues}

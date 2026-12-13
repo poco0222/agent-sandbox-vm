@@ -35,7 +35,13 @@ globalThis.document = {
     return {content: name.includes("panel-mode") ? mode : "nonce", remove() {}};
   }
 };
-const { createPanel } = await import("./panel.js");
+const { createPanel, timezoneState } = await import("./panel.js");
+const sampleZones = {expected:{timezone:"UTC"}, actual:{timezone:"UTC"}};
+const guestZone = (system_tz, status="pass") => ({checks:{guest_tz:{system_tz, status}}});
+assert.equal(timezoneState(sampleZones, guestZone("UTC")), "matched");
+assert.equal(timezoneState(sampleZones, guestZone("UTC", "fail")), "attention");
+assert.equal(timezoneState(sampleZones, guestZone("Asia/Tokyo")), "mismatch");
+assert.equal(timezoneState(sampleZones), "unknown");
 assert.equal(location.hash, "");
 assert.equal(storage.get("asvm_setup_write_token"), token);
 location.hash = "#/instances/second";

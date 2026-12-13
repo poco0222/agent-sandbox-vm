@@ -347,7 +347,7 @@
 }
 .track :is([data-phase=complete],[data-phase=skipped])::before { transform:scaleX(1); }
 .track [data-phase=skipped]::before { background:var(--route-label); }
-.track [data-phase=running] { background:var(--route-label); }
+.track [data-phase=running] { background:var(--route-label); outline:1px solid white; outline-offset:2px; }
 .track :is([data-phase=failed],[data-phase=action_required]) { background:#ffcd88; }
 .steps { display:flex; flex-direction:column; justify-content:space-between; list-style:none; padding:0; margin:0; }
 .steps li {
@@ -525,7 +525,8 @@
 .stepBar [aria-current] span { color:white; background:var(--accent); border-color:var(--accent); }
 .stepBar [data-done=true] span { color:var(--accent); background:var(--active-surface); border-color:transparent; }
 .stepBar svg { width:1rem; height:1rem; stroke-width:2.5; }
-.stepBar button:hover { color:var(--accent); text-decoration:underline; text-underline-offset:.2rem; }
+.stepBar button { width:100%; height:100%; transition:background .16s, color .16s; }
+.stepBar button:is(:hover,:focus-visible) { color:var(--accent); background:#ffffffa8; }
 .exitFacts {
   display:grid;
   grid-template-columns:auto minmax(0,1fr);
@@ -539,7 +540,7 @@
 @media (max-width: 71rem) {
   .stepBar { font-size:.8rem; border-radius:1.15rem; }
   .stepBar li, .stepBar button { flex-direction:column; gap:.35rem; }
-  .stepBar li { padding-block:.36rem; }
+  .stepBar li:not(:has(button)), .stepBar button { padding-block:.36rem; }
 }
 .editor .card {
   background:transparent;
@@ -592,7 +593,7 @@
 .routeActions button:enabled:hover { background:var(--accent-pressed); }
 .routeActions button:disabled { opacity:1; color:var(--muted); background:#e6eaed; }
 .routeActions button:has([data-glass-drop]) { --glass-tint:var(--accent-pressed); padding-right:4rem; transition:none; }
-.routeActions button:disabled[data-glass-ready] { color:white; }
+.routeActions button[aria-busy=true] { background:var(--accent); color:white; }
 .routeActions [data-glass-drop] {
   position:absolute;
   right:0;
@@ -617,8 +618,19 @@
     animation:confirm .24s cubic-bezier(.16,1,.3,1);
   }
   .routeActions button svg { transition:transform .15s; }
-  .routeActions button:enabled:hover svg:not(.spinner) { transform:translateX(.1rem); }
-  .routeActions button:enabled:active svg:not(.spinner) { transform:translateX(.18rem); }
+  .routeActions button:enabled:hover [data-glass-drop] svg { transform:translateX(.15rem); }
+  .routeActions button:enabled:active [data-glass-drop] svg { transform:translateX(.28rem); }
+  .route li[data-filled=true] .station svg, .outlet[data-phase=measured] svg {
+    animation:connect .26s cubic-bezier(.2,.8,.3,1);
+  }
+  .outlet[data-phase=checking]::after {
+    content:"";
+    position:absolute;
+    inset:auto 8% 0;
+    height:2px;
+    background:linear-gradient(90deg,transparent,var(--signal),transparent);
+    animation:scan 1.35s ease-in-out infinite;
+  }
   .spinner, .steps [data-phase=running] svg { animation:turn 1s linear infinite; }
   .tracking[data-stale=false] .track [data-phase=running]::before {
     background:var(--accent);
@@ -629,6 +641,7 @@
 @keyframes arrive { from { transform:translateX(var(--arrival,.65rem)); } }
 @keyframes confirm { from { clip-path:inset(0 100% 0 0); } }
 @keyframes turn { to { transform:rotate(1turn); } }
+@keyframes connect { from { opacity:.3; transform:scale(.72); } 65% { transform:scale(1.1); } }
 @keyframes scan {
   from { transform:translateX(-35%) scaleX(.35); }
   to { transform:translateX(100%) scaleX(.35); }
@@ -696,7 +709,11 @@
 }
 .route li::before { top:0; }
 .route li::after { bottom:0; }
-.station, .route li::before, .route li::after { transition: color .2s, border-color .2s, background-color .2s; }
+.station, .route li::before, .route li::after {
+  transition: color .2s, border-color .2s, background-color .2s, box-shadow .2s;
+}
+.route li[data-active=true] .station { box-shadow:0 0 0 3px #1e2c3a, 0 0 0 5px var(--signal); }
+.route li[data-active=true] > span:nth-child(2) { color:white; font-weight:600; }
 .route li[data-filled=true] .station {
   color:var(--exit-base);
   background:var(--signal);
@@ -705,6 +722,8 @@
 .route li[data-filled=true]:has(+ li[data-filled=true])::after,
 .route li[data-filled=true] + li[data-filled=true]::before { border-left:1.5px solid var(--signal); }
 .outlet {
+  overflow:hidden;
+  transition:box-shadow .2s;
   margin-top:1.25rem;
   margin-inline:-.9rem;
   padding:.55rem .9rem;
@@ -714,9 +733,13 @@
   box-shadow:var(--polish), 0 4px 16px #00192026;
   color:white;
 }
+.outlet[data-active=true] { box-shadow:inset 0 0 0 1.5px var(--signal), 0 4px 16px #00192026; }
+.outlet[data-phase=measured] svg { color:var(--signal); stroke-width:3; }
+.outlet[data-phase=failed] { color:#ffcd88; }
+.outlet[data-phase=failed] strong { color:inherit; }
 .outlet svg { justify-self:center; width:1.22rem; height:1.22rem; }
 .outlet strong { font-weight:600; }
-.outlet strong ~ span { grid-column:2/-1; text-align:right; color:var(--route-label); }
+.outlet strong ~ span { grid-column:2/-1; text-align:right; color:var(--route-label); font-size:.82rem; }
 @media (max-width: 77rem) {
   .editor { padding:2rem; }
   .editor h1 { font-size:2rem; }
@@ -756,5 +779,6 @@
   .routeActions button:has([data-glass-drop]) { padding-right:3.55rem; }
 }
 @media (forced-colors:active) {
+  .route [data-active=true] { outline:2px solid Highlight; }
   .tabs a[aria-current], .stepBar [aria-current], .routeActions button { outline:1px solid Highlight; }
 }

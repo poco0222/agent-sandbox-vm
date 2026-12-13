@@ -486,6 +486,13 @@ function formatEgressRegion(meta) {
   if (!meta || typeof meta !== "object") return "";
   return [meta.country, meta.region, meta.city].filter(v => typeof v === "string" && v.trim()).join(" · ");
 }
+export function timezoneState(sample, local) {
+  const guest = local?.checks?.guest_tz;
+  const zones = [sample.expected?.timezone, sample.actual?.timezone, guest?.system_tz];
+  if (new Set(zones.filter(Boolean)).size > 1) return "mismatch";
+  if (!zones.every(Boolean)) return "unknown";
+  return guest.status === "pass" ? "matched" : "attention";
+}
 function computeTriTimezoneStatus(sample, local) {
   const expectedTz = sample.expected?.timezone;
   const actualTz = sample.actual?.timezone;
@@ -497,11 +504,11 @@ function computeTriTimezoneStatus(sample, local) {
       ? "预期与出口一致（" + expectedTz + "），客机时区暂未取得"
       : "预期（" + expectedTz + "）与出口（" + actualTz + "）不一致";
   }
-  const allNamesEqual = expectedTz === guestTz && expectedTz === actualTz;
-  if (allNamesEqual && guestCheck?.status === "pass") {
+  const state = timezoneState(sample, local);
+  if (state === "matched") {
     return "一致（" + expectedTz + "）";
   }
-  if (allNamesEqual) {
+  if (state === "attention") {
     return "三方 IANA 时区均为 " + expectedTz + "，但客机内部时区检查存在偏差";
   }
   return "不一致（预期 " + expectedTz + " / 客机 " + guestTz + " / 出口 " + actualTz + "）";

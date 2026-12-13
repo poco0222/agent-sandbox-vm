@@ -14,6 +14,7 @@ import {
 import {
   bandLabel,
   computeTriTimezoneStatus,
+  timezoneState,
   egressTitle,
   envBadgeInfo,
   envCheckMeta,
@@ -129,17 +130,13 @@ export function ExitArea({ state, disabled, open, home }) {
         .replace(/^公网可达，/, "")
     : "未检测";
   let summary = s ? egressReason(s) : "从客机检测公网 HTTPS 和出口 IP";
-  if (s?.status === "pass") {
-    const guestZone = state.local?.checks?.guest_tz?.system_tz;
-    const triKnown = s.actual?.timezone && s.expected?.timezone && guestZone;
-    const tri = computeTriTimezoneStatus(s, state.local);
-    summary =
-      "出口 IP 匹配，" +
-      (tri.startsWith("一致")
-        ? "三方时区一致"
-        : triKnown
-          ? "三方时区存在偏差"
-          : "三方时区待确认");
+  const zone = s?.status === "pass" && timezoneState(s, state.local);
+  if (zone) {
+    if (zone !== "matched") status = zone==="mismatch" ? "时区有偏差" : "时区待确认";
+    summary = "出口 IP 匹配，" + ({
+      matched:"三方时区一致", mismatch:"时区信息不一致",
+      attention:"客机时区检查需复核", unknown:"三方时区待确认",
+    })[zone];
   }
   if (expired(s)) {
     status = "待复测";
@@ -167,7 +164,7 @@ export function ExitArea({ state, disabled, open, home }) {
       : historical
         ? "wait"
         : s.status === "pass"
-          ? "good"
+          ? zone==="matched" ? "good" : "wait"
           : s.status === "fail" || s.reachability === "unreachable"
             ? "fail"
             : "wait";
@@ -451,7 +448,7 @@ export function FirefoxArea({ state, disabled, open }) {
       <div className="assay">
         <div className="assay-heading">
           <div role="status">
-            <h3>{title}</h3>
+            <h3 className={!old && !stopped && (a?.webrtc?.state==="fail" || mood==="fail") ? "problem" : mood==="warn" ? "attention" : ""}>{title}</h3>
             <p>{summary}</p>
           </div>
           {a && !v.error && (

@@ -3579,7 +3579,7 @@ let engine: GlassEngine | null | undefined
 
 /** The shared engine (created on first use, client only). `null` = no WebGL2: use the CSS look. */
 export function getGlassEngine(): GlassEngine | null {
-  if (typeof window === 'undefined') return null
+  if (typeof window === 'undefined' || window.matchMedia('(prefers-reduced-transparency: reduce), (forced-colors: active)').matches) return null
   if (engine === undefined) engine = createEngine()
   return engine
 }

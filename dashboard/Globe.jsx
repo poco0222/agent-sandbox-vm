@@ -24,15 +24,20 @@ function loadTexture() {
   return texture;
 }
 
-function draw(canvas, map, phi, lambda, illustration) {
-  const { centerX, centerY, size } = illustration ? artwork : panel;
+// Reuse only the two default projections. Never retain an exit's coordinates or pixels.
+const defaults = new Map();
+function draw(canvas, map, phi, lambda, illustration, located) {
+  const view = illustration ? artwork : panel;
+  const { centerX, centerY, size } = view;
   const ctx = canvas.getContext("2d");
+  if (!located && defaults.has(view)) return ctx.putImageData(defaults.get(view), 0, 0);
   const pixels = ctx.createImageData(width, height);
   const sin = Math.sin(phi),
     cos = Math.cos(phi);
-  for (let row = 0; row < height; row++) {
+  const right = Math.min(width-1, centerX+size), bottom = Math.min(height-1, centerY+size);
+  for (let row = Math.max(0, Math.ceil(centerY-size)); row <= bottom; row++) {
     const y = (centerY - row) / size;
-    for (let col = 0; col < width; col++) {
+    for (let col = Math.max(0, Math.ceil(centerX-size)); col <= right; col++) {
       const x = (col - centerX) / size;
       const rr = x * x + y * y;
       if (rr > 1) continue;
@@ -51,13 +56,7 @@ function draw(canvas, map, phi, lambda, illustration) {
         ),
       );
       const pos = 4 * (v * map.width + u);
-      const land = map.data[pos] / 255,
-        lights = map.data[pos + 1] / 255;
-      const sun = Math.max(0, Math.min(1, x * 0.48 + y * 0.92 + z * 0.05));
-      const illumination = 0.58 + 0.84 * sun,
-        day = sun ** 1.35;
-      const rim =
-        (1 - z) ** 5 * Math.max(0.07, Math.min(1, x * 0.56 + y * 0.9 + 0.42));
+      const land = map.data[pos] / 255;
       const i = 4 * (row * width + col);
       pixels.data[i + 3] = Math.min(255, 255 * size * (1 - Math.sqrt(rr)));
       if (illustration) {
@@ -70,6 +69,12 @@ function draw(canvas, map, phi, lambda, illustration) {
         pixels.data[i+2] = 43 + light * 104 + 146 * tint;
         continue;
       }
+      const lights = map.data[pos + 1] / 255;
+      const sun = Math.max(0, Math.min(1, x * 0.48 + y * 0.92 + z * 0.05));
+      const illumination = 0.58 + 0.84 * sun,
+        day = sun ** 1.35;
+      const rim =
+        (1 - z) ** 5 * Math.max(0.07, Math.min(1, x * 0.56 + y * 0.9 + 0.42));
       pixels.data[i] =
         255 *
         ((0.065 + land * 0.36) * illumination +
@@ -90,6 +95,7 @@ function draw(canvas, map, phi, lambda, illustration) {
           rim * 0.75);
     }
   }
+  if (!located) defaults.set(view, pixels);
   ctx.putImageData(pixels, 0, 0);
 }
 
@@ -114,7 +120,7 @@ export default function Globe({ meta, historical, illustration = false, progress
     loadTexture()
       .then((map) => {
         if (active && ref.current) {
-          draw(ref.current, map, phi, lambda, illustration);
+          draw(ref.current, map, phi, lambda, illustration, located);
           if (illustration) ref.current.dispatchEvent(new Event("atlasready"));
         }
       })
@@ -122,7 +128,7 @@ export default function Globe({ meta, historical, illustration = false, progress
     return () => {
       active = false;
     };
-  }, [phi, lambda, illustration]);
+  }, [phi, lambda, illustration, located]);
   const { centerX, centerY, size } = illustration ? artwork : panel;
   const x = centerX + size * Math.cos(lat) * Math.sin(lon - lambda);
   const y =

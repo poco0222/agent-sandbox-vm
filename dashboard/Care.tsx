@@ -21,11 +21,17 @@ export function Help({title, children}:{title:string; children:ReactNode}) {
 
 export function Command({value}:{value:string}) {
   const [note, setNote] = useState("");
+  useEffect(()=>setNote(""),[value]);
+  useEffect(()=>{
+    if (!note) return;
+    const timer = setTimeout(()=>setNote(""), 2200);
+    return ()=>clearTimeout(timer);
+  },[note]);
   return <div className={css.command}><code>{value}</code>
     <GlassButton size="sm" tint={.9} onClick={async()=>{
       try {await navigator.clipboard.writeText(value); setNote("已复制");}
       catch {setNote("请选中复制");}
-    }}><Copy />{note || "复制"}</GlassButton></div>;
+    }} aria-live="polite"><Copy />{note || "复制"}</GlassButton></div>;
 }
 
 const labels = {active:"运行中", inactive:"未运行", pass:"通过", fail:"未通过", found:"已发现", absent:"未发现", review:"需注意", manual:"无法自动验证",
@@ -226,9 +232,9 @@ export function Acceptance({kind,name,disabled=false,login,inlineVM=false,onTest
     <div className={css.line}>
       <strong>{busy ? pending ? "正在联网检测…" : "正在检查环境…" :
         report?.online ? "本次联网结果" : vm ? "出口与 Firefox" : "环境检查"}</strong>
-      {inlineVM && <span>联网检查出口和 WebRTC，可能启动临时 Firefox 会话。</span>}
+      {inlineVM && <span>综合检测会检查出口和 WebRTC，可能启动临时 Firefox。下方单项记录需单独复测。</span>}
       {!vm && <span>账号登录 · 无法验证</span>}
-      <GlassButton material="tinted" className={css.primary+" "+css.push} disabled={disabled || busy} onClick={()=>measure(true)}>
+      <GlassButton material="tinted" className={css.primary+" "+css.push} aria-busy={busy} disabled={disabled || busy} onClick={()=>measure(true)}>
         <RefreshCw aria-hidden="true"/>{busy ? "检测中…" : report?.online ? "重新联网检测" : "联网检测"}</GlassButton>
     </div>
     {ny && <p>请先从原入口打开 NY 专用 Chrome。检测时需要在该窗口打开一次性链接。</p>}
@@ -241,6 +247,7 @@ export function Acceptance({kind,name,disabled=false,login,inlineVM=false,onTest
     {guide && <div aria-live="polite"><h3>在 NY 专用 Chrome 中打开</h3>
       <p>复制到该窗口的地址栏，链接约一分钟内有效，请勿分享。</p><Command value={guide}/></div>}
     {error && <p role="alert" className={css.error}>{error}</p>}
+    {report?.online && <small>检测完成于 {new Date(report.expires-180000).toLocaleTimeString()} · 3 分钟有效</small>}
     {report && <Results items={report.items} online={report.online}/>}
     {!inlineVM && (error || report?.online) && <button className={css.link} disabled={busy || disabled}
       onClick={()=>measure()}>重新检查环境</button>}

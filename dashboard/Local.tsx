@@ -5,7 +5,8 @@ import { useExitProbe, type Exit } from "./useExitProbe";
 import { hostAction } from "./request";
 import { Acceptance, Command, Help, exitNotice } from "./Care";
 import Maintenance from "./Maintenance";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { State } from "./components.jsx";
 import { Link } from "react-router";
 import { ChevronRight, LoaderCircle, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, type DeploymentState, type Progress } from "./api";
@@ -50,19 +51,23 @@ const labels: Record<string, string> = {
   reject:"全局拒绝规则", tun:"TUN 已开启", ipv6:"代理配置禁用 IPv6", dns_ipv6:"代理 DNS 禁用 IPv6",
 };
 const title = (h: Host) => h.kind === "ny" ? "NY" : h.name;
+const failedChecks = (h:Host) => Object.values(h.checks).includes(false);
+const incompleteChecks = (h:Host) => Object.keys(labels).some(k => (k !== "app" || h.kind === "managed") && h.checks[k] !== true);
 const state = (h: Host) => h.last?.record_error ? "部署记录异常" : h.retired ? "入口已卸载" : !h.ready ? h.resume && !h.saved ? "待继续" : "入口不完整" :
   h.checks.listener === false || h.checks.reject === false ? "请检查网络" :
-  Object.values(h.checks).includes(false) ? "请检查防护" :
-  Object.keys(labels).some(k => (k !== "app" || h.kind === "managed") && h.checks[k] !== true) ? "部分检查无法确认" : h.kind === "ny" ? "已识别 · 只读" : "离线检查通过";
+  failedChecks(h) ? "请检查防护" :
+  incompleteChecks(h) ? "部分检查无法确认" : h.kind === "ny" ? "已识别 · 只读" : "离线检查通过";
 
 function useHosts(revision:number) {
   const [hosts, setHosts] = useState<Host[]>();
+  const [refreshing, setRefreshing] = useState(false);
   const [status, setStatus] = useState<Status>();
   const [error, setError] = useState("");
   useEffect(() => {
     const controller = new AbortController();
     const {signal} = controller;
     let timer:number;
+    setRefreshing(true);
     async function load() {
       try {
         const progress = await api<Status>("local/status", {}, signal);
@@ -79,12 +84,14 @@ function useHosts(revision:number) {
         if (signal.aborted) return;
         setError((e as Error).message + " 将自动重试，也可手动刷新。");
         timer = window.setTimeout(load, 2500);
+      } finally {
+        if (!signal.aborted) setRefreshing(false);
       }
     }
     load();
     return () => {controller.abort(); clearTimeout(timer);};
   }, [revision]);
-  return {hosts, status, error, setStatus};
+  return {hosts, status, error, setStatus, refreshing};
 }
 
 function NetworkHelp() {
@@ -101,7 +108,17 @@ function RuleList() {
       .then(data=>setRules(data.rules.join("\n"))).catch(()=>setRules("无法读取规则清单，请刷新。"))}>查看所需规则</button>;
 }
 
-function Detail({host, resume, refresh}:{host:Host; resume:()=>void; refresh:()=>void}) {
+type DetailProps = {host:Host; resume:()=>void; refresh:()=>void};
+
+function Detail({revision,...props}:DetailProps & {revision:number}) {
+  // Keep only the open sections across refresh. Discard old reports and confirmation tickets.
+  const [expanded, setExpanded] = useState<string[]>();
+  return <DetailContent key={revision} {...props} expanded={expanded} setExpanded={setExpanded}/>;
+}
+
+function DetailContent({host, resume, refresh, expanded, setExpanded}:DetailProps & {
+  expanded?:string[]; setExpanded:(value:string[])=>void;
+}) {
   const [active, setActive] = useState<Host>();
   const [change, setChange] = useState<Switch>();
   const [message, setMessage] = useState("");
@@ -126,8 +143,10 @@ function Detail({host, resume, refresh}:{host:Host; resume:()=>void; refresh:()=
     <h2>{title(host)} · 部署记录异常</h2>
     <p className={css.gate} role="alert">{host.last.message}</p>
   </section>;
+  const failed = row.saved && failedChecks(row);
   return <section className={css.card}>
-    <div className={css.heading}><h2><ShieldCheck />{title(row)}</h2><strong>{state(row)}</strong></div>
+    <div className={css.heading}><h2><ShieldCheck />{title(row)}</h2>
+      <State tone={!row.ready || row.retired ? "attention" : failed ? "problem" : incompleteChecks(row) ? "attention" : "good"}>{state(row)}</State></div>
     {row.kind === "ny" && <p>原装环境，只读查看。保留原账号、浏览器和命令。</p>}
     {row.last && row.last.state !== "idle" && row.last.state !== "complete" && <TaskProgress {...row.last}/>}
     {row.retired && <p>已保留账号与浏览器数据。选择「维护 → 预览更新与修复」即可恢复入口。</p>}
@@ -139,7 +158,8 @@ function Detail({host, resume, refresh}:{host:Host; resume:()=>void; refresh:()=
     {row.checks.listener === false && <p className={css.gate}>请在 Clash Verge 选回部署时的订阅，重新加载后刷新检查。</p>}
     {row.checks.reject === false && <p className={css.gate}>请先补齐拒绝规则并检查顺序，再验证出口。</p>}
     {row.ready && <Acceptance kind="host" name={row.name} disabled={busy} onTest={()=>setActive(undefined)} />}
-    <GlassAccordion variant="tiles" multiple tint={.88} bounce={false} className={css.settings}>
+    <GlassAccordion variant="tiles" multiple value={expanded ?? (failed ? ["connection"] : [])}
+      onValueChange={setExpanded} tint={.88} bounce={false} className={css.settings}>
       {row.launcher && <GlassAccordionItem value="launcher">
         <GlassAccordionTrigger>在 Orca 使用与打开专用 Chrome</GlassAccordionTrigger>
         <GlassAccordionContent>
@@ -192,6 +212,8 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
   const [server, setServer] = useState("");
   const [options, setOptions] = useState<Options>();
   const [plan, setPlan] = useState<Preview>();
+  const confirmation = useRef<HTMLElement>(null);
+  useEffect(()=>{ if (plan) confirmation.current?.focus(); },[plan]);
   const [maintenance, setMaintenance] = useState<Status>();
   const [first,setFirst] = useState<string|null>(null);
   const selected = first ?? node;
@@ -289,13 +311,14 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
                 placeholder="选择首跳节点" value={node} onSelect={setNode} />
             </> : !error && <p role="status">{busy ? "正在检测…" : "未找到可用的订阅节点，可切换到首跳 VPS。"}</p>}
             <div className={css.sources}>
-              <button type="button" className={css.link} onClick={load}><RefreshCw />重新检测</button>
+              <button type="button" className={css.link} aria-busy={busy && probe.step===1} onClick={load}><RefreshCw />{busy && probe.step===1 ? "正在检测…" : "重新检测"}</button>
             </div>
           </FirstHop>
           </SetupFields>
         </div>}
         {maintenance && plan && (busy || plan.action==="reload") && <TaskProgress {...maintenance}/>}
-        <section className={css.card} hidden={!!maintenance && busy && plan?.maintenance}>
+        <section className={css.card} ref={confirmation} tabIndex={plan ? -1 : undefined}
+          aria-label={plan ? "确认主机部署操作" : undefined} hidden={!!maintenance && busy && plan?.maintenance}>
         {host?.saved && !plan && <p>保留原账号、浏览器目录和已保存的网络设置。</p>}
         {plan && !(maintenance && plan.action==="reload") && <h2>{plan.package ? "准备应用" : plan.maintenance ? "更新当前配置的扩展" : "等待重新加载"}</h2>}
         {plan && <>
@@ -322,7 +345,7 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
         </section>
       </fieldset>
     </form>
-    {!plan && (ready || !host?.saved) && <DeployAction host server={server} probe={host?.saved ? undefined : probe} disabled={busy || (!host?.saved && !selected)}
+    {!plan && (ready || !host?.saved) && <DeployAction host server={server} probe={host?.saved ? undefined : probe} disabled={busy || (!host?.saved && !selected)} submitting={busy}
       text={busy ? "正在检测…" : host ? "继续部署" : "一键部署主机环境"}
       hint={host?.saved ? "通过原专用连接复核出口。" : "经首跳和落地 VPS 向 IPinfo 查询出口和时区，部署时自动配置 Clash 分流。"} />}
     </div>
@@ -332,7 +355,7 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
 
 export default function Local() {
   const [revision, refresh] = useState(0);
-  const {hosts, status, error, setStatus} = useHosts(revision);
+  const {hosts, status, error, setStatus, refreshing} = useHosts(revision);
   const [selected, select] = useState("");
   const [editing, edit] = useState(false);
   const [showOriginal, setShowOriginal] = useState(false);
@@ -347,7 +370,8 @@ export default function Local() {
     {!configuring && <div className="page-head">
       <div><h1>{running ? <>正在部署主机环境{status.name && <small>{status.name}</small>}</> : "主机环境"}</h1>
         <p className="health">{running ? "部署在后台运行，关闭页面后可回来查看。" : "直接在这台 Mac 上运行，使用专用的浏览器、账号目录和命令入口。"}</p></div>
-      {!creating && <GlassButton tint={.82} className="quiet" onClick={reload}><RefreshCw />刷新状态</GlassButton>}
+      {!creating && <GlassButton tint={.82} className="quiet" disabled={refreshing} aria-busy={refreshing}
+        onClick={reload}><RefreshCw />{refreshing ? "正在刷新…" : "刷新状态"}</GlassButton>}
     </div>}
     {editing && current && !running && <button className={css.link} onClick={()=>edit(false)}>返回主机环境</button>}
     {error && <p className="incident" role="alert">{error}</p>}
@@ -361,7 +385,7 @@ export default function Local() {
     {configuring ? <Wizard key={current?.name || "new"} host={current}
       started={()=>{
         setStatus({state:"running",step:"正在检查配置"}); edit(false); select(""); reload();
-      }}/> : !running && current && <Detail key={current.name + revision} host={current} refresh={reload} resume={()=>{select(current.name);edit(true);}} />}
+      }}/> : !running && current && <Detail key={current.name} revision={revision} host={current} refresh={reload} resume={()=>{select(current.name);edit(true);}} />}
     {!running && !configuring && managed.length>1 && <section className={css.card}>
       <h2>{current ? "切换已有环境" : "打开哪个主机环境？"}</h2>
       {managed.map(h=><button className={css.hostRow} key={h.name} aria-pressed={h.name===current?.name}
@@ -369,7 +393,7 @@ export default function Local() {
     </section>}
     {!running && original && <details className={css.card} onToggle={e=>setShowOriginal(e.currentTarget.open)}>
       <summary>查看原有 NY 环境（只读）</summary>
-      {showOriginal && <Detail key={revision} host={original} refresh={reload} resume={()=>{}}/>}
+      {showOriginal && <Detail revision={revision} host={original} refresh={reload} resume={()=>{}}/>}
     </details>}
     {!running && <div className={css.footLinks}><Link className={css.link} to="/checkup">缓存与备份</Link></div>}
   </main>;

@@ -47,7 +47,8 @@ function Field({label, name, ...props}: GlassInputProps & {label:string; name:st
 }
 
 function exitRegion(meta:Exit["meta"]) {
-  const country = meta?.country && new Intl.DisplayNames(["zh-CN"], {type:"region"}).of(meta.country);
+  const country = meta?.country && /^[A-Z]{2}$/.test(meta.country)
+    ? new Intl.DisplayNames(["zh-CN"], {type:"region"}).of(meta.country) : meta?.country;
   return formatEgressRegion({...meta, country});
 }
 
@@ -55,11 +56,13 @@ export function RouteSummary({host=false, saved=false, name, node, server, custo
   host?:boolean; saved?:boolean; name:string; node:string; server:string; custom?:boolean; waiting?:boolean;
   probe:ExitProbe; result?:Partial<Exit>;
 }) {
-  const exit = result?.egress_ip ? result : probe.result;
+  const exit = result?.egress_ip ? result : probe.failure ? undefined : probe.result;
+  const current = saved || result ? 0 : probe.step;
   const meta = exit?.meta;
   const region = exitRegion(meta);
-  const status = saved ? "沿用原出口" : probe.checking ? "正在检测…" : probe.failure ? "检测失败" :
-    !node ? (custom ? "待填写首跳" : "待选择首跳") : "填入 VPS 后自动检测";
+  const status = saved ? "沿用原出口" : probe.checking ? "正在检测…" : probe.failure ? "请重新检测" :
+    !node ? (custom ? "待填写首跳" : "待选择首跳") : current===1 ? "待配置落地" :
+    server ? "待补全配置" : "填入 VPS 后自动检测";
   const rows = [
     {label:host ? "主机入口" : "虚拟机", icon:host ? Monitor : Box, value:name},
     ...saved ? [] : [
@@ -69,17 +72,18 @@ export function RouteSummary({host=false, saved=false, name, node, server, custo
   ];
   return <aside className={css.route} aria-label="部署路径">
     <div className={css.destination}><Globe meta={meta} historical={false} illustration /></div>
-    <ol>{rows.map(({label,icon:Icon,value,hint})=>
-      <li key={label} data-filled={!!value}>
+    <ol>{rows.map(({label,icon:Icon,value,hint},index)=>
+      <li key={label} data-filled={!!value} data-active={index>0 && index===current}>
         <span className={css.station}><Icon aria-hidden="true"/></span>
         <span>{label}</span><strong>{value || hint}</strong>
       </li>)}</ol>
-    {!(probe.step===3 && probe.result && !result) && <div className={css.outlet} role="status">
-      <Globe2 aria-hidden="true"/><span>公网出口</span>
-      <strong>{exit?.egress_ip || status}</strong>
-      {region && <span>{region}</span>}
-      {exit?.timezone && <span>{exit.timezone}</span>}
-    </div>}
+    <div className={css.outlet} role={current===3 ? undefined : "status"} data-active={current===3}
+      data-phase={probe.failure ? "failed" : probe.checking ? "checking" : exit ? "measured" : "idle"}>
+      {probe.checking ? <LoaderCircle className={css.spinner}/> : probe.failure ? <CircleAlert/> : exit ? <Check/> : <Globe2/>}
+      <span>公网出口</span>
+      <strong>{current===3 && exit ? "已测得，请核对" : exit?.egress_ip || status}</strong>
+      {current!==3 && (region || exit?.timezone) && <span>{[region,exit?.timezone].filter(Boolean).join(" · ")}</span>}
+    </div>
   </aside>;
 }
 
@@ -131,12 +135,12 @@ export function SetupFields({probe, onServer, children}: {
   </div>;
 }
 
-export function DeployAction({host=false, disabled, text, hint, probe, server}: {
-  host?:boolean; disabled:boolean; text:string; hint:string; probe?:ExitProbe; server:string;
+export function DeployAction({host=false, disabled, submitting, text, hint, probe, server}: {
+  host?:boolean; disabled:boolean; submitting:boolean; text:string; hint:string; probe?:ExitProbe; server:string;
 }) {
   const step = probe?.step ?? 3;
   const blocked = disabled || (step===2 && !server) || (step>=3 && !!probe && !probe.ready);
-  const pending = text.endsWith("…");
+  const pending = step===3 && (submitting || !!probe?.checking);
   const liquid = (!blocked || pending) && <GlassLayer material="clear" tint={.84} optics={action}
     droplet={pending ? "merged" : "apart"}/>;
   return <div className={css.routeActions}>
@@ -152,11 +156,11 @@ export function DeployAction({host=false, disabled, text, hint, probe, server}: 
       <GlassButton material="tinted" disabled={disabled} onClick={probe.refresh}><RefreshCw/>重新检测出口</GlassButton>
     :
       <button id={host ? "host-deploy" : "deploy"} form={host ? "host-form" : "configuration"}
-        type="submit" data-glass-host="" disabled={blocked}>
+        type="submit" data-glass-host="" disabled={blocked} aria-busy={pending}>
         {liquid}
         <GlassSwap>{probe?.checking ? "正在检测出口…" : text}</GlassSwap>
         <span data-glass-drop="" aria-hidden="true">
-          {probe?.checking || pending ? <LoaderCircle className={css.spinner}/> : <ArrowRight/>}
+          {pending ? <LoaderCircle className={css.spinner}/> : <ArrowRight/>}
         </span>
       </button>
     }
@@ -412,6 +416,7 @@ function Configuration({env, active, run, inspect}: {
       </fieldset>
     </form>
     {!preview && <DeployAction probe={probe} server={server} disabled={!selected || Boolean(busy) || !active}
+      submitting={busy==="preview" || busy==="run"}
       text={busy === "preview" ? "正在复核出口…" : busy === "run" ? "正在提交…" : env ? "继续部署" : "一键部署 VM 环境"}
       hint="部署前会再次核对出口 IP 和时区。" />}
       {env && <button className={css.link} type="button" disabled={Boolean(busy)} onClick={()=>inspect(env)}>返回部署进度</button>}
@@ -492,12 +497,14 @@ function Workflow({env,followOnOpen}: {env: string; followOnOpen:boolean}) {
   const [editing,setEditing] = useState(!env);
   const [initialized,setInitialized] = useState(!env);
   const [revision,setRevision] = useState(0);
+  const [refreshing,setRefreshing] = useState(false);
   const follow = useRef(followOnOpen || Boolean(env && state?.follow === env));
   useEffect(() => {
     if (!env || editing) return;
     const controller = new AbortController();
     const {signal} = controller;
     let timer: number;
+    setRefreshing(true);
     async function load() {
       try {
         const next = await api<Progress>("status",{env},signal);
@@ -518,6 +525,8 @@ function Workflow({env,followOnOpen}: {env: string; followOnOpen:boolean}) {
         if (signal.aborted) return;
         setError((e as Error).message);
         if (follow.current) timer = window.setTimeout(load,2500);
+      } finally {
+        if (!signal.aborted) setRefreshing(false);
       }
     }
     load();
@@ -540,7 +549,8 @@ function Workflow({env,followOnOpen}: {env: string; followOnOpen:boolean}) {
       <div><h1>初始化进度<small>{env}</small></h1>
         {status?.state==="running" && <p className="health">初始化在后台进行，关闭页面后可回来查看。</p>}
       </div>
-      {env && <GlassButton tint={.82} id="refresh" className="quiet" onClick={()=>setRevision(r=>r+1)}><RefreshCw />刷新进度</GlassButton>}
+      {env && <GlassButton tint={.82} id="refresh" className="quiet" disabled={refreshing} aria-busy={refreshing}
+        onClick={()=>setRevision(r=>r+1)}><RefreshCw />{refreshing ? "正在刷新…" : "刷新进度"}</GlassButton>}
     </div>}
     {error && <p role="alert" className="incident">{error}</p>}
     {env && !editing && <section className={css.card+" "+css.progressPanel} id="progress">
