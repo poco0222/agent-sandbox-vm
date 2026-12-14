@@ -1,8 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { api } from "./api";
-import { canDeploy, deploymentRequest } from "./request";
+import { api, simulation } from "./api";
+import { canDeploy, deploymentRequest, ruleAddress } from "./request";
 
 export interface Exit {
+  proof?: string;
   egress_ip: string;
   timezone: string;
   meta?: {country?:string; city?:string; loc?:string};
@@ -11,6 +12,7 @@ interface ProbeState {
   result?: Exit;
   checking?: boolean;
   failure?: string;
+  missingRule?: string;
 }
 
 // Cancelling fetch doesn't stop an in-flight Mihomo check. Wait for it to release
@@ -19,51 +21,54 @@ let pending = Promise.resolve();
 
 export function useExitProbe(node: string, host = false) {
   const form = useRef<HTMLFormElement>(null);
-  const [{step, back}, move] = useState({step:1, back:false});
-  const setStep = (next:number) => move({step:next, back:next<step});
-  const measuring = step > 1 && !!node;
-  const [revision, setRevision] = useState(0);
+  const [request, schedule] = useState({delay:600});
   const [state, setState] = useState<ProbeState>({});
-  const ready = canDeploy(step, state);
-  const refresh = () => setRevision(n => n + 1);
+  const ready = !!node && canDeploy(state);
+  const refresh = () => schedule({delay:600});
+  const retry = () => { if (!state.checking) schedule({delay:0}); };
   const prefix = host ? "local/" : "";
 
   useLayoutEffect(() => {
     const element = form.current;
-    if (!element || !measuring || element.matches(":invalid")) {
+    if (!element || !node || element.matches(":invalid")) {
       setState({});
       return;
     }
     setState({checking:true});
     let stale = false;
+    const controller = simulation ? new AbortController() : undefined;
     const timer = window.setTimeout(() => {
-      pending = pending.then(async () => {
+      const measure = async () => {
         if (stale) return;
+        let fields:Record<string,unknown> = {};
         try {
-          const fields = await deploymentRequest(new FormData(element));
+          fields = await deploymentRequest(new FormData(element));
           if (stale) return;
-          const result = await api<Exit>(prefix+"measure", fields);
+          const result = await api<Exit>(prefix+"measure", fields, controller?.signal);
           if (!result.egress_ip || !result.timezone) throw new Error("未能获取公网 IP 和时区。");
           if (!stale) setState({result});
         } catch (e) {
-          if (!stale) setState({failure:(e as Error).message});
+          if (!stale) setState({failure:(e as Error).message,
+            missingRule:(e as {status?:number}).status===428 ? ruleAddress(fields) : undefined});
         }
-      });
-    }, 600);
-    return () => { stale = true; clearTimeout(timer); };
-  }, [node, revision, prefix, measuring]);
+      };
+      if (controller) void measure();
+      else pending = pending.then(measure);
+    }, request.delay);
+    return () => { stale = true; clearTimeout(timer); controller?.abort(); };
+  }, [node, request, prefix]);
 
   async function prepare<T>(signal: AbortSignal, resume?: boolean) {
     if (!ready || !form.current || !state.result) throw new Error("请等待出口检测通过。");
-    const {egress_ip, timezone} = state.result;
+    const {egress_ip, timezone, proof} = state.result;
     try {
       const fields = await deploymentRequest(new FormData(form.current));
-      return await api<T>(prefix+"prepare", {...fields, resume, seen_exit:{egress_ip, timezone}}, signal);
+      return await api<T>(prefix+"prepare", {...fields, resume, seen_exit:{egress_ip, timezone, proof}}, signal);
     } catch (e) {
       if (!signal.aborted) setState({failure:(e as Error).message});
     }
   }
 
-  return {...state, form, step, back, setStep, ready, refresh, prepare};
+  return {...state, form, ready, refresh, retry, prepare};
 }
 export type ExitProbe = ReturnType<typeof useExitProbe>;

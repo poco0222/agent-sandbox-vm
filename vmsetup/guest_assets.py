@@ -1,8 +1,10 @@
 """Pinned public bootstrap artifacts and verified local substitutes."""
 
 import fcntl
+import gzip
 import hashlib
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -31,15 +33,9 @@ RELEASES = {
         "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-arm64-v1.19.34.gz",
         "daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f",
     ),
-    "claude": (
-        "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.332/linux-arm64/claude",
-        "50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0",
-    ),
-    "orca": (
-        "https://github.com/stablyai/orca/releases/download/v1.4.304/orca-server-linux-arm64.tar.gz",
-        "4721e0df4a32d0e59c3642f5fa60192753d20598269ef2e1b05f6d666f78150e",
-    ),
 }
+CLAUDE_VERSION = "2.1.332"
+CLAUDE_SHA256 = "50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0"
 MOZILLA_APT_KEY = "3ecc63922b7795eb23fdc449ff9396f9114cb3cf186d6f5b53ad4cc3ebfbb11f"
 SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -57,8 +53,8 @@ def file_digest(path):
 
 
 def local_assets(value, *, verify=True):
-    if not isinstance(value, dict) or value.keys() - RELEASES.keys():
-        raise GuestError("离线材料支持 lima、image、mihomo、claude 和 orca。")
+    if not isinstance(value, dict) or value.keys() - RELEASES.keys() - {"claude"}:
+        raise GuestError("离线材料支持 lima、image、mihomo 和 claude。")
     result = {}
     for name, asset in value.items():
         if (not isinstance(asset, dict) or set(asset) != {"path", "sha256"}
@@ -68,6 +64,8 @@ def local_assets(value, *, verify=True):
             raise GuestError(f"{name} 离线材料须包含绝对路径和 SHA-256。")
         source = Path(asset["path"])
         expected = asset["sha256"].lower()
+        if name == "claude" and expected != CLAUDE_SHA256:
+            raise GuestError(f"离线包必须是官方 Claude Code {CLAUDE_VERSION} Linux ARM64 版本。")
         if verify:
             check_file(source, expected, name)
         else:
@@ -245,6 +243,34 @@ def cached_asset(cache, name, local, report=None):
             output.chmod(0o600)
             output.replace(target)
     return target, expected
+
+
+def probe_core(stage, *, download_allowed=False):
+    # Only execute a fresh copy of the exact pinned Darwin artifact, never a PATH or client binary.
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise GuestError("出口检测需要 Apple Silicon Mac。")
+    sha = "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c"
+    cache = Path.home().resolve() / "DevTools/state/asvm-install-assets"
+    if cache.resolve() != cache:
+        raise GuestError("检测工具缓存目录不安全。")
+    private_dir(cache, create=download_allowed)
+    archive = cache / ("darwin-" + sha)
+    if not os.path.lexists(archive) and download_allowed:
+        try:
+            download(archive, "Mihomo", "https://github.com/MetaCubeX/mihomo/releases/download/"
+                     "v1.19.34/mihomo-darwin-arm64-v1.19.34.gz", sha, None)
+        except (GuestError, OSError, subprocess.SubprocessError):
+            raise GuestError("无法下载或校验 Mac 检测工具。首次测量需要直连 GitHub，请检查网络和缓存权限后重试。") from None
+    if archive.is_symlink() or not archive.is_file() or archive.stat().st_size > 32 * 1024 * 1024:
+        raise GuestError("检测工具缓存无效，请核对下载材料。")
+    payload = archive.read_bytes()
+    if digest(payload) != sha:
+        raise GuestError("检测工具 SHA-256 校验失败。")
+    binary = stage / "probe-core"
+    with binary.open("xb") as output:
+        output.write(gzip.decompress(payload))
+    binary.chmod(0o700)
+    return binary
 
 
 def lima_binary(home, cache, local, report=None):

@@ -1,4 +1,5 @@
 """Isolated Mac deployment exercises. No system handlers, personal profiles or public network."""
+from hashlib import sha256
 import ipaddress
 import json
 import os
@@ -26,6 +27,7 @@ class HostCase(ConsoleTestCase):
         super().setUp()
         self.mac = mac = MacFixture(self)
         self.mock(patch.dict(os.environ, mac.env, clear=True))
+        self.pin_fixture()
         self.mock(patch.object(local.deps, 'supported', return_value=True))
         self.mock(patch.object(local.install, 'SOURCE', mac.repo / 'native'))
         self.mock(patch.object(hosts.guest, 'ROOT', mac.repo))
@@ -47,6 +49,10 @@ class HostCase(ConsoleTestCase):
                                             for k, v in self.network.items()))
         self.network['listeners'] = []
         self.effective()
+
+    def pin_fixture(self):
+        digest = sha256((self.mac.bin / 'claude').read_bytes()).hexdigest()
+        self.mock(patch.dict(local.deps.DOWNLOADS, {local.deps.CLI: ('fixture', digest)}))
 
     def effective(self):
         self.mac.write(self.mac.effective, json.dumps(self.network, ensure_ascii=False))
@@ -264,12 +270,36 @@ class EnvironmentTests(HostCase):
         self.post('local/preview', {**request, 'port':'12345'}, expected=400)
         self.post('local/preview', {**request, 'choice_id':'f'*64}, expected=422)
 
+    def test_cli_changed_after_publication_blocks_launch_and_allows_repair(self):
+        host = self.deploy('repair')
+        cli = self.mac.bin / 'claude'
+        good = cli.read_bytes()
+        cli.write_text('#!/bin/sh\nexit 0\n')
+        row = self.post('local/list')['hosts'][0]
+        self.assertFalse(row['ready'])
+        self.assertTrue(row['resume'])
+        self.assertTrue(self.post('local/options', {'resume':host.name})['dependencies'])
+        self.post('terminal', dict(kind='host', name=host.name, confirmed=True), expected=409)
+        env = {**self.mac.env, 'PROXY_URL':runtime.proxy_url(host.data()[3])}
+        for args in (['cc', '--version'], ['cc', 'check'], ['cc', 'env'], ['status', '--no-network'],
+                     ['cc', '--handle-uri', 'claude-cli://open?repo=foo']):
+            result = subprocess.run([host.entry, *args], env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('2.1.332', result.stderr)
+        self.mac.write(local.deps.cli_destination(), good.decode(), 0o700)
+        self.assertFalse(self.post('local/list')['hosts'][0]['ready'])
+        plan = self.post('maintenance/preview', {'kind':'host', 'name':host.name, 'remove':False})
+        self.post('maintenance/apply', {'ticket':plan['ticket'], 'confirmed':True})
+        self.assertTrue(self.post('local/list')['hosts'][0]['ready'])
+
     def test_launcher_environment_and_terminal(self):
-        host = self.deploy('red')
-        profile, account, _, port, _, _ = host.data()
         self.mac.write(self.mac.bin / 'claude', '#!/bin/sh\nexec "$TEST_PYTHON" -I -B -c '
                        + shlex.quote("import os,json,sys;print(json.dumps([dict(os.environ),sys.argv[1:]]))") + ' "$@"\n', 0o700)
+        self.pin_fixture()
+        host = self.deploy('red')
+        profile, account, _, port, _, _ = host.data()
         env = {**self.mac.env, 'PROXY_URL': runtime.proxy_url(port), 'ANTHROPIC_API_KEY':'fake',
+               'DISABLE_UPDATES':'0', 'DISABLE_AUTOUPDATER':'0',
                'CLAUDE_CODE_OAUTH_TOKEN':'fake', 'CLAUDE_CODE_ENTRYPOINT':'orca', 'ALL_PROXY':'bogus', 'OPENAI_API_KEY':'fake',
                'CLAUDE_CONFIG_DIR':'/bad', 'CLAUDE_ENV_CONFIG':'/bad', 'CLAUDE_BIN':'/bad'}
         def run(*args):
@@ -290,6 +320,12 @@ class EnvironmentTests(HostCase):
         actual, argv = json.loads(result.stdout)
         self.assertEqual(argv, ['hello'])
         self.assertEqual(actual['CLAUDE_CONFIG_DIR'], str(account))
+        exports = run('env').stdout
+        for flag in ('DISABLE_UPDATES', 'DISABLE_AUTOUPDATER'):
+            self.assertEqual(actual[flag], '1')
+            self.assertIn(flag + '=1', exports)
+        for action in ('update', 'upgrade', 'install'):
+            self.assertNotEqual(run(action).returncode, 0)
         self.assertEqual(actual['CLAUDE_CODE_ENTRYPOINT'], 'orca')
         self.assertEqual(actual['HTTPS_PROXY'], runtime.proxy_url(port))
         self.assertFalse({'ALL_PROXY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_BIN'} & actual.keys())
@@ -337,11 +373,20 @@ class EnvironmentTests(HostCase):
         self.app.assert_not_called()
         self.handler.return_value = before
         for restore, target in ((False, envs.link_target(host)), (True, before)):
+            if restore:
+                (self.mac.bin / 'claude').write_text('2.1.341')
+                row = next(h for h in self.post('local/list')['hosts'] if h['name'] == 'blue')
+                self.assertFalse(row['ready'] or row['checks']['cli'])
+                self.assertTrue(row['default'] and row['restore'])
+                self.post('terminal', dict(kind='host', name='blue', confirmed=True), expected=409)
             preview = self.post('local/link-preview', {**action, 'restore':restore})
             payload = {'ticket':preview['ticket'], 'confirmed':True}
             self.assertTrue(self.post('local/link', payload)['verified'])
             self.assertEqual(self.handler.return_value, target)
             self.post('local/link', payload, expected=409)
+        self.post('local/link-preview', action, expected=422)
+        removal = self.post('maintenance/preview', dict(kind='host', name='blue', remove=True))
+        self.assertIn('移除 claude-blue', removal['changes'])
 
     @unittest.skipUnless(MIHOMO, 'optional offline Mihomo check')
     def test_candidate_with_real_mihomo(self):

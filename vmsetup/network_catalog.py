@@ -330,5 +330,5 @@ def catalog_sources(subscription_file=None):
     if not local_sources:
         if active_error is not None:
             raise active_error
-        raise SetupError('未找到已有兼容订阅中的实际代理节点，请在 Clash Verge 选择订阅、准备 provider 缓存，或指定本地订阅文件后重新检测')
+        raise SetupError('未找到可用节点。请在 Clash Verge 中选中订阅并更新节点，然后重新检测。')
     return local_sources

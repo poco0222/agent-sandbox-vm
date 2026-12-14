@@ -17,6 +17,25 @@ class LocalTests(HostCase):
         super().setUp()
         self.directory = self.mac.state / "web"
 
+    def test_terminal_uses_managed_launcher_and_private_workspace(self):
+        host = self.deploy("work")
+        body = dict(kind="host", name="work", confirmed=True)
+        with patch.object(web, "open_terminal") as launch:
+            self.assertTrue(self.post("terminal", body)["opened"])
+            workspace = self.mac.home / "DevTools/workspaces/claude-work"
+            launch.assert_called_once_with(["/usr/bin/env", "-C", str(workspace), str(host.launcher)])
+            self.assertEqual(stat.S_IMODE(workspace.stat().st_mode), 0o700)
+            self.post("terminal", body, expected=409)
+            self.server.next_terminal = 0
+            workspace.rmdir()
+            workspace.symlink_to(self.mac.home)
+            self.post("terminal", body, expected=409)
+            workspace.unlink()
+            self.server.next_terminal = 0
+            host.launcher.write_text("changed")
+            self.post("terminal", body, expected=409)
+            self.assertEqual(launch.call_count, 1)
+
     def test_damaged_records_are_isolated_and_never_republished(self):
         self.deploy("blue")
         self.deploy("green")

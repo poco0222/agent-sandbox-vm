@@ -31,12 +31,7 @@ containerd:
   system: false
   user: false
 portForwards:
-  - guestIP: "127.0.0.1"
-    guestPort: __ORCA_PORT__
-    hostIP: "127.0.0.1"
-    hostPort: __ORCA_PORT__
-    proto: tcp
-  - guestIP: "0.0.0.0"
+__LEGACY_FORWARD__  - guestIP: "0.0.0.0"
     guestIPMustBeZero: false
     proto: any
     ignore: true

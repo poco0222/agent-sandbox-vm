@@ -1,16 +1,15 @@
-import { GlassAccordion, GlassAccordionItem, GlassAccordionTrigger, GlassAccordionContent } from "./liquid-glass/glass-accordion";
+import {Link} from "react-router";
 import {GlassButton} from "./liquid-glass/glass-button";
-import { DeployAction, FirstHop, SetupFields, StepBar, TaskProgress, RouteSummary, type Subscription } from "./Deployment";
+import { DeployAction, FirstHop, Landing, NodePicker, TaskProgress, RouteSummary, type Subscription } from "./Deployment";
 import { useExitProbe, type Exit } from "./useExitProbe";
 import { hostAction } from "./request";
-import { Acceptance, Command, Help, exitNotice } from "./Care";
+import { HostChecks, Command, Help, StartClaude } from "./Care";
 import Maintenance from "./Maintenance";
 import { useEffect, useRef, useState } from "react";
-import { State } from "./components.jsx";
-import { Link } from "react-router";
+import { ExitSummary, State } from "./components.jsx";
+import { canChangeHostHandler, previousExit, rememberExit } from "./panel.js";
 import { ChevronRight, LoaderCircle, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, type DeploymentState, type Progress } from "./api";
-import Picker from "./Picker";
 import css from "./Console.module.css";
 
 interface Status { reload_required?:boolean; state: DeploymentState; name?: string; step?: string; steps?:Progress["steps"]; message?: string; record_error?: boolean }
@@ -22,11 +21,12 @@ interface Host {
   saved: boolean;
   retired?: boolean;
   launcher?: string;
-  chrome?: string;
   default: boolean | null;
   restore?: boolean;
   online: boolean | null;
   ipv6Probe?: string;
+  exit?:Partial<Exit>;
+  location_mismatch?:boolean;
   checks: Record<string, boolean | null>;
   last?: Status;
 }
@@ -56,7 +56,7 @@ const incompleteChecks = (h:Host) => Object.keys(labels).some(k => (k !== "app" 
 const state = (h: Host) => h.last?.record_error ? "部署记录异常" : h.retired ? "入口已卸载" : !h.ready ? h.resume && !h.saved ? "待继续" : "入口不完整" :
   h.checks.listener === false || h.checks.reject === false ? "请检查网络" :
   failedChecks(h) ? "请检查防护" :
-  incompleteChecks(h) ? "部分检查无法确认" : h.kind === "ny" ? "已识别 · 只读" : "离线检查通过";
+  incompleteChecks(h) ? "部分检查无法确认" : h.kind === "ny" ? "已识别 · 只读" : "入口就绪";
 
 function useHosts(revision:number) {
   const [hosts, setHosts] = useState<Host[]>();
@@ -112,44 +112,63 @@ type DetailProps = {host:Host; resume:()=>void; refresh:()=>void};
 
 function Detail({revision,...props}:DetailProps & {revision:number}) {
   // Keep only the open sections across refresh. Discard old reports and confirmation tickets.
-  const [expanded, setExpanded] = useState<string[]>();
-  return <DetailContent key={revision} {...props} expanded={expanded} setExpanded={setExpanded}/>;
+  const [open, setOpen] = useState(false);
+  return <DetailContent key={revision} {...props} open={open} setOpen={setOpen}/>;
 }
 
-function DetailContent({host, resume, refresh, expanded, setExpanded}:DetailProps & {
-  expanded?:string[]; setExpanded:(value:string[])=>void;
+function DetailContent({host, resume, refresh, open, setOpen}:DetailProps & {
+  open:boolean; setOpen:(value:boolean)=>void;
 }) {
   const [active, setActive] = useState<Host>();
   const [change, setChange] = useState<Switch>();
   const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  const row = active ?? host;
+  const [pending, setAction] = useState("");
+  const busy = !!pending;
+  const row = active ? {...active, last:host.last} : host;
+  const sample = previousExit("host/"+host.name);
   async function act(action:"verify"|"link-preview"|"link") {
-    setBusy(true); setMessage("");
+    setAction(action); setMessage("");
     try {
       if (action === "verify") {
         setActive(undefined);
-        setActive(await api<Host>("local/verify",{name:host.name,confirmed:true}));
+        const result = await api<Host>("local/verify",{name:host.name,confirmed:true,location:true});
+        if (result.exit) rememberExit("host/"+host.name, result.exit, "上次实测", result.location_mismatch);
+        setActive(result);
       }
-      if (action === "link-preview") setChange(await api<Switch>("local/link-preview",{name:host.name,restore:host.default}));
+      if (action === "link-preview") setChange(await api<Switch>("local/link-preview",{name:host.name,restore:row.default}));
       if (action === "link") {
         await api("local/link",{ticket:change?.ticket,confirmed:true});
         setMessage("已核对系统默认处理器。"); setActive(undefined); refresh();
       }
     } catch(e) { setMessage((e as Error).message); setChange(undefined); if(action === "verify") setActive(undefined); }
-    finally {setBusy(false); if(action === "link") setChange(undefined);}
+    finally {setAction(""); if(action === "link") setChange(undefined);}
   }
   if (host.last?.record_error) return <section className={css.card}>
     <h2>{title(host)} · 部署记录异常</h2>
     <p className={css.gate} role="alert">{host.last.message}</p>
   </section>;
   const failed = row.saved && failedChecks(row);
-  return <section className={css.card}>
-    <div className={css.heading}><h2><ShieldCheck />{title(row)}</h2>
-      <State tone={!row.ready || row.retired ? "attention" : failed ? "problem" : incompleteChecks(row) ? "attention" : "good"}>{state(row)}</State></div>
+  const canChangeLink = canChangeHostHandler(row);
+  const launcher = row.launcher && ('"' + row.launcher.replace(/["$`\\]/g, "\\$&") + '"');
+  return <>
+    {row.ready && <ExitSummary sample={sample} busy={pending==="verify"}
+      disabled={busy} onCheck={()=>act("verify")}
+      status={pending==="verify" ? "正在核对专用出口" :
+        active?.location_mismatch ? <span className="problem">ipify 匹配，IPinfo 返回了不同的 IP</span> :
+        active?.online === false ? <span className="problem">出口未通过{!active.exit && sample && " · 保留上次读数"}</span> :
+        active?.online === true ? (active.exit?.timezone ? "本次实测 · IP 匹配" : "IP 匹配 · 未取得出口时区") :
+        active ? "连接未就绪，未验证出口" :
+        sample?.locationMismatch ? <span className="problem">上次检测 IP 不一致，请重新检测</span> :
+        sample?.source || "尚无联网记录"}>
+      <span>经专用代理访问 ipify 和 IPinfo</span>
+    </ExitSummary>}
+    <section className={css.card+" "+css.hostStatus}>
+    {(!row.ready || row.retired || failed || incompleteChecks(row) || row.kind==="ny") && <div className={css.heading}><h2><ShieldCheck />{title(row)}</h2>
+      <State tone={!row.ready || row.retired ? "attention" : failed ? "problem" : incompleteChecks(row) ? "attention" : "good"}>{state(row)}</State></div>}
     {row.kind === "ny" && <p>原装环境，只读查看。保留原账号、浏览器和命令。</p>}
     {row.last && row.last.state !== "idle" && row.last.state !== "complete" && <TaskProgress {...row.last}/>}
     {row.retired && <p>已保留账号与浏览器数据。选择「维护 → 预览更新与修复」即可恢复入口。</p>}
+    {row.checks.cli === false && <p className={css.gate}>受管入口需要官方 Claude Code 2.1.332。缺少程序请继续部署，已有合规程序请在「维护」中更新入口。</p>}
     {!row.ready && !row.retired && <p className={css.gate}>{row.resume ? "继续部署会保留已完成的步骤。" :
       "请检查原配置、入口和权限。不会覆盖现有文件。"}</p>}
     {row.resume && !row.retired && (!row.ready || row.last?.state !== "complete") &&
@@ -157,52 +176,42 @@ function DetailContent({host, resume, refresh, expanded, setExpanded}:DetailProp
     {row.checks.webrtc === false && <p className={css.gate}>退出该专用 Chrome，再从专属入口打开以应用浏览器防护。</p>}
     {row.checks.listener === false && <p className={css.gate}>请在 Clash Verge 选回部署时的订阅，重新加载后刷新检查。</p>}
     {row.checks.reject === false && <p className={css.gate}>请先补齐拒绝规则并检查顺序，再验证出口。</p>}
-    {row.ready && <Acceptance kind="host" name={row.name} disabled={busy} onTest={()=>setActive(undefined)} />}
-    <GlassAccordion variant="tiles" multiple value={expanded ?? (failed ? ["connection"] : [])}
-      onValueChange={setExpanded} tint={.88} bounce={false} className={css.settings}>
-      {row.launcher && <GlassAccordionItem value="launcher">
-        <GlassAccordionTrigger>在 Orca 使用与打开专用 Chrome</GlassAccordionTrigger>
-        <GlassAccordionContent>
-          <p>新建本机 Claude 配置档，把下面的完整路径填入可执行文件。无需再加 cc。新开会话后用 /status 查看账号。</p>
-          <Command value={row.launcher} />
-          <h3>打开专用 Chrome</h3>
-          {row.checks.app ? <p>在启动台搜索「Claude Chrome - {row.name}」。</p> :
-            <Command value={'"' + row.chrome?.replace(/["$`\\]/g, "\\$&") + '" chrome open'} />}
-        </GlassAccordionContent>
-      </GlassAccordionItem>}
-      {row.ready && <GlassAccordionItem value="links">
-        <GlassAccordionTrigger>系统链接</GlassAccordionTrigger>
-        <GlassAccordionContent>
-          <p>{row.default === null ? "无法确认归属" : row.default ? "当前接收 claude-cli:// 链接" : "当前未接管链接"} · 全机仅一个默认入口</p>
-          {row.kind === "managed" && row.default !== null && (!row.default || row.restore) &&
-            (!change ? <button className={css.link} disabled={busy} onClick={()=>act("link-preview")}>
-              {row.default ? "恢复上一个处理器" : "设为默认入口"}</button> :
-              <div className={css.maintenance} data-required="true"><strong>{change.before} → {change.after}</strong>
-                <p>所有 claude-cli:// 链接将交给新入口并通过终端打开。普通网页不受影响。请按 macOS 提示确认。</p>
-                <div className={css.buttons}><GlassButton tint={.82} className="quiet" disabled={busy} onClick={()=>setChange(undefined)}>取消</GlassButton>
-                  <GlassButton material="tinted" className={css.primary} disabled={busy} onClick={()=>act("link")}>确认切换</GlassButton></div></div>)}
-        </GlassAccordionContent>
-      </GlassAccordionItem>}
-      {row.saved && <GlassAccordionItem value="connection">
-        <GlassAccordionTrigger>连接设置与单独验证出口</GlassAccordionTrigger>
-        <GlassAccordionContent>
-          <p>{exitNotice}此操作只检查代理出口。</p>
-          <ul className={css.checks}>{Object.entries(labels).filter(([key])=>
-            key!=="app" || row.kind==="managed").map(([key,label])=>
-            <li key={key}>{label}<span data-state={row.checks[key] == null ? "idle" : row.checks[key] ? "complete" : "action_required"}>
-              {row.checks[key] === undefined ? "未检查" : row.checks[key] === null ? "无法确认" : row.checks[key] ? "通过" : "请核对"}</span></li>)}</ul>
-          <NetworkHelp />
-          {row.ipv6Probe && <p className={css.gate}>专用代理 IPv6 实测 · {row.ipv6Probe}</p>}
-          <div className={css.line}><p role="status">{row.online === null ? active ? "连接未就绪，未验证出口" : "公网出口未检查" :
-            row.online ? "本次 IPv4 出口符合预期" : "IPv4 出口未通过，请检查所选节点"}</p>
-            {row.ready && <button className={css.link + " " + css.push} disabled={busy} onClick={()=>act("verify")}>
-              {busy ? "请稍候…" : "联网验证出口"}</button>}</div>
-        </GlassAccordionContent>
-      </GlassAccordionItem>}
-    </GlassAccordion>
-    {row.kind === "managed" && row.resume && row.saved && <Maintenance kind="host" name={row.name} refresh={refresh} />}
+    {row.ipv6Probe && <p>专用代理 IPv6 实测 · {row.ipv6Probe}</p>}
+    {row.ready && <HostChecks name={row.name}>{stale=>
+      row.kind==="managed" && launcher && !failed && !row.retired && row.last?.state!=="failed" &&
+        row.last?.state!=="action_required" && row.checks.listener &&
+        row.checks.reject && row.checks.webrtc &&
+        <StartClaude kind="host" name={row.name} command={launcher} disabled={busy || stale}>
+          <p>在启动台搜索「Claude Chrome - {row.name}」，用专用 Chrome 打开授权链接。登录后用 /status 查看账号。</p>
+        </StartClaude>}
+    </HostChecks>}
+    </section>
+    <section className={css.readiness} aria-label="连接与维护">
+    <details open={open || !row.ready || row.retired || !!change} onToggle={e=>setOpen(e.currentTarget.open)}>
+      <summary>{row.ready ? "更多" : "连接与维护"}</summary>
+      {row.kind==="ny" && launcher && <Command value={launcher}/>}
+      {(row.ready || canChangeLink) && <>
+        <p>{row.default === null ? "无法确认归属" : row.default ? "当前接收 claude-cli:// 链接" : "当前未接管链接"} · 全机仅一个默认入口</p>
+        {canChangeLink &&
+          (!change ? <button className={css.link} disabled={busy} onClick={()=>act("link-preview")}>
+            {row.default ? "恢复上一个处理器" : "设为默认入口"}</button> :
+            <div className={css.maintenance} data-required="true"><strong>{change.before} → {change.after}</strong>
+              <p>{row.default ? "将恢复之前的 claude-cli:// 链接设置。" : "所有 claude-cli:// 链接将交给新入口并通过终端打开。"}普通网页不受影响。请按 macOS 提示确认。</p>
+              <div className={css.buttons}><GlassButton tint={.82} className="quiet" disabled={busy} onClick={()=>setChange(undefined)}>取消</GlassButton>
+                <GlassButton material="tinted" className={css.primary} disabled={busy} onClick={()=>act("link")}>确认切换</GlassButton></div></div>)}
+      </>}
+      {row.saved && !row.ready &&
+        <ul className={css.checks}>{Object.entries(labels).filter(([key])=>
+          key!=="app" || row.kind==="managed").map(([key,label])=>
+          <li key={key}>{label}<span data-state={row.checks[key] == null ? "idle" : row.checks[key] ? "complete" : "action_required"}>
+            {row.checks[key] === undefined ? "未检查" : row.checks[key] === null ? "无法确认" : row.checks[key] ? "通过" : "请核对"}</span></li>)}</ul>}
+      {row.saved && <NetworkHelp />}
+      {row.kind === "managed" && row.resume && row.saved && <Maintenance kind="host" name={row.name} refresh={refresh} />}
+      {row.ready && <Link className={css.link} to={"/accept/host/"+row.name}>出口与浏览器检测<ChevronRight/></Link>}
+    </details>
     {message && <p role="status">{message}</p>}
-  </section>;
+    </section>
+  </>;
 }
 
 function Wizard({host, started}:{host?:Host; started:()=>void}) {
@@ -217,7 +226,7 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
   const [maintenance, setMaintenance] = useState<Status>();
   const [first,setFirst] = useState<string|null>(null);
   const selected = first ?? node;
-  const probe = useExitProbe(host?.saved ? "" : selected, true);
+  const probe = useExitProbe(host?.saved || !server ? "" : selected, true);
   function edited() {
     setError("");
     probe.refresh();
@@ -227,7 +236,7 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
   const [controller] = useState(()=>new AbortController());
   const {signal} = controller;
   async function load() {
-    setBusy(true); setError(""); setPlan(undefined); setNode("");
+    setBusy(true); setError(""); setPlan(undefined); setNode(""); setOptions(undefined);
     try {
       const data = await api<Options>("local/options", host?.saved ? {resume:host.name} : {automatic:true},signal);
       setOptions(data);
@@ -269,6 +278,7 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
       }
       await api("local/run",{ticket:next.ticket,maintenance:action==="maintenance",
         package:action==="install" ? next.package : undefined},signal);
+      if (action === "deploy" && next.egress_ip) rememberExit("host/"+name, next, "部署前实测");
       if (action === "maintenance" && !host?.saved) {
         // Keep the masked form mounted across a Verge reload. Never persist a node in browser storage.
         setMaintenance({state:"running",step:"正在核对网络配置"});
@@ -294,37 +304,30 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
   return <div className={css.layout+" "+css.setup}>
     <div className={css.editor}>
     <header>
-      <h1>{host ? "继续部署主机环境" : "部署主机环境"}</h1>
-      <p>直接在这台 Mac 上运行，使用专用的浏览器、账号目录和命令入口。</p>
+      <h1>{host ? "继续部署主机环境" : "部署 Claude Code 环境"}</h1>
+      <p>直接在这台 Mac 上运行，使用独立账号目录和专用 Chrome。</p>
     </header>
-    {!host?.saved && !plan?.package && <StepBar current={plan ? 4 : probe.step}
-      back={busy || plan ? undefined : step=>{setError("");probe.setStep(step);}}/>}
-    <form id="host-form" ref={probe.form} onChange={edited} method="post" autoComplete="off" spellCheck={false} onSubmit={e=>{e.preventDefault();submit();}}>
+    <form id="host-form" ref={probe.form} onChange={edited} method="post" autoComplete="off" spellCheck={false} onSubmit={e=>e.preventDefault()}>
       <fieldset disabled={busy}>
         {!host?.saved && <div hidden={!!plan}>
           <input type="hidden" name="env" value={name} />
-          <SetupFields probe={probe} onServer={setServer}>
           <FirstHop first={first} setFirst={setFirst} invalidate={edited}>
-            {source ? <>
-              <input type="hidden" name="subscription" value={source.id} />
-              <Picker name="node" label={source.label} options={source.nodes.map(value=>({label:value,value}))} searchable
-                placeholder="选择首跳节点" value={node} onSelect={setNode} />
-            </> : !error && <p role="status">{busy ? "正在检测…" : "未找到可用的订阅节点，可切换到首跳 VPS。"}</p>}
+            {source ? <NodePicker source={source} node={node} onSelect={value=>{edited();setNode(value);}}/> :
+              !error && <p role="status">{busy ? "正在检测…" : "未找到可用的订阅节点，可切换到首跳 VPS。"}</p>}
             <div className={css.sources}>
-              <button type="button" className={css.link} aria-busy={busy && probe.step===1} onClick={load}><RefreshCw />{busy && probe.step===1 ? "正在检测…" : "重新检测"}</button>
+              <button type="button" className={css.link} aria-busy={busy && !options} onClick={load}><RefreshCw />{busy && !options ? "正在检测…" : source ? "刷新订阅" : "重新检测"}</button>
             </div>
           </FirstHop>
-          </SetupFields>
+          <Landing onServer={setServer} invalidate={edited}/>
         </div>}
         {maintenance && plan && (busy || plan.action==="reload") && <TaskProgress {...maintenance}/>}
         <section className={css.card} ref={confirmation} tabIndex={plan ? -1 : undefined}
-          aria-label={plan ? "确认主机部署操作" : undefined} hidden={!!maintenance && busy && plan?.maintenance}>
+          aria-label={plan ? "确认主机部署操作" : undefined} hidden={(!host?.saved && !plan && !error) || (!!maintenance && busy && plan?.maintenance)}>
         {host?.saved && !plan && <p>保留原账号、浏览器目录和已保存的网络设置。</p>}
         {plan && !(maintenance && plan.action==="reload") && <h2>{plan.package ? "准备应用" : plan.maintenance ? "更新当前配置的扩展" : "等待重新加载"}</h2>}
         {plan && <>
-          {plan.package ? <><p>需要 {plan.package}。先确认这一项，安装完成后再继续。</p>
-            <p>{plan.missing[0].source} → {plan.missing[0].destination}</p></> :
-            <p>专用入口 · {name}　自动分配端口 {plan.port}</p>}
+          {plan.package && <><p>需要 {plan.package}。先确认这一项，安装完成后再继续。</p>
+            <p>{plan.missing[0].source} → {plan.missing[0].destination}</p></>}
           {plan.maintenance && <div className={css.maintenance} data-required="true">
             <p>将备份当前配置的扩展，保存双跳节点和专用监听，添加 Anthropic 防直连规则。其他入口的相关访问会被拦截，重载可能短暂中断网络。</p>
             {plan.cloned && <p>会为当前订阅单独复制共享扩展。</p>}
@@ -334,7 +337,6 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
           {plan.action === "reload" && !maintenance && <p>{plan.message || "连接已写入，请在 Clash Verge 重新加载当前配置，再检查一次。"}</p>}
         </>}
         {error && <p role="alert" className={css.error}>{error}</p>}
-        <NetworkHelp />
         <div className={css.buttons}>
           {plan && !plan.package && <GlassButton tint={.82} type="button" className="quiet" onClick={()=>{setMaintenance(undefined);setPlan(undefined);}}>返回修改</GlassButton>}
           {plan ? <GlassButton material="tinted" type="button" className={css.primary} onClick={()=>submit(true)}>
@@ -345,11 +347,12 @@ function Wizard({host, started}:{host?:Host; started:()=>void}) {
         </section>
       </fieldset>
     </form>
-    {!plan && (ready || !host?.saved) && <DeployAction host server={server} probe={host?.saved ? undefined : probe} disabled={busy || (!host?.saved && !selected)} submitting={busy}
-      text={busy ? "正在检测…" : host ? "继续部署" : "一键部署主机环境"}
-      hint={host?.saved ? "通过原专用连接复核出口。" : "经首跳和落地 VPS 向 IPinfo 查询出口和时区，部署时自动配置 Clash 分流。"} />}
+    {(plan?.maintenance || (!plan && !source && first===null && !busy)) && <NetworkHelp />}
     </div>
-    <RouteSummary host probe={probe} saved={host?.saved} name={name} node={selected} custom={first !== null} server={server} waiting={!source} result={plan}/>
+    <RouteSummary probe={probe} saved={host?.saved} result={plan} disabled={busy}/>
+    {!plan && (ready || !host?.saved) && <DeployAction host probe={host?.saved ? undefined : probe} disabled={busy}
+      submitting={busy && !!options} onDeploy={()=>submit()}
+      text={busy && options ? "正在复核出口…" : host ? "继续部署" : "一键部署主机环境"}/>}
   </div>;
 }
 
@@ -368,15 +371,14 @@ export default function Local() {
   const configuring = !running && (creating || (editing && current));
   return <main className={"wrap "+css.focusPage}>
     {!configuring && <div className="page-head">
-      <div><h1>{running ? <>正在部署主机环境{status.name && <small>{status.name}</small>}</> : "主机环境"}</h1>
-        <p className="health">{running ? "部署在后台运行，关闭页面后可回来查看。" : "直接在这台 Mac 上运行，使用专用的浏览器、账号目录和命令入口。"}</p></div>
+      <div><h1>{running ? <>正在部署主机环境{status.name && <small>{status.name}</small>}</> : <>主机环境{current && <small>{current.name}</small>}</>}</h1>
+        {running && <p className="health">部署在后台运行，关闭页面后可回来查看。</p>}</div>
       {!creating && <GlassButton tint={.82} className="quiet" disabled={refreshing} aria-busy={refreshing}
         onClick={reload}><RefreshCw />{refreshing ? "正在刷新…" : "刷新状态"}</GlassButton>}
     </div>}
     {editing && current && !running && <button className={css.link} onClick={()=>edit(false)}>返回主机环境</button>}
     {error && <p className="incident" role="alert">{error}</p>}
     {running && <section className={css.card+" "+css.progressPanel}>
-      {status.name && <StepBar current={4}/>}
       <TaskProgress {...status} stale={!!error}/>
     </section>}
     {!running && !hosts && !error && <p role="status">正在检查本机环境…</p>}
@@ -391,10 +393,9 @@ export default function Local() {
       {managed.map(h=><button className={css.hostRow} key={h.name} aria-pressed={h.name===current?.name}
         onClick={()=>select(h.name)}><strong>{title(h)}</strong><span>{state(h)}</span><ChevronRight /></button>)}
     </section>}
-    {!running && original && <details className={css.card} onToggle={e=>setShowOriginal(e.currentTarget.open)}>
-      <summary>查看原有 NY 环境（只读）</summary>
+    {!running && original && <details className={css.original} onToggle={e=>setShowOriginal(e.currentTarget.open)}>
+      <summary>原有 NY 环境（只读）</summary>
       {showOriginal && <Detail revision={revision} host={original} refresh={reload} resume={()=>{}}/>}
     </details>}
-    {!running && <div className={css.footLinks}><Link className={css.link} to="/checkup">缓存与备份</Link></div>}
   </main>;
 }

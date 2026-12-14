@@ -1,7 +1,6 @@
 """Regression checks for managed VM ownership, first boot and private input boundaries."""
 
 import gzip
-import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +10,6 @@ import socket
 from types import SimpleNamespace
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -67,16 +65,29 @@ class GuestTests(unittest.TestCase):
             return file, checksum
         return self.use(patch.object(guest.assets, "cached_asset", side_effect=cache))
 
+    def test_wrong_offline_cli_cannot_self_certify(self):
+        path = self.home / "offline"
+        path.write_bytes(b"2.1.341")
+        asset = {"claude": {"path": str(path), "sha256": guest.assets.digest(path.read_bytes())}}
+        for verify in (False, True):
+            with self.assertRaisesRegex(GuestError, "2.1.332"):
+                guest.assets.local_assets(asset, verify=verify)
+        asset["claude"]["sha256"] = guest.assets.CLAUDE_SHA256
+        with self.assertRaisesRegex(GuestError, "SHA-256"):
+            guest.assets.local_assets(asset)
+
     def test_preview_is_read_only_and_reports_same_name_conflicts(self):
         path = self.home / "unavailable.tar.gz"
-        config = request(assets={"orca": {"path": str(path), "sha256": "a" * 64}})
-        with self.assertRaisesRegex(GuestError, "orca 材料不存在"):
+        config = request(assets={"claude": {"path": str(path), "sha256": guest.assets.CLAUDE_SHA256}})
+        with self.assertRaisesRegex(GuestError, "claude 材料不存在"):
             guest.preview(config, 7897)
         config = request()
         plan = guest.preview(config, 7897)
         self.assertEqual(plan["instance"], "new")
         self.assertFalse(plan["requires_maintenance"])
-        self.assertEqual(len(set(plan["ports"].values())), 3)
+        self.assertEqual(set(plan["ports"]), {"SSH_LOCAL_PORT", "BROWSER_VNC_PORT"})
+        self.assertEqual(len(set(plan["ports"].values())), 2)
+        self.assertNotIn("orca", guest.assets.RELEASES)
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertEqual(list((self.root / "envs").iterdir()), [])
         (self.home / ".lima/demo-vm").mkdir(parents=True)
@@ -158,9 +169,12 @@ class GuestTests(unittest.TestCase):
         project.mkdir()
         cfg = request(mounts=[str(project)])
         plan = guest.preview(cfg, 7897)
-        ctx = guest.prepare({**cfg, "_first_hop_sha256": BINDING}, 7897, expected_preview=plan)
+        updates = []
+        ctx = guest.prepare({**cfg, "_first_hop_sha256": BINDING}, 7897, expected_preview=plan, report=updates.append)
+        self.assertIn("Ubuntu 镜像 · 复用缓存", updates[-1])
         self.assertEqual(ctx["ports"], plan["ports"])
-        guest.create(ctx)
+        guest.create(ctx, updates.append)
+        self.assertIn("已创建 VM 和磁盘", updates[-1])
         shell = ctx["profile_path"].read_text()
         self.assertIn("LANDING_IP=203.0.113.21\n", shell)
         self.assertIn("EGRESS_IP=198.51.100.14\n", shell)
@@ -168,6 +182,16 @@ class GuestTests(unittest.TestCase):
         self.assertEqual(ctx["profile_path"].stat().st_mode & 0o777, 0o600)
         self.assertNotIn("fixture-value", shell + ctx["source"].read_text())
         self.assertIn("writable: false", ctx["source"].read_text())
+        self.assertNotIn("ORCA", shell)
+        self.assertNotIn("guestPort:", ctx["source"].read_text())
+        self.assertNotIn("orca", guest._apps_script(ctx).lower())
+        self.assertNotIn("fonts-noto-cjk", guest._apps_script(ctx))
+        self.assertIn("fonts-liberation", guest._apps_script(ctx))
+        self.assertIn("loginctl enable-linger reviewer", guest._apps_script(ctx))
+        legacy = guest._yaml(dict(ctx, ports=dict(ctx["ports"], ORCA_PORT=23456)))
+        self.assertEqual(legacy, ctx["source"].read_bytes().replace(
+            b'portForwards:\n', b'portForwards:\n  - guestIP: "127.0.0.1"\n    guestPort: 23456\n'
+            b'    hostIP: "127.0.0.1"\n    hostPort: 23456\n    proto: tcp\n'))
         self.assertEqual([call.kwargs["diff"] for call in deploy.mock_calls], [True, False, True])
         self.assertEqual(ctl.call_args.args[1], ["vm-start"])
         for file in [*guest.control_paths(ctx), ctx["state_dir"] / "env.sh", ctx["wrapper"],
@@ -193,7 +217,8 @@ class GuestTests(unittest.TestCase):
         self.assertEqual(guest.preview(automatic, 7897), existing)
         retry = guest.prepare(automatic, 7897, expected_preview=existing)
         self.assertEqual(retry["mounts"], [str(project)])
-        guest.create(retry)
+        guest.create(retry, updates.append)
+        self.assertIn("已复用原 VM 和磁盘", updates[-1])
         self.assertIn("controls", json.loads(ctx["marker"].read_bytes()))
         self.assertNotIn("pending_controls", json.loads(ctx["marker"].read_bytes()))
         self.assertEqual(calls.count("create"), 1)
@@ -206,6 +231,34 @@ class GuestTests(unittest.TestCase):
         changed = {**cfg, "landing": dict(cfg["landing"], password="new-" + FIXTURE_VALUE)}
         self.assertTrue(guest.preview(changed, 7897)["requires_maintenance"])
         self.assertNotIn("fixture-value", ctx["marker"].read_text())
+        # Rebinding an existing, non-default instance must never create or remount a VM.
+        for client, binding in (("party", "b"*64), ("party", "c"*64), ("flclash", "d"*64)):
+            rebound = dict(automatic, rebind=True, client=client, source_digest=binding, _first_hop_sha256=binding)
+            rebound.pop("subscription")
+            self.assertTrue(guest.preview(rebound, 7897)["requires_maintenance"])
+            with self.assertRaises(ActionRequired):
+                guest.prepare(rebound, 7897)
+            rebound["maintenance"] = True
+            updated = guest.prepare(rebound, 7897, expected_preview=dict(existing, requires_maintenance=True))
+            self.assertEqual(updated["mounts"], [str(project)])
+            ctl.reset_mock()
+            outcomes = iter([1, 0, 0])
+            guest.create(updated)
+            self.assertEqual([call.args[1] for call in ctl.call_args_list], [["tunnel-stop"], ["vm-start"]])
+            self.assertIn(f"FIRST_HOP_SHA256={binding}\n", (ctx["state_dir"] / "env.sh").read_text())
+            self.assertEqual((ctx["instance"] / "disk").read_bytes(), b"old disk")
+            self.assertEqual(calls.count("create"), 1)
+        with self.assertRaisesRegex(GuestError, "原 VM"):
+            guest.preview(dict(rebound, env="missing-vm"), 7897)
+        owner = json.loads(ctx["marker"].read_bytes())
+        # Old receipts must still validate the original source and live disk, including the extra port.
+        owner["ports"]["ORCA_PORT"] = 23456
+        owner["yaml_sha256"] = owner["live_yaml_sha256"] = guest.assets.digest(legacy)
+        guest._save_owner(ctx, owner)
+        ctx["source"].write_bytes(legacy)
+        (ctx["instance"] / "lima.yaml").write_bytes(legacy)
+        self.assertEqual(guest.preview(cfg, 7897)["ports"], plan["ports"])
+        self.assertIn(23456, guest.reserved_ports())
         (ctx["instance"] / "lima.yaml").write_bytes(b"changed")
         with self.assertRaisesRegex(GuestError, "差异"):
             guest.preview(cfg, 7897)
@@ -371,6 +424,50 @@ class GuestTests(unittest.TestCase):
             guest._browser_session(ctx)
         self.assertIn(f"http://127.0.0.1:{port}/vnc.html", ssh.call_args.args[1])
 
+    def test_app_milestones_distinguish_dependency_and_cli_reuse_without_raw_output(self):
+        ctx = dict(env={}, assets={}, guest_uid=1000, instance=self.home, name="demo")
+        for packages, cli, expected in (
+                (b"packages mozilla sources dependencies configured service",
+                 b"manifest signature signed existing downloaded install installed",
+                 ("索引已更新", "下载完成", "已首次安装")),
+                (b"packages present service", b"manifest signature signed existing reused",
+                 ("跳过软件源更新", "复用原程序"))):
+            streams = iter((packages, cli))
+            updates = []
+
+            def install(args, script, env, notify):
+                for event in next(streams).split():
+                    notify(event)
+                    notify(FIXTURE_VALUE.encode())
+                return 0
+
+            with patch.object(guest, "verify_egress"), patch.object(guest, "_browser_script", return_value=""), \
+                    patch.object(guest, "_put"), patch.object(guest.assets, "run_install", side_effect=install):
+                guest.apps(ctx, updates.append)
+            for detail in (*expected, "GPG 签名通过", "Firefox", "noVNC", "Git"):
+                self.assertIn(detail, updates[-1])
+            self.assertNotIn(FIXTURE_VALUE, str(updates))
+            self.assertNotIn("正在", updates[-1])
+
+    def test_verify_reports_only_plain_cli_version_after_checks(self):
+        ctx = {"name": "demo", "state_dir": self.home}
+        with patch.object(guest, "_deploy", return_value=0), patch.object(guest, "verify_egress"), \
+                patch.object(guest, "_ssh") as ssh, patch.object(guest, "_browser_session"), \
+                patch.object(guest, "_ctl"), patch.object(guest, "diagnostics", return_value="ready"):
+            for output in (b"2.1.331", b"2.1.333", b"", b"2.1.332-dev", b"2.1.332\n" + FIXTURE_VALUE.encode()):
+                ssh.return_value.stdout = output
+                with self.assertRaisesRegex(GuestError, "2.1.332"):
+                    guest.verify(ctx)
+            for output in (b"2.1.332 (Claude Code)\n", b"2.1.332"):
+                updates = []
+                ssh.return_value.stdout = output
+                result = guest.verify(ctx, updates.append)
+                self.assertEqual(result.get("deployed_version"), "2.1.332")
+                self.assertEqual(result["login"], "unverified")
+                self.assertNotIn(FIXTURE_VALUE, str((updates, result)))
+                for detail in ("命令试运行通过", "会话检查通过", "出口 · 检查通过"):
+                    self.assertIn(detail, updates[-1])
+
     def test_install_progress_stream_is_live_bounded_and_redacted(self):
         ctx = dict(env=os.environ.copy(), assets={}, guest_uid=1000, instance=self.home, name="demo")
         receipt = self.home / "receipt"
@@ -392,129 +489,222 @@ print("verify",flush=True)
 print("install",flush=True)
 """
         with patch.object(guest,"_ssh_args",return_value=[sys.executable,"-c",script]):
-            guest._install_app(ctx,"orca",report)
+            guest._install_app(ctx,"claude",report)
         self.assertNotIn(FIXTURE_VALUE,str(updates))
         self.assertEqual(sum("128,348,160" in text for text in updates),1)
         self.assertIn("SHA-256",updates[-2])
         self.assertIn("安装",updates[-1])
-        for code, reason in ((80,"下载"),(81,"SHA-256"),(82,"停滞"),(1,"安装"),(255,"SSH")):
+        for code, reason in ((80,"下载"),(81,"SHA-256"),(82,"停滞"),(1,"安装"),(255,"SSH"),
+                             (84,"2.1.332"),(85,"签名"),(86,"权限"),(87,"离线包"),(88,"ARM64")):
             with patch.object(guest.assets,"run_install",return_value=code), self.assertRaisesRegex(GuestError,reason):
                 guest._install_app(ctx,"claude",report)
         with self.assertRaisesRegex(GuestError,"超时"):
             guest.assets.run_install(["/bin/sleep","5"],b"",ctx["env"],report,timeout=0.1)
 
-    def test_interrupted_claude_and_orca_downloads_retry_and_publish_verified_file(self):
-        curl_bin = self.root / "bin"
-        curl_bin.mkdir()
+
+class ClaudeInstallerTests(unittest.TestCase):
+    cli = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00"
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name).resolve()
+        self.target = self.root / "usr/local/bin/claude"
+        self.target.parent.mkdir(parents=True)
+        self.cache = self.root / "claude"
+        self.requests = self.root / "requests"
+        self.requests.touch()
+        # No host curl, GPG or credentials are reachable through this PATH.
+        tools = self.root / "tools"
+        tools.mkdir()
+        self.env = {"PATH": str(tools), "HOME": str(self.root)}
+        (tools / "python3").symlink_to(sys.executable)
         def tool(name, body):
-            file = curl_bin / name
+            file = tools / name
             file.write_text(f"#!{sys.executable}\n" + body)
             file.chmod(0o700)
-        tool("curl", """import os, sys
+        tool("curl", r"""import os, sys
 from pathlib import Path
-calls = Path(os.environ["CURL_CALLS"])
-count = int(calls.read_text()) if calls.exists() else 0
-calls.write_text(str(count + 1))
-output = Path(sys.argv[sys.argv.index("-o") + 1])
-package = Path(os.environ["FIXTURE_DOWNLOAD"]).read_bytes()
-assert "--speed-limit" in sys.argv and "--speed-time" in sys.argv
+url = sys.argv[-1]
+assert url.startswith("https://downloads.claude.ai/")
 assert "--insecure" not in sys.argv and "-k" not in sys.argv
+assert "--max-time" in sys.argv and "--max-filesize" in sys.argv
+assert sys.argv[sys.argv.index("--proto") + 1] == "=https"
 assert sys.argv[sys.argv.index("--proto-redir") + 1] == "=https"
-resume = "--continue-at" in sys.argv
-if os.environ.get("BAD_SHA"):
-    output.write_bytes(b"invalid")
+output = Path(sys.argv[sys.argv.index("-o") + 1])
+path = url.split(".ai/")[1]
+with open("requests", "a") as log:
+    print(path, file=log)
+if not path.endswith("/claude"):
+    output.write_bytes(Path(path).read_bytes())
     sys.exit(0)
-if count < 3:
-    assert resume == bool(count)
+assert "--speed-limit" in sys.argv and "--speed-time" in sys.argv
+package = Path(path).read_bytes()
+if os.environ.get("CORRUPT"):
+    output.write_bytes(b"bad bytes")
+elif os.environ.get("INTERRUPT"):
     output.write_bytes(package[:9])
     sys.exit(28)
-if count == 3:
-    assert resume and output.read_bytes() == package[:9]
+elif "--continue-at" in sys.argv:
+    assert output.read_bytes() == package[:9]
     if os.environ.get("REFUSE_RANGE"):
         sys.exit(33)
     with output.open("ab") as handle:
         handle.write(package[9:])
 else:
-    assert not resume
     output.write_bytes(package)
 """)
-        tool("sha256sum", """import hashlib, sys
+        tool("gpg", """import os, sys
 from pathlib import Path
-expected, filename = sys.stdin.read().split(maxsplit=1)
-file = Path(filename.rstrip("\\n"))
-sys.exit(0 if file.is_file() and hashlib.sha256(file.read_bytes()).hexdigest() == expected else 1)
+assert "--no-options" in sys.argv and "--batch" in sys.argv
+home = Path(sys.argv[sys.argv.index("--homedir") + 1])
+assert home.parent == Path.cwd() and not home.stat().st_mode & 0o077
+if "--dearmor" in sys.argv:
+    assert Path(sys.argv[-1]).read_bytes() == b"test key"
+    Path(sys.argv[sys.argv.index("--output") + 1]).write_bytes(b"ring")
+    sys.exit(0)
+assert "--no-default-keyring" in sys.argv and "--no-auto-key-retrieve" in sys.argv
+assert Path(sys.argv[sys.argv.index("--keyring") + 1]).read_bytes() == b"ring"
+assert "--verify" in sys.argv and Path(sys.argv[-1]).name == "manifest.json"
+assert Path(sys.argv[-2]).read_bytes() == b"test signature"
+primary = os.environ.get("PRIMARY", "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE")
+print("[GNUPG:] VALIDSIG", "A"*40, "2026-01-02 1767312000 0 4 0 22 8 00", primary)
+if os.environ.get("EXPIRED"):
+    print("[GNUPG:] EXPKEYSIG expired")
+sys.exit(2 if os.environ.get("BAD_SIG") else 0)
 """)
-        tool("mv", """import os, sys
-args = [arg for arg in sys.argv[1:] if arg not in ("-T", "-f")]
-os.rename(*args)
-""")
+        self.releases = self.root / "claude-code-releases"
+        (self.root / "keys").mkdir()
+        (self.root / "keys/claude-code.asc").write_bytes(b"test key")
+        self.release(self.cli)
 
-        template = (guest.TEMPLATES / "guest/managed/apps-install.sh.tmpl").read_text()
-        for app, cache_name in (("claude", "claude"), ("orca", "orca.tar.gz")):
-            with self.subTest(app=app):
-                incoming = self.root / app
-                incoming.mkdir()
-                package = self.root / f"{app}-fixture"
-                cli = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00"
-                if app == "claude":
-                    package.write_bytes(cli)
-                else:
-                    with tarfile.open(package, "w:gz") as archive:
-                        for name, body, mode in (("bin/orca-ide", cli, 0o755), ("VERSION", b"fixture", 0o644)):
-                            entry = tarfile.TarInfo(f"server/{name}")
-                            entry.size, entry.mode = len(body), mode
-                            archive.addfile(entry, io.BytesIO(body))
-                digest = guest.assets.digest(package.read_bytes())
-                target = self.root / "installed-cli" if app == "claude" else self.root / "opt" / digest / "bin/orca-ide"
-                script = (template.replace("__INCOMING__", shlex.quote(str(incoming)))
-                          .replace("/usr/local/bin/claude", str(self.root / "installed-cli"))
-                          .replace("/opt/asvm-orca", str(self.root / "opt"))
-                          .replace("  rm -f orca.tar.gz\n", "  rm -f orca.tar.gz\n  return 0\n")
-                          .replace(f"__{app.upper()}_URL__", "https://fixture.invalid/package")
-                          .replace(f"__{app.upper()}_SHA__", digest))
-                calls = self.root / f"{app}-calls"
-                env = {**os.environ, "PATH": f"{curl_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
-                       "CURL_CALLS": str(calls), "FIXTURE_DOWNLOAD": str(package)}
-                cache = incoming / cache_name
-                cache.write_bytes(b"truncated previous cache")
-                command = ["/bin/sh", "-s", "--", app]
-                first = subprocess.run(command, input=script, text=True, capture_output=True, env=env)
-                self.assertEqual(first.returncode, 82, first.stderr)
-                self.assertIn("download 3 9", first.stdout)
-                self.assertFalse(target.exists())
-                self.assertEqual(cache.read_bytes(), b"truncated previous cache")
-                self.assertEqual((incoming / ("." + cache_name + "." + digest + ".part")).read_bytes(), package.read_bytes()[:9])
-                if app == "orca":
-                    env["REFUSE_RANGE"] = "1"
-                second = subprocess.run(command, input=script, text=True, capture_output=True, env=env)
-                self.assertEqual(second.returncode, 0, second.stderr)
-                self.assertEqual(target.read_bytes(), cli)
-                before = target.stat()
-                rerun = subprocess.run(command, input=script, text=True, capture_output=True, env=env)
-                self.assertEqual(rerun.returncode, 0, rerun.stderr)
-                self.assertEqual(target.stat().st_ino, before.st_ino)
-                self.assertEqual(calls.read_text(), "5" if app == "orca" else "4")
-                self.assertFalse(any(incoming.glob("*.part")))
-                if app == "claude":
-                    target.unlink()
-                    failed = subprocess.run(command, input=script, text=True, capture_output=True, env=dict(env, BAD_SHA="1"))
-                    self.assertEqual(failed.returncode, 81, failed.stderr)
-                    self.assertFalse(target.exists())
-                    self.assertFalse(cache.exists())
-                    partial = incoming / ("." + cache_name + "." + digest + ".part")
-                    partial.unlink()
-                    partial.symlink_to(package)
-                    blocked = subprocess.run(command, input=script, text=True, capture_output=True, env=env)
-                    self.assertEqual(blocked.returncode, 83)
-                    self.assertEqual(package.read_bytes(), cli)
-                    partial.unlink()
-                    offline = script.replace("https://fixture.invalid/package", "")
-                    cache.write_bytes(b"bad")
-                    self.assertEqual(subprocess.run(command, input=offline, text=True, capture_output=True, env=env).returncode, 81)
-                    cache.write_bytes(cli)
-                    self.assertEqual(subprocess.run(command, input=offline, text=True, capture_output=True, env=env).returncode, 0)
-                    self.assertEqual(target.read_bytes(),cli)
-                    self.assertEqual(calls.read_text(), "7")
+    def release(self, binary, *, manifest_version=None):
+        version = guest.assets.CLAUDE_VERSION
+        self.pin = guest.assets.digest(binary)
+        directory = self.releases / version
+        (directory / "linux-arm64").mkdir(parents=True, exist_ok=True)
+        (directory / "linux-arm64/claude").write_bytes(binary)
+        manifest = {"version": manifest_version or version,
+                    "platforms": {"linux-arm64": {"checksum": guest.assets.digest(binary)}}}
+        (directory / "manifest.json").write_text(json.dumps(manifest))
+        (directory / "manifest.json.sig").write_bytes(b"test signature")
+
+    def install(self, code=0, *, offline=None, **env):
+        assets = {} if offline is None else {"claude": (self.cache, guest.assets.digest(offline))}
+        with patch.object(guest, "INCOMING", str(self.root)), patch.object(guest.assets, "CLAUDE_SHA256", self.pin):
+            script = guest._apps_script({"guest_uid": 1000, "assets": assets})
+        script = script.replace("/usr/local/bin/claude", str(self.target))
+        self.requests.write_text("")
+        result = subprocess.run(["/bin/sh", "-s", "--", "claude"], input=script, text=True, timeout=30,
+                                capture_output=True, env={**self.env, **env})
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.events = result.stdout.splitlines()
+        self.assertFalse(list(self.target.parent.glob(".claude-*")))
+        calls = self.requests.read_text().splitlines()
+        self.assertNotIn("claude-code-releases/latest", calls)
+        if calls:
+            self.assertIn("claude-code-releases/2.1.332/manifest.json", calls)
+        if offline is not None:
+            self.assertFalse(calls)
+        return sum(path.endswith("/claude") for path in calls)
+
+    def test_install_reuse_and_replace_even_after_manual_update(self):
+        self.assertEqual(self.install(), 1)
+        self.assertEqual(self.events[:4], ["manifest", "signature", "signed", "existing"])
+        self.assertEqual(self.events[-4:], ["verify", "downloaded", "install", "installed"])
+        self.assertEqual(self.target.read_bytes(), self.cli)
+        before = self.target.stat()
+        self.assertEqual(before.st_mode & 0o777, 0o755)
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(self.events[-1], "reused")
+        self.assertEqual(self.target.stat().st_ino, before.st_ino)
+        for version in ("1.2.4", "1.2.5"):
+            binary = self.cli + version.encode()
+            self.release(binary)
+            self.assertEqual(self.install(), 1)
+            self.assertEqual(self.events[-1], "replaced")
+            self.assertEqual(self.target.read_bytes(), binary)
+        self.target.write_bytes(b"#!/bin/sh\n: > executed\n")
+        self.assertEqual(self.install(), 1)
+        self.assertFalse((self.root / "executed").exists())
+        self.assertEqual(self.target.read_bytes(), binary)
+
+    def test_bad_release_or_download_keeps_installed_file(self):
+        self.install()
+        before = self.target.stat()
+        self.release(self.cli + b"new")
+        for code, env in [(85, dict(BAD_SIG="1")), (85, dict(PRIMARY="B"*40)), (85, dict(EXPIRED="1")),
+                          (81, dict(CORRUPT="1"))]:
+            with self.subTest(env=env):
+                self.assertEqual(self.install(code, **env), 3 if code == 81 else 0)
+                if code == 85:
+                    self.assertEqual(self.events, ["manifest", "signature"])
+        self.release(b"not an ARM64 binary")
+        self.install(88)
+        self.release(self.cli, manifest_version="2.1.333")
+        self.assertEqual(self.install(84), 0)
+        self.release(self.cli + b"wrong signed package")
+        self.pin = guest.assets.digest(self.cli)
+        self.assertEqual(self.install(84), 0)
+        self.assertEqual(self.target.stat().st_ino, before.st_ino)
+        self.assertEqual(self.target.read_bytes(), self.cli)
+
+    def test_interrupted_upgrade_resumes_and_restarts_on_range_refusal(self):
+        self.install()
+        for version, refuse in (("1.2.4", False), ("1.2.5", True)):
+            old = self.target.read_bytes()
+            binary = self.cli + version.encode()
+            self.release(binary)
+            self.cache.write_bytes(b"truncated previous cache")
+            partial = self.root / (".claude." + guest.assets.digest(binary) + ".part")
+            partial.symlink_to(self.target)
+            self.install(83)
+            partial.unlink()
+            self.assertEqual(self.install(82, INTERRUPT="1"), 3)
+            self.assertEqual(self.target.read_bytes(), old)
+            self.assertEqual(self.cache.read_bytes(), b"truncated previous cache")
+            self.assertEqual(partial.read_bytes(), binary[:9])
+            self.assertEqual(self.install(REFUSE_RANGE="1" if refuse else ""), 2 if refuse else 1)
+            self.assertTrue(any(event.startswith("resume ") for event in self.events))
+            self.assertEqual(self.target.read_bytes(), binary)
+            self.assertFalse(partial.exists())
+
+    def test_unsafe_destinations_blocked_before_download(self):
+        self.target.symlink_to(self.root / "missing")
+        self.install(86)
+        self.assertTrue(self.target.is_symlink())
+        self.target.unlink()
+        self.target.write_bytes(self.cli)
+        self.target.chmod(0o777)
+        self.install(86)
+        self.target.chmod(0o755)
+        os.link(self.target, self.root / "other")
+        self.install(86)
+        self.target.unlink()
+        self.target.mkdir()
+        self.install(86)
+        self.target.rmdir()
+        self.target.parent.chmod(0o777)
+        self.install(86)
+        self.target.parent.rmdir()
+        self.target.parent.symlink_to(self.root)
+        self.install(86)
+        self.assertFalse(self.requests.read_text())
+
+    def test_offline_only_accepts_specified_digest_and_never_overwrites_conflict(self):
+        self.cache.write_bytes(b"bad")
+        self.install(81, offline=self.cli)
+        self.cache.write_bytes(self.cli)
+        self.install(offline=self.cli)
+        self.assertEqual(self.events, ["existing", "offline", "install", "installed"])
+        before = self.target.stat()
+        self.install(offline=self.cli)
+        other = self.cli + b"new"
+        self.cache.write_bytes(other)
+        self.pin = guest.assets.digest(other)
+        self.install(87, offline=other)
+        self.assertEqual(self.target.stat().st_ino, before.st_ino)
+        self.assertEqual(self.target.read_bytes(), self.cli)
 
 
 if __name__ == "__main__":

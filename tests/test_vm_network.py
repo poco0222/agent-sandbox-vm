@@ -682,7 +682,7 @@ class VMNetworkTest(unittest.TestCase):
         script_path = self.home / 'ctl-fixture.sh'
         script_path.write_text(script)
         env = ('ENV_NAME=fixture\nLIMA_BIN=/bin/false\nLIMA_HOME=/unused\nLIMA_INSTANCE=fixture\n'
-               'SSH_HOST=fixture\nORCA_ENV=fixture\nGUEST_USER=fixture\nGUEST_UID=1000\n'
+               'SSH_HOST=fixture\nGUEST_USER=fixture\nGUEST_UID=1000\n'
                'HOST_PROXY_PORT=7890\nVM_TUNNEL_PORT=7080\nEGRESS_IP=198.51.100.92\nEGRESS_TZ=UTC\n')
         env_path = self.home / 'env.sh'
         base_env = {line.split('=', 1)[0]: line.split('=', 1)[1] for line in env.splitlines()}

@@ -27,10 +27,10 @@ if [ ! -f "$env_file" ]; then
   printf 'Missing required environment config: %s\n' "$env_file" >&2
   exit 1
 fi
-unset LANDING_IP FIRST_HOP_SHA256 ASVM_UDP_GROUP
+unset LANDING_IP FIRST_HOP_SHA256 ASVM_UDP_GROUP ASVM_CLIENT LANDING_PORT
 case "$ready_stage" in
   config)
-    unset ENV_NAME LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST ORCA_ENV GUEST_USER GUEST_UID \
+    unset ENV_NAME LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST GUEST_USER GUEST_UID \
           HOST_PROXY_PORT VM_TUNNEL_PORT EGRESS_IP EGRESS_TZ
     . "$env_file" >&2
     ;;
@@ -47,7 +47,6 @@ case "${1:-}" in
   vm-stop|tunnel-stop) ;;
   *)
     : "${SSH_HOST:?SSH_HOST required in $env_file}"
-    : "${ORCA_ENV:?ORCA_ENV required in $env_file}"
     : "${GUEST_USER:?GUEST_USER required in $env_file}"
     : "${GUEST_UID:?GUEST_UID required in $env_file}"
     : "${HOST_PROXY_PORT:?HOST_PROXY_PORT required in $env_file}"
@@ -64,13 +63,12 @@ lima="$LIMA_BIN"
 lima_home="$LIMA_HOME"
 lima_instance="$LIMA_INSTANCE"
 ssh_host="${SSH_HOST:-}"
-orca_env="${ORCA_ENV:-}"
 guest_user="${GUEST_USER:-}"
 guest_uid="${GUEST_UID:-}"
 host_proxy_port="${HOST_PROXY_PORT:-}"
 vm_tunnel_port="${VM_TUNNEL_PORT:-}"
 vds_ip="${LANDING_IP:-${EGRESS_IP:-}}"
-export FIRST_HOP_SHA256 ASVM_UDP_GROUP HOST_PROXY_PORT
+export FIRST_HOP_SHA256 ASVM_UDP_GROUP HOST_PROXY_PORT ASVM_CLIENT LANDING_IP LANDING_PORT
 egress_tz="${EGRESS_TZ:-}"
 
 label="local.$env_name.proxy-tunnel"
@@ -80,7 +78,6 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 vm_plist="$HOME/Library/LaunchAgents/$vm_label.plist"
 browser_script="$script_dir/open-claude-browser.sh"
 tunnel_flag="$state_dir/.tunnel-enabled"
-orca_cli="${ORCA_CLI_COMMAND:-/Applications/Orca.app/Contents/Resources/bin/orca}"
 ssh_config="$lima_home/$lima_instance/ssh.config"
 
 vm_state() {
@@ -146,7 +143,14 @@ tunnel_stop() {
   return "$trc"
 }
 
+client_probe() {
+  if [ "${ASVM_CLIENT+x}" ]; then
+    /usr/bin/python3 -I "$script_dir/status-panel.py" --client probe
+  fi
+}
+
 tunnel_start() {
+  client_probe
   (umask 077 && : >"$tunnel_flag")
   if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
     launchctl bootstrap "$domain" "$plist"
@@ -155,6 +159,66 @@ tunnel_start() {
     launchctl kickstart "$domain/$label" >/dev/null 2>&1 || true
   fi
 }
+
+# Shared by passive checks and interactive execution. Embedded in a single-quoted SSH argument.
+claude_guard='import hashlib, os, stat
+from collections import deque
+from pathlib import Path
+
+def executable_candidate(candidate):
+    # Resolve links one component at a time so even an alias cannot enter Claude config.
+    resolved = Path("/")
+    parts = deque(candidate.parts[1:])
+    links = 0
+    while parts:
+        part = parts.popleft()
+        if part == "..":
+            resolved = resolved.parent
+            continue
+        if (part.lower() in {".claude", ".claude.json", ".credentials.json"}
+                or (resolved.name == ".config" and part.lower() == "claude")):
+            raise PermissionError
+        path = resolved / part
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            links += 1
+            if links > 40:
+                return None
+            target = path.readlink()
+            if target.is_absolute():
+                resolved = Path("/")
+                target_parts = target.parts[1:]
+            else:
+                target_parts = target.parts
+            parts.extendleft(reversed(target_parts))
+        elif not parts:
+            return path if stat.S_ISREG(mode) and os.access(path, os.X_OK) else None
+        elif not stat.S_ISDIR(mode):
+            return None
+        else:
+            resolved = path
+    return None
+
+def verified_cli(guest_user):
+    for directory in f"/usr/local/bin:/home/{guest_user}/.local/bin".split(os.pathsep):
+        try:
+            path = executable_candidate(Path(directory) / "claude")
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not path:
+            continue
+        # Only the first executable counts. Launch the same open file on Linux.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as binary:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            digest = hashlib.sha256()
+            for block in iter(lambda: binary.read(1024 * 1024), b""):
+                digest.update(block)
+            if digest.hexdigest() != "50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0":
+                return None
+            return str(path), os.dup(fd)
+    return None'
 
 vm_services_status() {
   safe_egress_tz=$(printf '%s' "$egress_tz" | tr -cd 'A-Za-z0-9_+/-')
@@ -188,33 +252,6 @@ vm_services_status() {
       [ "$state" = active ] || rc=1
       service_state "$unit" "$state"
     done
-    state=$(sudo -n -u "$guest_user" -H -- env "XDG_RUNTIME_DIR=/run/user/$guest_uid" systemctl --user show -p ActiveState --value orca-serve.service) || state=unavailable
-    [ "$state" = active ] || rc=1
-    service_state orca-serve.service "$state"
-    sudo -n -u "$guest_user" -H -- /usr/bin/python3 -I - "$guest_user" "$format" <<'\''ORCA_PY'\'' || rc=1
-import json, sqlite3, sys
-guest_user, output = sys.argv[1:]
-
-def report(state, value, text):
-    print(f"check\torca_usage\t{state}\t{value}\t" if output == "records" else text)
-
-try:
-    conn = sqlite3.connect(f"file:/home/{guest_user}/.config/orca/profiles/local-default/profile-state.db?mode=ro", uri=True)
-    row = conn.execute("SELECT payload FROM profile_state_documents WHERE domain=?", ("settings",)).fetchone()
-    conn.close()
-    if not row:
-        report("fail", "missing", "  orca claudeOAuthUsageEnabled: missing [FAIL]")
-        sys.exit(1)
-    val = json.loads(row[0]).get("claudeOAuthUsageEnabled")
-    if val is False:
-        report("pass", "disabled", "  orca claudeOAuthUsageEnabled: false (verified)")
-        sys.exit(0)
-    report("fail", "unexpected", f"  orca claudeOAuthUsageEnabled: {val!r} [FAIL: expected false]")
-    sys.exit(1)
-except Exception as err:
-    report("unknown", "unavailable", f"  orca claudeOAuthUsageEnabled: unavailable ({err})")
-    sys.exit(1)
-ORCA_PY
     /usr/bin/python3 -I - "$vm_tunnel_port" "$format" <<'\''PY'\'' || rc=1
 import pwd
 import re
@@ -353,15 +390,12 @@ def same_zone(a, b):
     return bool(a and b and (a == b or zone_canon(a) == zone_canon(b)))
 
 REVIEWER_PY = r"""
-import json, locale, os, re, shlex, subprocess, sys
-import stat
-from collections import deque
+import json, locale, os, re, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 now_ts = float(sys.argv[1])
 guest_user = sys.argv[2]
-ready = sys.argv[3:] == ["guest"]
 now_dt = datetime.fromtimestamp(now_ts, timezone.utc)
 
 out = {
@@ -434,56 +468,19 @@ watch_proxy = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_pr
 watch_all = {"ANTHROPIC_BASE_URL", *watch_proxy}
 found_names = set(os.environ.keys()) & watch_all
 
-def executable_candidate(candidate):
-    # Resolve links one component at a time so even an alias cannot enter Claude config.
-    resolved = Path("/")
-    parts = deque(candidate.parts[1:])
-    links = 0
-    while parts:
-        part = parts.popleft()
-        if part == "..":
-            resolved = resolved.parent
-            continue
-        if (part.lower() in {".claude", ".claude.json", ".credentials.json"}
-                or (resolved.name == ".config" and part.lower() == "claude")):
-            raise PermissionError
-        path = resolved / part
-        mode = path.lstat().st_mode
-        if stat.S_ISLNK(mode):
-            links += 1
-            if links > 40:
-                return False
-            target = path.readlink()
-            if target.is_absolute():
-                resolved = Path("/")
-                target_parts = target.parts[1:]
-            else:
-                target_parts = target.parts
-            parts.extendleft(reversed(target_parts))
-        elif not parts:
-            return stat.S_ISREG(mode) and os.access(path, os.X_OK)
-        elif not stat.S_ISDIR(mode):
-            return False
-        else:
-            resolved = path
-    return False
+'"$claude_guard"'
 
-def claude_binary_status(runtime_path):
-    for directory in runtime_path.split(os.pathsep):
-        candidate = Path(directory) / "claude"
-        if not candidate.is_absolute():
-            return "unknown"
-        try:
-            if executable_candidate(candidate):
-                return "pass"
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:
-            return "unknown"
-    return "fail"
+def claude_binary_status():
+    try:
+        cli = verified_cli(guest_user)
+        if not cli:
+            return "fail"
+        os.close(cli[1])
+        return "pass"
+    except OSError:
+        return "unknown"
 
 systemd_env = {**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
-runtime_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 try:
     p1 = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True, timeout=5, env=systemd_env)
     if p1.returncode != 0:
@@ -495,39 +492,12 @@ try:
                 k = k.strip()
                 if k in watch_all:
                     found_names.add(k)
-                elif ready and k == "PATH":
-                    values = shlex.split(v)
-                    if len(values) != 1:
-                        raise ValueError
-                    runtime_path = values[0]
-except Exception:
-    out["env_query_ok"] = False
-
-try:
-    p2 = subprocess.run(
-        ["systemctl", "--user", "show", "-p", "Environment", "--value", "orca-serve.service"],
-        capture_output=True, text=True, timeout=5, env=systemd_env,
-    )
-    if p2.returncode != 0:
-        out["env_query_ok"] = False
-    else:
-        raw = p2.stdout.strip()
-        if raw:
-            for tok in shlex.split(raw):
-                if "=" in tok:
-                    k, v = tok.split("=", 1)
-                    k = k.strip()
-                    if k in watch_all:
-                        found_names.add(k)
-                    elif ready and k == "PATH":
-                        runtime_path = v
 except Exception:
     out["env_query_ok"] = False
 
 out["anthropic_base_url_present"] = "ANTHROPIC_BASE_URL" in found_names
 out["proxy_vars_present"] = sorted(n for n in found_names if n in watch_proxy)
-if ready:
-    out["claude_binary"] = claude_binary_status(runtime_path) if out["env_query_ok"] else "unknown"
+out["claude_binary"] = claude_binary_status() if out["env_query_ok"] else "unknown"
 print("REVIEWER_JSON:" + json.dumps(out, separators=(",", ":")))
 """
 
@@ -820,8 +790,8 @@ except OSError:
 
 emit("guest_mounts", {"readable": mounts_readable, "mounts": guest_mounts})
 
+emit("claude_binary", {"status": rev.get("claude_binary", "unknown") if rev_ok else "unknown"})
 if ready:
-    emit("claude_binary", {"status": rev.get("claude_binary", "unknown") if rev_ok else "unknown"})
     sys.exit(0)
 
 # 8. guest_fonts (fc-list : family, always info or unknown)
@@ -861,6 +831,16 @@ ISOLATION_PY
     fi
     exit "$rc"
   '
+}
+
+first_hop_status() {
+  if [ "${ASVM_CLIENT+x}" ]; then
+    action=status
+    [ "$status_format" != records ] || action=records
+    /usr/bin/python3 -I "$script_dir/status-panel.py" --client "$action"
+    return $?
+  fi
+  clash_first_hop_status
 }
 
 clash_first_hop_status() {
@@ -1316,47 +1296,6 @@ sys.exit(0 if ok else 1)
 PY
 }
 
-orca_status() {
-  /usr/bin/python3 -I -c '
-import json
-import subprocess
-import sys
-
-format, command, environment = sys.argv[1:]
-try:
-    result = subprocess.run([command, "status", "--environment", environment, "--json"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            timeout=5 if format == "records" else None)
-    response = json.loads(result.stdout)
-    error = response.get("error") if isinstance(response, dict) else None
-    missing = (f"Unknown Orca server in --environment {environment}: "
-               f"no paired Orca server is named or has id {environment}.")
-    if (result.returncode > 0 and isinstance(error, dict) and response.get("ok") is False
-            and response.get("result") is None and error.get("code") == "invalid_argument"
-            and error.get("message") == missing):
-        print("check\torca\tfail\tunpaired\t" if format == "records" else "unpaired")
-        sys.exit(1)
-    runtime = response["result"]["runtime"]
-    state = runtime["state"]
-    connection = runtime["connectionState"]
-    healthy = (result.returncode == 0 and response["ok"] is True and runtime["reachable"] is True
-               and (state, connection) == ("ready", "connected"))
-except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
-    state = connection = "unavailable"
-    healthy = False
-if format == "records":
-    if not all(isinstance(value, str) and value.isascii() and value.replace("-", "").replace("_", "").isalpha()
-               for value in (state, connection)):
-        state = connection = "unavailable"
-        healthy = False
-    verdict = "pass" if healthy else "unknown" if state == "unavailable" else "fail"
-    print(f"check\torca\t{verdict}\t{state} / {connection}\t")
-else:
-    print(f"{state} / {connection}")
-sys.exit(0 if healthy else 1)
-' "$status_format" "$orca_cli" "$orca_env"
-}
-
 status_line() {
   if [ "$status_format" = records ]; then
     status_record "$1" "$2" "$3"
@@ -1379,9 +1318,9 @@ vm_status() {
 
 host_proxy_status() {
   if /usr/bin/nc -z -G 2 -w 2 127.0.0.1 "$host_proxy_port" >/dev/null 2>&1; then
-    status_line host_proxy pass reachable "Host Clash upstream (127.0.0.1:$host_proxy_port): reachable"
+    status_line host_proxy pass reachable "Host proxy upstream (127.0.0.1:$host_proxy_port): reachable"
   else
-    status_line host_proxy fail unreachable "Host Clash upstream (127.0.0.1:$host_proxy_port): unreachable"
+    status_line host_proxy fail unreachable "Host proxy upstream (127.0.0.1:$host_proxy_port): unreachable"
     return 1
   fi
 }
@@ -1414,8 +1353,8 @@ status_snapshot() {
     fi
     if [ "$status_format" = records ]; then
       vm_services_status | awk -F '\t' '
-        $1 == "check" && ($2 ~ /^(nftables|systemd-networkd|mihomo|orca-serve)\.service$/ || $2 ~ /^(orca_usage|firewall)$/) { print }
-        $1 == "extra" && $2 ~ /^(guest_tz|guest_locale|dns_isolation|ipv6_isolation|systemd_hardening|claude_env_hygiene|guest_fonts|guest_mounts)$/ { print }
+        $1 == "check" && ($2 ~ /^(nftables|systemd-networkd|mihomo)\.service$/ || $2 ~ /^firewall$/) { print }
+        $1 == "extra" && $2 ~ /^(guest_tz|guest_locale|dns_isolation|ipv6_isolation|systemd_hardening|claude_env_hygiene|claude_binary|guest_fonts|guest_mounts)$/ { print }
       '
     else
       printf '%s\n' 'VM services:'
@@ -1429,25 +1368,24 @@ status_snapshot() {
   fi
 
   if [ "$status_format" = records ]; then
-    orca_status || rc=1
     if [ "$state" = Running ]; then
       SANDBOX_DIAGNOSTIC_STATE_DIR="$state_dir" "$browser_script" --status-record || rc=1
     fi
-    clash_first_hop_status || rc=1
+    first_hop_status || rc=1
   else
-    printf 'Orca paired runtime (%s): ' "$orca_env"
-    orca_status || rc=1
     "$browser_script" --status || rc=1
     if [ "${1:-}" = --egress ]; then
       "$browser_script" --egress || rc=1
-      clash_first_hop_status || rc=1
+      first_hop_status || rc=1
+    elif [ "${ASVM_CLIENT+x}" ]; then
+      first_hop_status || rc=1
     fi
   fi
   return "$rc"
 }
 
 usage() {
-  printf '%s\n' "Usage: $0 {status [--egress|--json]|ready [--json]|dashboard|tunnel-stop|tunnel-start|vm-start|vm-stop|browser|browser-stop}" >&2
+  printf '%s\n' "Usage: $0 {status [--egress|--json]|ready [--json]|dashboard|tunnel-stop|tunnel-start|vm-start|vm-stop|claude|browser|browser-stop}" >&2
   exit 64
 }
 
@@ -1714,8 +1652,8 @@ PY
 
 case "$ready_stage" in
   config)
-    printf '%s\0' "$ENV_NAME" "$LIMA_BIN" "$LIMA_HOME" "$LIMA_INSTANCE" "$SSH_HOST" "$ORCA_ENV" \
-      "$GUEST_USER" "$GUEST_UID" "$HOST_PROXY_PORT" "$VM_TUNNEL_PORT" "$EGRESS_IP" "$EGRESS_TZ" "$orca_cli"
+    printf '%s\0' "$ENV_NAME" "$LIMA_BIN" "$LIMA_HOME" "$LIMA_INSTANCE" "$SSH_HOST" \
+      "$GUEST_USER" "$GUEST_UID" "$HOST_PROXY_PORT" "$VM_TUNNEL_PORT" "$EGRESS_IP" "$EGRESS_TZ"
     exit
     ;;
   host)
@@ -1723,12 +1661,11 @@ case "$ready_stage" in
     agent_status "$vm_label" vm_agent
     host_proxy_status
     agent_status "$label" tunnel_agent
-    orca_status
     (
       . "$env_file" >&2
       vds_ip="${LANDING_IP:-$EGRESS_IP}"
-      export FIRST_HOP_SHA256 ASVM_UDP_GROUP HOST_PROXY_PORT
-      clash_first_hop_status
+      export FIRST_HOP_SHA256 ASVM_UDP_GROUP HOST_PROXY_PORT ASVM_CLIENT LANDING_IP LANDING_PORT
+      first_hop_status
     )
     exit
     ;;
@@ -1752,6 +1689,22 @@ case "${1:-}" in
     ;;
   tunnel-stop) tunnel_stop ;;
   tunnel-start) tunnel_start ;;
+  claude)
+    [ "$#" -eq 1 ] || usage
+    [ "$guest_user" = reviewer ] && [ "$(vm_state)" = Running ] || {
+      printf '%s\n' 'Claude Code requires a running VM with the reviewer account.' >&2
+      exit 1
+    }
+    "$script_dir/ctl.sh" ready || exit 1
+    exec /usr/bin/ssh -t -F "$ssh_config" -S none -o ControlMaster=no -o BatchMode=yes \
+      -o ForwardAgent=no -o ForwardX11=no -o PermitLocalCommand=no -o ClearAllForwardings=yes "$ssh_host" \
+      "exec sudo -n -H -u reviewer -- /usr/bin/env -i HOME=/home/reviewer USER=reviewer LOGNAME=reviewer SHELL=/bin/bash LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TERM=xterm-256color PATH=/usr/local/bin:/home/reviewer/.local/bin:/usr/bin:/bin DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 /usr/bin/python3 -I -c '$claude_guard
+os.chdir(\"/home/reviewer\")
+cli = verified_cli(\"reviewer\")
+if not cli:
+    raise SystemExit(\"Claude Code 2.1.332 required\")
+os.execve(cli[1], [cli[0]], os.environ)'"
+    ;;
   browser)
     shift
     exec "$browser_script" "$@"
@@ -1762,6 +1715,7 @@ case "${1:-}" in
   vm-start)
     [ "$#" -eq 1 ] || usage
     ensure_lifecycle_lock "$@"
+    client_probe
     state=$(vm_state)
     if [ "$state" != Running ]; then
       if ! launchctl print "$domain/$vm_label" >/dev/null 2>&1; then

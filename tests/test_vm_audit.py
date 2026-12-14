@@ -24,7 +24,7 @@ class AuditTests(ConsoleTestCase):
 
     def vm_checks(self):
         root = self.deploy('demo', ready=True)
-        checks = {k:dict(status='pass') for k in (*guest.REQUIRED_STATUS, 'clash_connections', 'orca')}
+        checks = {k:dict(status='pass') for k in (*guest.REQUIRED_STATUS, 'clash_connections')}
         checks['vm']['value'] = 'Running'
         source = root / 'checks.json'
         self.script(root / 'ctl.sh', f"""
@@ -42,17 +42,17 @@ esac""")
         update = self.vm_checks()
         subject = dict(kind='vm', name='demo', phase='before')
         target = dict(env='demo')
-        for key in ('clash_rules','clash_connections','host_proxy','tunnel_agent','guest_tz','orca'):
+        for key in ('clash_rules','clash_connections','host_proxy','tunnel_agent','guest_tz'):
             with self.subTest(key=key):
                 update()
-                self.assertEqual(self.post('ready', target)['pairing'], 'ready')
+                self.assertEqual(self.post('ready', target)['readiness'], 'ready')
                 ticket = self.post('accept/read',subject)['ticket']
                 update(**{key:dict(status='fail')})
                 self.post('accept/current',dict(subject,ticket=ticket),expected=409)
-                self.assertEqual(self.post('panel/summary',target)['pairing'],'unverified')
+                self.assertEqual(self.post('panel/summary',target)['readiness'],'unverified')
                 report = self.post('accept/read',subject)
                 self.assertIn('fail', [r['state'] for r in report['items']])
-                if key not in ('guest_tz','orca'):
+                if key not in ('guest_tz',):
                     self.post('accept/test',dict(subject,ticket=report['ticket'],confirmed=True),expected=409)
         for key in ('clash_rules','clash_connections'):
             update(**{key:dict(status='pass',fingerprint='initial')})
@@ -60,7 +60,7 @@ esac""")
             update(**{key:dict(status='pass',fingerprint='changed')})
             self.post('accept/current',dict(subject,ticket=ticket),expected=409)
 
-    def test_idle_first_hop_and_unpaired_are_not_network_failures(self):
+    def test_idle_first_hop_observations_are_not_network_failures(self):
         update = self.vm_checks()
         subject = dict(kind='vm', name='demo', phase='after')
         for value in (None, False, '0', 1):
@@ -73,24 +73,21 @@ esac""")
         self.assertIn('未观测',str(report['items']))
         update()
         self.post('accept/test',dict(subject,ticket=report['ticket'],confirmed=True))
-        update(orca=dict(status='fail',value='unpaired'))
-        report = self.post('accept/read',subject)
-        self.assertIn('manual',[r['state'] for r in report['items'] if '配对' in r['title']])
-        self.post('accept/test',dict(subject,ticket=report['ticket'],confirmed=True))
+        self.assertNotIn('Orca', str(report['items']))
 
     def test_detail_invalidates_cached_and_inflight_ready(self):
         update = self.vm_checks()
         target = dict(env='demo')
-        for key in (*guest.REQUIRED_STATUS, 'orca', 'claude_binary', 'clash_connections'):
-            self.assertEqual(self.post('ready',target)['pairing'],'ready')
+        for key in (*guest.REQUIRED_STATUS, 'claude_binary', 'clash_connections'):
+            self.assertEqual(self.post('ready',target)['readiness'],'ready')
             update(**{key:dict(status='fail')})
             self.post('panel/status',target)
-            self.assertEqual(self.post('instances')['instances'][0]['pairing'],'unverified',key)
+            self.assertEqual(self.post('instances')['instances'][0]['readiness'],'unverified',key)
         self.post('ready',target)
         for live in (dict(status='not_run',value=0),dict(status='pass')):
             update(clash_connections=live)
             self.post('panel/status',target)
-            self.assertEqual(self.post('panel/summary',target)['pairing'],'ready')
+            self.assertEqual(self.post('panel/summary',target)['readiness'],'ready')
         entered, release = threading.Event(), threading.Event()
         real = guest.readiness_result
         def delayed(*args):
@@ -101,11 +98,11 @@ esac""")
             late = pool.submit(self.post,'ready',target)
             try:
                 self.assertTrue(entered.wait(2))
-                update(orca=dict(status='fail'))
+                update(firewall=dict(status='fail'))
                 self.post('panel/status',target)
             finally:
                 release.set()
-            self.assertEqual(late.result()['pairing'],'unverified')
+            self.assertEqual(late.result()['readiness'],'unverified')
 
     def test_egress_conflicts_revoke_ready_and_late_results(self):
         self.vm_checks()
@@ -115,20 +112,20 @@ esac""")
         self.script(self.root/'demo-vm/open-claude-browser.sh', f"echo '{json.dumps(sample)}'")
         for path in ('panel/egress', 'panel/egress/auto', 'accept/test'):
             with self.subTest(path=path):
-                self.assertEqual(self.post('ready', target)['pairing'], 'ready')
+                self.assertEqual(self.post('ready', target)['readiness'], 'ready')
                 if path == 'accept/test':
                     report = self.post(path, dict(subject, ticket=self.post('accept/read', subject)['ticket'], confirmed=True))
                     self.assertEqual(report['items'][-3]['state'], 'fail')
                     self.post('accept/current', dict(subject, ticket=report['ticket']))
                 else:
                     self.assertEqual(self.post(path, target)['status'], 'fail')
-                self.assertEqual(self.post('panel/summary', target)['pairing'], 'unverified')
+                self.assertEqual(self.post('panel/summary', target)['readiness'], 'unverified')
         def conflict(*args):
             self.post('panel/egress', target)
             return 'ready'
         with patch.object(guest, 'readiness_result', side_effect=conflict):
-            self.assertEqual(self.post('ready', target)['pairing'], 'unverified')
-        self.assertEqual(self.post('ready', target)['pairing'], 'ready')
+            self.assertEqual(self.post('ready', target)['readiness'], 'unverified')
+        self.assertEqual(self.post('ready', target)['readiness'], 'ready')
 
     def test_automatic_probe_rechecks_current_route_before_request(self):
         update = self.vm_checks()
@@ -164,7 +161,7 @@ print('{{}}')
         self.post('panel/egress',target)
         self.assertTrue(marker.exists())
         marker.unlink()
-        update(clash_connections=dict(status='not_run',value=0))
+        update(clash_connections=dict(status='not_run',value=0), claude_binary=dict(status='fail'))
         self.post('panel/egress/auto',target)
         self.assertTrue(marker.exists())
         marker.unlink()
@@ -269,7 +266,7 @@ esac""")
         update = self.vm_checks()
         for key, title in [('vm_agent','VM 启动服务'),('nftables.service','nftables 服务'),
                            ('systemd-networkd.service','systemd-networkd 服务'),('guest_locale','客机语言环境'),
-                           ('systemd_hardening','systemd 服务加固'),('orca_usage','Orca 用量设置')]:
+                           ('systemd_hardening','systemd 服务加固')]:
             for state in ('unknown','fail'):
                 update(**{key:dict(status='fail')})
                 if state == 'unknown':
@@ -328,68 +325,22 @@ esac""")
         account.unlink()
         self.assertEqual(engine._validated(request(mounts=[str(project)]))['mounts'], [str(project)])
 
-    def test_orca_collection_to_installation(self):
-        source = (Path(__file__).resolve().parents[1] / 'host/ctl.sh').read_text()
-        function = source[source.index('orca_status() {'):source.index('status_line() {')]
-        cli = self.home / 'fake-orca'
-        self.script(cli, 'echo "$response"; exit "$code"')
-        directory = self.deploy('demo')
-        config = dict.fromkeys(web.panel.READY_CONFIG, 'demo')
-        config.update(LIMA_HOME=str(self.home), GUEST_UID='1000', HOST_PROXY_PORT='1001', VM_TUNNEL_PORT='1002',
-                      EGRESS_IP='192.0.2.1', EGRESS_TZ='UTC')
-        pre = ''.join(f'check\t{k}\tpass\tok\t\n' for k in ('vm', 'vm_agent', 'host_proxy', 'tunnel_agent'))
-        message = 'Unknown Orca server in --environment demo: no paired Orca server is named or has id demo.'
-        missing = dict(ok=False, error=dict(code='invalid_argument', message=message,
-                       data=dict(knownEnvironments=['hidden'], knownSshTargets=['hidden'])))
-        disconnected = dict(ok=True, result=dict(runtime=dict(state='ready', connectionState='disconnected', reachable=False)))
-        for response, rc, reason in (
-            (missing, 1, 'orca_unpaired'), (disconnected, 0, 'orca_fail'),
-            (dict(missing, error=dict(missing['error'], message=message.replace('demo', 'other'))), 1, 'orca_unknown'),
-            (dict(missing, error=dict(missing['error'], code='timeout')), 1, 'orca_unknown'),
-            (missing, 0, 'orca_unknown'), (dict(ok=False), 1, 'orca_unknown'),
-        ):
-            with self.subTest(reason=reason, rc=rc):
-                raw = subprocess.run(['/bin/sh', '-c', function + 'orca_status'], capture_output=True, text=True,
-                                     env=dict(status_format='records', orca_cli=str(cli), orca_env='demo',
-                                              response=json.dumps(response), code=str(rc)))
-                self.assertEqual(raw.returncode, 1)
-                self.assertNotIn('hidden', raw.stdout)
-                host = (raw.returncode, pre + raw.stdout)
-                output = io.StringIO()
-                with patch.object(web.panel, 'run_readiness_collector',
-                                  side_effect=[(0, '\0'.join(config.values()) + '\0'), host]), redirect_stdout(output):
-                    self.assertEqual(web.panel.report_readiness(directory, True), 1)
-                report = json.loads(output.getvalue())
-                self.assertEqual(report['blockers'], [reason])
-                self.assertFalse(report['ready'])
-                self.assertNotIn('hidden', output.getvalue())
-                checks = {k: {'status':'pass'} for k in guest.REQUIRED_STATUS}
-                checks.update(web.panel.parse_check_records(raw.stdout.splitlines()), clash_connections={'status':'pass'})
-                status = SimpleNamespace(stdout=json.dumps(dict(environment='demo', checks=checks)), returncode=0)
-                ready = SimpleNamespace(stdout=output.getvalue(), returncode=1)
-                if reason == 'orca_unpaired':
-                    self.assertEqual(guest.diagnostics('demo', status, ready), 'pending')
-                else:
-                    with self.assertRaises(SetupError):
-                        guest.diagnostics('demo', status, ready)
-
     def test_diagnostics_require_complete_evidence(self):
         checks = {key: {'status':'pass'} for key in guest.REQUIRED_STATUS}
         checks['clash_connections'] = {'status':'not_run','value':0}
-        checks['orca'] = {'status':'fail', 'value':'unpaired'}
         status = dict(environment='demo', checks=checks)
         ready = fixture.ready_report(False)
         ready_checks = ready['checks']
-        self.assertEqual(set(ready_checks), set(checks) | {'claude_binary'})
+        checks['claude_binary'] = {'status':'pass'}
+        self.assertEqual(set(ready_checks), set(checks))
         def result(data):
-            return SimpleNamespace(stdout=json.dumps(data), returncode=1)
+            return SimpleNamespace(stdout=json.dumps(data), returncode=0 if data.get('ready') else 1)
         def verify():
             return guest.diagnostics('demo', result(status), result(ready))
-        self.assertEqual(verify(), 'pending')
-        checks['orca']['value'] = 'ready / disconnected'
         with self.assertRaises(SetupError):
             verify()
-        checks['orca']['value'] = 'unpaired'
+        ready = fixture.ready_report(True)
+        ready_checks = ready['checks']
         for value in ('unknown','fail','not_run'):
             checks['systemd_hardening']['status'] = value
             with self.assertRaises(SetupError):
@@ -402,10 +353,16 @@ esac""")
         ready['blockers'].append('lifecycle_stale')
         with self.assertRaises(SetupError):
             verify()
-        checks['orca'] = {'status':'pass', 'value':'ready / connected'}
         ready = fixture.ready_report(True)
         ready['checks']['clash_connections'] = 'not_run'
         certified = SimpleNamespace(stdout=json.dumps(ready), returncode=0)
+        del checks['claude_binary']
+        for value in (None, 'fail', 'unknown'):
+            if value:
+                checks['claude_binary'] = {'status': value}
+            with self.assertRaises(SetupError):
+                guest.diagnostics('demo', result(status), certified)
+        checks['claude_binary'] = {'status':'pass'}
         self.assertEqual(guest.diagnostics('demo', result(status), certified), 'ready')
         del checks['claude_env_hygiene']
         with self.assertRaises(SetupError):
@@ -466,7 +423,7 @@ esac""")
     def test_ready_rejects_partial_or_contradictory_reports(self):
         root = self.deploy('demo')
         good = fixture.ready_report(True)
-        for change in (dict(checks=None), dict(egress={}), dict(blockers=['orca_fail']),
+        for change in (dict(checks=None), dict(egress={}), dict(blockers=['vm_fail']),
                        dict(checks={k:v for k,v in good['checks'].items() if k != 'vm_agent'}),
                        dict(checks=dict(good['checks'], firewall='fail')),
                        dict(checks=dict(good['checks'], claude_binary='skipped')),
@@ -475,21 +432,21 @@ esac""")
             with self.subTest(change=change):
                 report = dict(good, **change)
                 self.script(root / 'ctl.sh', f"echo '{json.dumps(report)}'")
-                self.assertEqual(self.post('ready', {'env':'demo'})['pairing'], 'failed')
-                self.assertNotEqual(self.post('panel/summary', {'env':'demo'})['pairing'], 'ready')
+                self.assertEqual(self.post('ready', {'env':'demo'})['readiness'], 'failed')
+                self.assertNotEqual(self.post('panel/summary', {'env':'demo'})['readiness'], 'ready')
 
     def test_configuration_and_time_invalidate_ready(self):
         root = self.deploy('demo', ready=True)
         body = {'env':'demo'}
         for path in ('env.sh','ctl.sh','status-panel.py'):
-            self.assertEqual(self.post('ready', body)['pairing'], 'ready')
+            self.assertEqual(self.post('ready', body)['readiness'], 'ready')
             self.assertTrue(self.post('panel/summary', body)['checked_at'])
             with (root / path).open('a') as out:
                 out.write('# edit\n')
-            self.assertEqual(self.post('instances')['instances'][0]['pairing'], 'unverified')
+            self.assertEqual(self.post('instances')['instances'][0]['readiness'], 'unverified')
         self.post('ready', body)
         with patch.object(web.time, 'monotonic', return_value=time.monotonic()+1000):
-            self.assertEqual(self.server.list_instances()['instances'][0]['pairing'], 'unverified')
+            self.assertEqual(self.server.list_instances()['instances'][0]['readiness'], 'unverified')
 
     def test_landing_rejected_before_publication(self):
         with self.assertRaises(SetupError):
@@ -568,6 +525,25 @@ esac""")
             task.result()
             self.assertFalse(self.server.busy())
 
+    def test_terminal_prompt_keeps_existing_verifications_valid(self):
+        self.vm_checks()
+        vm = dict(kind='vm', name='demo', phase='before')
+        host = dict(kind='host', name='work', phase='before')
+        rows = [dict(title='命令环境隔离', state='pass', detail='private')]
+        with patch.object(acceptance, 'host_report', return_value=rows), patch.object(acceptance, 'context', return_value=(1,)):
+            current = [dict(s, ticket=self.post('accept/read', s)['ticket']) for s in (vm, host)]
+            def prompt(_):
+                for subject in current:
+                    self.assertTrue(self.post('accept/current', subject)['current'])
+                    self.post('accept/test', dict(subject, confirmed=True), expected=409)
+                self.assertEqual(self.post('local/checks', {'name':'work'}),
+                                 {'items':[dict(title='命令环境隔离', state='pass')]})
+                self.post('local/checks', {'name':'work', 'online':True}, expected=400)
+                self.post('terminal', dict(kind='host', name='work', confirmed=True), expected=409)
+            with patch.object(web, 'terminal_command', return_value=['fixture']), patch.object(web, 'open_terminal', side_effect=prompt):
+                self.post('terminal', dict(kind='host', name='work', confirmed=True))
+            self.assertFalse(self.server.busy())
+
     def test_parallel_evidence_and_previews(self):
         subject = dict(kind='host',name='first',phase='before')
         with patch.object(acceptance,'host_report',return_value=[]), patch.object(acceptance,'context',return_value=(1,)):
@@ -599,7 +575,7 @@ esac""")
         with patch.object(web,'PREVIEW_TTL',0.1):
             plan = self.post('preview',body)
         self.assertEqual(plan['mounts'],body['mounts'])
-        self.assertEqual(len(plan['ports']),3)
+        self.assertEqual(set(plan['ports']), {'SSH_LOCAL_PORT', 'BROWSER_VNC_PORT'})
         time.sleep(0.3)
         self.assertFalse(self.server.tickets)
         self.post('run',dict(ticket=plan['ticket'],maintenance=True),expected=409)

@@ -48,7 +48,7 @@ export default function Maintenance({kind, name="", refresh}: {kind:Kind; name?:
         <GlassDialogDescription>{project ? version === null ? "源码工作区由开发者维护。请从正式版 asvm 检查更新。" :
         "当前版本 "+(version || "读取中")+"。检查时访问 GitHub Releases，升级只替换控制台，不改动已有环境。" :
         kind === "host" ? "请先退出专用 Chrome。仅维护命令和应用入口，保留账号、浏览器数据、监听与配置、运行版本和备份。" :
-        "请先停止 VM。仅维护宿主控制脚本、面板与启动服务。保留实例磁盘、账号凭据、配对工具、配置与部署记录。"}</GlassDialogDescription>
+        "请先停止 VM。仅维护宿主控制脚本、面板与启动服务。保留实例磁盘、账号凭据、配置与部署记录。"}</GlassDialogDescription>
         <div role="status">{busy ? "正在处理…" : message}</div>
         {plan && <div className={css.maintenance} data-required={remove}>
           <strong>{remove ? "将卸载以下入口，保留上述数据" : "待应用的变更"}</strong>

@@ -1,21 +1,41 @@
 import { parseLanding, parseLandingInput } from "./landing.ts";
 
-export function canDeploy(step:number, probe:{result?:unknown; checking?:boolean; failure?:string}) {
-  return step === 3 && !!probe.result && !probe.checking && !probe.failure;
+export function canDeploy(probe:{result?:{egress_ip:string;timezone:string}; checking?:boolean; failure?:string}) {
+  return !!probe.result?.egress_ip && !!probe.result.timezone && !probe.checking && !probe.failure;
+}
+
+export function canRebind(vm:{state:string;deployed?:boolean;record_error?:boolean;control_blocked?:boolean}) {
+  return vm.state==="complete" && vm.deployed===true && !vm.record_error && !vm.control_blocked;
 }
 
 export async function deploymentRequest(fields: FormData) {
   const body: Record<string, unknown> = {env:String(fields.get("env") ?? "").trim(), mounts:[]};
+  if (fields.has("rebind")) body.rebind = true;
   if (fields.has("first-link") || fields.has("first-file") || fields.has("first-protocol")) {
     await readNode(fields, body, "first_hop");
+  } else if (fields.has("client")) {
+    body.client = fields.get("client");
+    body.node = fields.get("node");
   } else {
     body.subscription = fields.get("subscription");
     body.node = fields.get("node");
-    const file = String(fields.get("source-file") ?? "").trim();
-    if (file) body.subscription_file = file;
   }
   await readNode(fields, body, "landing");
   return body;
+}
+
+// Only build copyable rules from the local form. Never echo imported proxy data through an error.
+export function ruleAddress(request: Record<string, unknown>) {
+  const server = (request.landing as {server?:string} | undefined)?.server;
+  if (server) return server;
+  const file = String(request.landing_import ?? "");
+  const matches = [...file.matchAll(/(?:^|[{,\s-])["']?server["']?\s*:\s*["']?([0-9]+(?:\.[0-9]+){3})["']?(?=\s|[,}\]]|$)/gm)];
+  return matches.length===1 ? matches[0][1] : "";
+}
+
+export function nodeFileError(file:File) {
+  if (!file.size) return "配置文件为空，请重新选择。";
+  return file.size > 48 * 1024 ? "请选择不超过 48 KB 的单节点配置文件。" : "";
 }
 
 async function readNode(fields: FormData, body: Record<string, unknown>, key: "first_hop" | "landing") {
@@ -27,7 +47,8 @@ async function readNode(fields: FormData, body: Record<string, unknown>, key: "f
   if (typeof link === "string") {
     body[key] = parseLandingInput(link);
   } else if (file instanceof File) {
-    if (!file.size || file.size > 48 * 1024) throw new Error("请选择不超过 48 KB 的单节点配置文件。");
+    const error = nodeFileError(file);
+    if (error) throw new Error(error);
     let content:string;
     try { content = await file.text(); }
     catch { throw new Error("无法读取选中的单节点配置文件。"); }
@@ -55,11 +76,11 @@ async function readNode(fields: FormData, body: Record<string, unknown>, key: "f
 // Only a complete, non-disruptive plan can advance from preflight without another click.
 export function vmAction(plan: {
   ticket:string; summary:string; mounts:string[]; host_port:number;
-  ports:{SSH_LOCAL_PORT:number; ORCA_PORT:number; BROWSER_VNC_PORT:number};
+  ports:{SSH_LOCAL_PORT:number; BROWSER_VNC_PORT:number};
   requires_maintenance:boolean; host_maintenance:boolean; vm_maintenance:boolean;
 }) {
   if (!plan.ticket || !Array.isArray(plan.mounts) || !plan.summary || !plan.host_port ||
-      !plan.ports?.SSH_LOCAL_PORT || !plan.ports.ORCA_PORT || !plan.ports.BROWSER_VNC_PORT ||
+      !plan.ports?.SSH_LOCAL_PORT || !plan.ports.BROWSER_VNC_PORT ||
       typeof plan.host_maintenance !== "boolean" || typeof plan.vm_maintenance !== "boolean" ||
       plan.requires_maintenance !== (plan.host_maintenance || plan.vm_maintenance))
     throw new Error("预检信息不完整，请重试。");

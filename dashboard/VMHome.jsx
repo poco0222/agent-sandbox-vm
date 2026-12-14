@@ -1,0 +1,229 @@
+import React, {useState} from "react";
+import {Link} from "react-router";
+import {canRebind} from "./request";
+import {simulation} from "./api";
+import {Activity, ArrowRight, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Globe2, LoaderCircle,
+  MapPin, RefreshCw, Route, Server, ShieldCheck, Terminal} from "lucide-react";
+import {GlassButton} from "./liquid-glass/glass-button";
+import {GlassDialog, GlassDialogContent, GlassDialogTitle, GlassDialogDescription, GlassDialogFooter,
+  GlassDialogTrigger, GlassDialogClose} from "./liquid-glass/glass-dialog";
+import {Clock, Rows} from "./components.jsx";
+import {Command, StartClaude} from "./Care";
+import {expired, ExitReport, FirefoxReport} from "./Diagnostics.jsx";
+import Globe from "./Globe.jsx";
+import Maintenance from "./Maintenance";
+import {buildCheckDetails, egressTitle, exitMatches, exitRegion, showVMCommand, time} from "./panel.js";
+import css from "./Console.module.css";
+
+const groups = [
+  [Route, "网络连接", "宿主代理、隧道与首跳", ["host_proxy","tunnel_agent","tunnel_listener","clash_rules","clash_connections"]],
+  [ShieldCheck, "网络隔离", "防火墙、DNS 与挂载边界", ["firewall","nftables.service","dns_isolation","ipv6_isolation","mount_boundary","systemd_hardening"]],
+  [Server, "系统环境", "系统服务、语言与时区", ["vm","vm_agent","systemd-networkd.service","mihomo.service","guest_locale","guest_tz","browser","guest_fonts"]],
+  [Terminal, "Claude Code", "客机命令与环境变量", ["claude_binary","claude_env_hygiene"]],
+];
+function issues(ids, checks) {
+  return ids.filter(id => {
+    const item = checks[id];
+    if (id === "browser" || id === "guest_fonts") return item?.status === "fail";
+    if (id === "clash_connections" && item?.status === "not_run" && item.value === 0) return false;
+    return item?.status !== "pass";
+  });
+}
+
+function Confirm({title, trigger, action, disabled, children, onConfirm}) {
+  const [open, setOpen] = useState(false);
+  return <GlassDialog open={open} onOpenChange={setOpen}>
+    <GlassDialogTrigger asChild><button className="quiet" disabled={disabled}>{trigger}</button></GlassDialogTrigger>
+    <GlassDialogContent className="panel-dialog" tint={.92}>
+      <GlassDialogTitle>{title}</GlassDialogTitle>
+      <GlassDialogDescription>{children}</GlassDialogDescription>
+      <GlassDialogFooter>
+        <GlassDialogClose>取消</GlassDialogClose>
+        <GlassButton material="tinted" className={css.primary} disabled={disabled}
+          onClick={()=>{setOpen(false); onConfirm();}}>{action}</GlassButton>
+      </GlassDialogFooter>
+    </GlassDialogContent>
+  </GlassDialog>;
+}
+
+function Exit({state, disabled, verified}) {
+  const sample = state.lastSample;
+  const testing = state.busy === "probe";
+  const history = expired(sample) || state.opRunning || state.opSubmitting || state.localError ||
+    state.local?.checks?.vm?.status !== "pass";
+  const status = testing ? "检测中" : !sample ? "尚未检测" : history ? "历史样本 · 待复测" :
+    exitMatches(sample, state.local) ? "与预期一致" : sample.status === "fail" ? egressTitle(sample) : "未确认匹配";
+  const ip = typeof sample?.actual?.ip === "string" && sample.actual.ip;
+  return <section className="vm-card vm-exit" aria-label="公网出口">
+    <Globe meta={sample?.meta} historical={history}/>
+    <header><h2><Globe2/>公网出口</h2><span role="status">{status}</span></header>
+    <div className="vm-address">
+      <strong data-long={!ip || ip.includes(":")}>{ip || (sample ? "未取得地址" : "等待检测")}</strong>
+      {sample ? <>
+        {exitRegion(sample.meta) && <span><MapPin/>{exitRegion(sample.meta)}</span>}
+        {sample.actual?.timezone && <small>{sample.actual.timezone}</small>}
+      </> : <small>{verified ? "部署验收时出口匹配，尚无独立采样" : "联网检测后显示地址、地区和时区"}</small>}
+    </div>
+    <div className="vm-exit-actions">
+      <GlassButton tint={.85} className="quiet" disabled={disabled} aria-busy={testing}
+        onClick={()=>state.probe()} title={simulation ? "生成一次虚构出口样本" : "客机将访问公网获取出口样本，实例会保留最近一次结果"}>
+        <RefreshCw/>{testing ? "检测中…" : "检测出口"}
+      </GlassButton>
+      {sample?.checked_at && <small><Clock value={sample.checked_at}/> 采样 · </small>}<small>{simulation ? "模拟检测" : "联网检测"}</small>
+      {sample && <ExitDetails title="公网出口明细"><ExitReport state={state}/></ExitDetails>}
+    </div>
+  </section>;
+}
+
+function ExitDetails({title, children}) {
+  return <GlassDialog>
+    <GlassDialogTrigger asChild><button>查看明细<ChevronRight/></button></GlassDialogTrigger>
+    <GlassDialogContent className="panel-dialog vm-dialog" tint={.96}>
+      <GlassDialogTitle>{title}</GlassDialogTitle>
+      <div className={css.dialogBody}>{children}</div>
+      <GlassDialogFooter><GlassDialogClose>关闭</GlassDialogClose></GlassDialogFooter>
+    </GlassDialogContent>
+  </GlassDialog>;
+}
+
+function LocalGroup({group:[Icon, name, description, ids], state, busy, refresh, canRepair}) {
+  const checks = state.local.checks;
+  const problems = issues(ids, checks);
+  const failed = problems.find(id => checks[id]?.status === "fail");
+  const id = failed || problems[0];
+  const binary = ids.includes("claude_binary");
+  const idle = ids.includes("clash_connections") && checks.clash_connections?.status === "not_run";
+  const tunnel = problems.some(key => key.startsWith("tunnel_") && checks[key]?.status === "fail");
+  const reason = id && buildCheckDetails(id, state.local);
+  const unavailable = id==="claude_binary" && !checks[id];
+  const tone = failed ? "fail" : id ? "unknown" : "pass";
+  const Status = failed ? CircleAlert : id ? CircleHelp : CircleCheck;
+  return <div className="vm-local">
+    <details>
+      <summary>
+        <i><Icon/></i><strong>{name}</strong>
+        <span>{reason ? reason.name + " · " + (reason.glance || reason.badge) : idle ? "首跳空闲 · 隧道已连接" : description}</span>
+        <b data-tone={tone}><Status/>{failed ? "异常" : id ? "待确认" : binary ? "2.1.332 已核验" : "正常"}</b>
+      </summary>
+      {Array.from(new Set([...problems,...ids])).map(key=>{
+        const detail = buildCheckDetails(key, state.local);
+        return <details key={key} className="vm-evidence">
+          <summary>{detail.name}<span>{detail.glance || detail.badge}</span><ChevronRight/></summary>
+          <Rows items={detail.rows}/>
+        </details>;
+      })}
+    </details>
+    {id && <div className="vm-advice">
+      <p>{unavailable ? "旧版未提供命令状态，请停止 VM 并在「维护」中更新控制脚本。" :
+        tunnel ? "反向隧道断开，无法使用预期出口。请确认宿主代理运行，再恢复连接。" :
+        id==="host_proxy" ? "客机无法连接宿主代理。请启动部署时选择的代理并核对端口。" :
+        id.startsWith("clash_") ? "首跳路由未确认。请检查代理授权和规则模式。客户端重载后请重新选择节点并部署。" :
+        id==="claude_binary" && checks.claude_binary?.outdated ? "请停止 VM 并在「维护」中更新控制脚本，再启动 VM 核验版本。" :
+        id==="claude_binary" ? "需要官方 Claude Code 2.1.332。可通过「重新选择首跳」沿用原节点，重新填写落地并确认网络维护后部署。" :
+        binary ? "启动条件未满足。请检查客机命令环境。" :
+        "启动条件未确认。请展开这项状态，对照预期修复后重新检查。"}</p>
+      {tunnel && canRepair && <Confirm title="恢复反向隧道" trigger="恢复连接" action="确认恢复"
+        disabled={busy} onConfirm={()=>state.startVmOperation("vm_start")}>
+        将重新建立反向隧道。如果 VM 已停止，也会启动 VM。完成后会刷新本地状态。
+      </Confirm>}
+      {!unavailable && <button disabled={busy} onClick={()=>refresh()}><RefreshCw/>重新检查本地状态</button>}
+    </div>}
+  </div>;
+}
+
+const phases = ["启动与隔离", "公网出口", "Firefox WebRTC"];
+function Inspection({state}) {
+  const job = state.inspection;
+  if (!job) return <p className="vm-result"><CircleHelp/><strong>最近一次全面检查</strong>本页尚未检查</p>;
+  if (job.running) return <div className="vm-progress" role="status">
+    {phases.map((name,i)=><span key={name} aria-current={job.stage===i ? "step" : undefined}>
+      {job.stage > i ? <CircleCheck/> : job.stage === i ? <LoaderCircle className={css.spinner}/> : i+1} {name}
+    </span>)}
+    <small>{job.cancelled ? "等待当前请求结束，不再继续" : "正在检查"}</small>
+  </div>;
+  const tone = job.stale ? "history" : job.tone;
+  const Icon = tone==="pass" ? CircleCheck : tone==="fail" ? CircleAlert : CircleHelp;
+  const report = {...state, lastSample:job.exit, firefoxAudit:job.audit, busy:"", opRunning:job.stale};
+  return <details className="vm-result">
+    <summary>
+      <Icon data-tone={tone}/><strong>最近一次全面检查</strong><Clock value={job.at}/>
+      <span role="status" data-tone={tone}>{job.stale && "历史结果 · "}{job.note}</span>
+      <span>检查详情<ChevronRight/></span>
+    </summary>
+    <div className="vm-history">
+      {phases.map((name,i)=><p key={name}><b>{name}</b>{job.results[i] || (i===job.stage ? job.note : "未执行")}</p>)}
+      {job.ready && <small>启动核验于 {time(job.ready)} · 有效期最多 3 分钟，启动时会重新核验。</small>}
+      {job.exit && <details><summary>本次出口明细</summary><ExitReport state={report}/></details>}
+      {job.audit && <details><summary>Firefox 检测明细</summary><FirefoxReport state={report}/></details>}
+    </div>
+  </details>;
+}
+
+export default function VMHome({env, initial, state, refresh, busy, setLaunching, change, refreshInstances}) {
+  const item = state.readiness.item || initial;
+  const stopped = !state.localError && state.local?.checks?.vm?.status === "stopped";
+  const running = !state.localError && state.local?.checks?.vm?.status === "pass" && !state.opRunning && !state.opSubmitting;
+  const incomplete = !state.recordError && ["failed","action_required","running"].includes(item.state);
+  const allowed = !incomplete && !item.control_blocked && !item.record_error && !state.recordError && state.canControl;
+  const disabled = !running || !allowed || busy || !state.readiness.canVerify;
+  const launch = allowed && showVMCommand(state);
+  const verified = allowed && item.state==="complete" && typeof item.verified_at==="string" &&
+    Number.isFinite(Date.parse(item.verified_at)) && item.verified_at;
+  const version = allowed && item.state==="complete" && /^\d+\.\d+\.\d+$/.test(item.deployed_version) && item.deployed_version;
+  const job = state.inspection;
+  const ctl = "~/DevTools/state/"+env+"-vm/ctl.sh ";
+  return <>
+    {simulation && <p className="vm-muted" role="status">{stopped ? "请先启动 VM，再进行全面检查。" : simulation.fault==="tunnel" ?
+      "已模拟隧道断开。将场景切回正常运行即可恢复。" : "点击「全面检查」体验三步检测，也可从顶部切换模拟场景。"}</p>}
+    {incomplete && <div className="incident vm-incomplete" role="alert">
+      <CircleAlert/><strong>{item.state==="running" ? "部署中" : "上次部署未完成"}</strong>
+      <span>验收完成后才能启动 Claude Code。</span>
+      <Link className={css.primary} to={"/deploy/"+env}>{item.state==="running" ? "查看部署进度" : "继续部署"} <ArrowRight/></Link>
+    </div>}
+    {!incomplete && <div className="vm-pair">
+      <Exit state={state} disabled={disabled || state.isolationWarning} verified={verified}/>
+      <section className="vm-card vm-start" aria-label="Claude Code">
+        <header><i><Terminal/></i><div><h2>Claude Code</h2>
+          {version && <p>上次部署版本 {version}</p>}
+        </div></header>
+        {launch ? <StartClaude kind="vm" name={env} command={ctl+"claude"} disabled={disabled} onBusy={setLaunching}>
+          <p>在终端启动 Claude Code，按提示登录。另开终端运行下面的命令，在客机 Firefox 打开授权链接。</p>
+          <Command value={ctl+"browser"}/>
+          <p>在 Claude Code 中用 /status 确认账号。版本检查不验证登录状态。</p>
+        </StartClaude> : <p role="status">{stopped ? "启动 VM 后可检查环境。" :
+          !item.managed ? "旧实例请从原控制目录启动 Claude Code。" :
+          state.readiness.checking ? "正在核验启动条件…" :
+          item.readiness==="failed" ? "上次启动核验未通过。请核对环境后重新全面检查。" :
+          busy || !state.local ? "正在更新状态…" : "启动条件未确认，请检查下方环境状态。"}</p>}
+      </section>
+    </div>}
+    <section className="vm-card vm-health" aria-label="环境状态">
+      <header><h2>环境状态</h2>
+        {state.local?.checked_at && <small><Clock value={state.local.checked_at}/> {state.localError ? "上次采集" : "本地采集"}</small>}
+        {job?.running ? <button className="quiet" disabled={job.cancelled} onClick={state.cancelInspection}>
+          {job.cancelled ? "正在中止…" : "中止后续检查"}</button> :
+          !incomplete && <Confirm title="全面检查" trigger={<><Activity/>全面检查</>} action="开始检查"
+            disabled={disabled} onConfirm={state.inspect}>
+            {simulation ? "依次模拟启动条件、出口和 Firefox 隔离检查，每步约 1.5 秒。不会联网或打开真实浏览器。" :
+              "先核验启动条件和隔离，再联网核对出口。匹配后使用客机 Firefox 检查 WebRTC，必要时临时启动并关闭浏览器。IPinfo、备用检测服务和 Google STUN 可见连接来源。实例保留最近一次出口样本，已启用的信誉检查也会联网。中止只会停止后续检查。"}
+          </Confirm>}
+      </header>
+      {state.readiness.error && <p role="alert" className="problem">{state.readiness.error}</p>}
+      {job?.running && <Inspection state={state}/>}
+      {running ? <div className="vm-groups">
+        {groups.map(group=><LocalGroup key={group[1]} group={group} state={state} busy={busy} refresh={refresh} canRepair={allowed}/>)}
+      </div> : <p className="vm-muted">{stopped ? "VM 已停止，启动后可检查客机状态。" :
+        state.localError ? "本地状态无法确认，请刷新重试。" : state.opRunning ? "等待启停完成…" :
+        state.local ? "VM 运行状态未确认，请刷新本地状态。" : "正在读取本地状态…"}</p>}
+      {!job?.running && !incomplete && <Inspection state={state}/>}
+    </section>
+    <div className={css.footLinks}>
+      {verified && <small>上次部署验收通过 · {time(verified)}</small>}
+      {change}
+      {item.managed && !busy && !state.recordError && canRebind(item) &&
+        <Link className={css.link} to={"/deploy/"+env} state={{rebind:env}}>重新选择首跳<ArrowRight/></Link>}
+      {!simulation && item.managed && !state.recordError && !item.record_error && item.state!=="running" && !busy &&
+        <Maintenance kind="vm" name={env} refresh={refreshInstances}/>}
+    </div>
+  </>;
+}

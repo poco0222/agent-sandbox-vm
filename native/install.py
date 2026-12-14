@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 
+from . import dependencies as deps
 from .runtime import SetupError, clean_path, file_stat, home_dir, own_path
 
 
@@ -62,10 +63,12 @@ def installed_tools(home):
     mihomo = next((root / relative_mihomo for root in roots if shutil.which(root / relative_mihomo)), None)
     if not mihomo:
         raise SetupError('未找到可执行的 Clash Verge.app')
-    claude = next((item for item in (home / '.local/bin/claude',
-                                   home / 'DevTools/cli/claude-code/bin/claude') if shutil.which(item)), None)
+    claude = deps.resolve_cli()
+    if not claude:
+        raise SetupError(f'需要官方 Claude Code {deps.CLI_VERSION}，请继续部署或修正 CLAUDE_BIN')
     return {
-        'chrome': str(chrome), 'claude': executable('claude', claude, 'CLAUDE_BIN'),
+        'chrome': str(chrome), 'claude': str(clean_path(claude)),
+        'claude_sha256': deps.DOWNLOADS[deps.CLI][1],
         'open': executable('open', '/usr/bin/open', 'OPEN_BIN'),
         'osascript': executable('osascript', '/usr/bin/osascript'),
         'lsregister': executable('lsregister', LSREGISTER, 'LSREGISTER_BIN'),

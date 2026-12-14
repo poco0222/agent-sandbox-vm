@@ -4,25 +4,21 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import importlib.util
+import hmac
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import signal
 import subprocess
 import threading
 import time
 
-from . import SetupError, egress, engine, guest, hosts, instances, local, maintenance, release, checkup, acceptance
-
-
-# Import the same standalone script shipped to deployed instances, never a file from state.
-_spec = importlib.util.spec_from_file_location("status_panel", Path(__file__).resolve().parents[1] / "host/status-panel.py")
-panel = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(panel)
+from . import SetupError, egress, engine, guest, guest_assets, hosts, instances, local, maintenance, release, checkup, acceptance
+from .network_probe import panel
 
 MAX_BODY = 96 * 1024
 PREVIEW_TTL = 15 * 60
@@ -37,7 +33,7 @@ FORBIDDEN_PROXY_KEYS = {
     "listeners", "external-controller", "external-controller-unix", "external-controller-pipe",
     "external-ui", "external-ui-url", "mode", "hosts", "script", "routing-table", "mptcp",
 }
-OFFLINE_ASSETS = {"lima", "image", "mihomo", "claude", "orca"}
+OFFLINE_ASSETS = {"lima", "image", "mihomo", "claude"}
 
 
 class RequestError(Exception):
@@ -192,9 +188,14 @@ def proxy_input(body, key):
 def deployment_request(body, *, automatic=False):
     custom = automatic and isinstance(body, dict) and bool(body.keys() & {"first_hop", "first_hop_import"})
     required = ("env", "mounts") if custom else ("env", "subscription", "node", "mounts")
+    client = automatic and isinstance(body, dict) and "client" in body
+    if client:
+        required = ("env", "mounts", "client", "node")
     if not automatic:
         required += ("egress_ip", "timezone")
     source = ("first_hop", "first_hop_import") if custom else ("subscription_file",)
+    if client:
+        source = ()
     legacy = () if automatic else ("agentspeed", "assets")
     fields(body, (*required, "landing", "landing_import", *source, *legacy), required)
     landing = proxy_input(body, "landing")
@@ -212,7 +213,12 @@ def deployment_request(body, *, automatic=False):
         "mounts": [absolute_path(path) for path in paths],
         "maintenance": False,
     }
-    if custom:
+    if client:
+        if (not isinstance(body["client"], str) or body["client"] not in panel.CLIENTS
+                or not isinstance(body["node"], str) or not re.fullmatch(r"[0-9a-f]{64}", body["node"])):
+            raise RequestError("请重新选择运行中的客户端和首跳节点。")
+        output.update(client=body["client"], node=body["node"])
+    elif custom:
         output["first_hop"] = proxy_input(body, "first_hop")
     else:
         output["subscription"] = value_text(body["subscription"], 512, "请选择订阅。")
@@ -261,7 +267,8 @@ def public_record(record):
         for step in record["steps"]
     ]
     return {"state": state, "steps": steps, "deployed": record.get("deployed") is True,
-            "pairing": record.get("pairing"), "login": record.get("login")}
+            **(engine.deployment_evidence(record) if state == "complete" and record.get("deployed") is True else {}),
+            "readiness": record.get("readiness"), "login": record.get("login")}
 
 
 def local_request(body):
@@ -284,11 +291,66 @@ def local_request(body):
     return body
 
 
+def terminal_command(kind, name):
+    home = Path.home().resolve()
+    local.runtime.clean_path(str(home))
+    if kind == "host":
+        host = local.envs.managed(home, name)
+        with checkup.exclusive():
+            local.require_records(name)
+            if local.status(name)["state"] not in ("idle", "complete"):
+                raise RequestError("请先完成主机环境部署。", 409)
+            row = hosts.inspect(host, None)
+            if row["checks"].get("cli") is False:
+                raise RequestError("请核对 Claude Code 2.1.332 并更新主机入口。", 409)
+            if not row["ready"] or not all(row["checks"].get(k) is True for k in ("listener", "reject", "webrtc")):
+                raise RequestError("请先检查主机入口、网络和浏览器防护。", 409)
+            workspace = release.directory(home / "DevTools/workspaces" / ("claude-" + name))
+            return ["/usr/bin/env", "-C", str(workspace), str(host.launcher)]
+
+    with ExitStack() as lease:
+        _, idle = deployment_lock(name, lease)
+        target = instances.discover()[0].get(name)
+        if not idle or not target or not maintenance.managed(name) or engine.status(name)["state"] not in ("idle", "complete"):
+            raise RequestError("请先完成受管 VM 的部署。", 409)
+        ctx, owner = maintenance.vm_context(name)
+        state = ctx["state_dir"]
+        ctl = state / "ctl.sh"
+        if target.directory != state or not instances.trusted(ctl, private=True, executable=True):
+            raise RequestError("无法确认 VM 启动入口。", 409)
+        actual = guest.check_owned(ctx, owner)
+        if actual[ctl] != guest.control_digest(ctx, ctl):
+            raise RequestError("请停止 VM，在 VM 首页底部的「维护」中更新控制脚本。", 409)
+        panel.readiness_epoch(state / ".vm-lifecycle.lock")
+        if target.vm_state() != "Running":
+            raise RequestError("请先启动 VM 并刷新状态。", 409)
+        return [str(ctl), "claude"]
+
+
+def open_terminal(argv):
+    # Keep the program fixed and let Terminal create a new window.
+    script = """on run argv
+tell application id "com.apple.Terminal"
+    do script (item 1 of argv)
+    activate
+end tell
+end run"""
+    try:
+        subprocess.run(["/usr/bin/osascript", "-e", script, shlex.join(argv)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"}, timeout=20, check=True)
+    except subprocess.TimeoutExpired:
+        raise RequestError("等待终端超时，请先查看是否已打开，避免重复启动。", 504) from None
+    except (OSError, subprocess.SubprocessError):
+        raise RequestError("无法打开终端。请在系统设置的「隐私与安全性 → 自动化」中允许控制终端，或复制命令手动运行。", 503) from None
+
+
 class Server(ThreadingHTTPServer):
     def __init__(self, engine):
         self.engine = engine
         self.lock = threading.RLock()
         self.nonce = secrets.token_urlsafe(24)
+        self.route_key = secrets.token_bytes(32)
         self.write_token = secrets.token_urlsafe(32)
         self.page = panel.render_page(self.nonce, "console")
         self.panels = {}
@@ -298,6 +360,7 @@ class Server(ThreadingHTTPServer):
         self.invalid = {}
         self.job = self.local_job = None
         self.terminal_flags = None
+        self.next_terminal = 0
         self.checking = self.maintaining = False
         self.pending_online = None
         self.ny_guide = None
@@ -376,13 +439,46 @@ class Server(ThreadingHTTPServer):
         except Exception:
             raise RequestError("无法读取兼容订阅。请检查文件格式、权限与本地缓存，再重新检测。", 422) from None
 
+    def client_nodes(self, body):
+        fields(body, ("client", "port", "secret"), ("client",))
+        key = body["client"]
+        if not isinstance(key, str) or key not in panel.CLIENTS:
+            raise RequestError("请刷新代理客户端。")
+        auth = None
+        if "secret" in body or "port" in body:
+            fields(body, ("client", "port", "secret"), ("client", "port", "secret"))
+            auth = {"port": body["port"], "secret": body["secret"]}
+        try:
+            client = panel.Client(key, auth)
+        except panel.ClientError as error:
+            raise RequestError(str(error), 422) from None
+        except panel.CLIENT_ERRORS:
+            raise RequestError("无法核验本机客户端，请检查控制器状态和版本。", 422) from None
+        if auth:
+            try:
+                path = panel.client_file(key)
+                guest_assets.private_dir(path.parent)
+                if os.path.lexists(path):
+                    panel.client_credentials(key, validate_only=True)
+                guest_assets.atomic_write(path, json.dumps(auth).encode())
+            except panel.CLIENT_ERRORS:
+                raise RequestError("无法安全保存授权，请核对本人专属授权目录与文件权限。", 422) from None
+        return {"nodes": [{"value": value, "label": name} for value, name in client.nodes.items()]}
+
     def auto_prepare(self, body, host, *, measure_only=False):
         if not isinstance(body, dict):
             raise RequestError("请提交一个节点。")
         body = dict(body)
         resume = body.pop("resume", None) if host and not measure_only else None
+        rebind = not host and "rebind" in body
+        if rebind and body.pop("rebind") is not True:
+            raise RequestError("请从原实例重新选择首跳。")
         seen = None if measure_only else body.pop("seen_exit", None)
         request = deployment_request(body, automatic=True)
+        if rebind:
+            request["rebind"] = True
+        if host and "client" in request:
+            raise RequestError("此客户端仅适用于 VM。")
         if request["mounts"]:
             raise RequestError("自动部署不接受新增共享目录。")
         if host and ((not measure_only and type(resume) is not bool) or "subscription_file" in request
@@ -396,6 +492,11 @@ class Server(ThreadingHTTPServer):
             measured = egress.measure(request)
             # The route contains credentials. Only return the public observation.
             observation = {"egress_ip": measured["egress_ip"], "timezone": measured["timezone"]}
+            if "client" in request:
+                identity = json.dumps([request["env"], rebind, measured["source_digest"], measured["landing"]], sort_keys=True)
+                observation["proof"] = hmac.digest(self.route_key, identity.encode(), "sha256").hex()
+                if not measure_only and seen != observation:
+                    raise RequestError("客户端、节点、落地或出口已变化，请重新检测。", 409)
             meta = measured.pop("meta", {})
             if measure_only:
                 return {**observation, "meta": meta}
@@ -407,6 +508,8 @@ class Server(ThreadingHTTPServer):
             else:
                 result = self.prepare(measured)
             return {**result, **observation, "meta": meta}
+        except panel.MissingRule:
+            raise RequestError("请先在客户端添加首跳规则，重载后刷新节点并重新检测。", 428) from None
         except SetupError as error:
             raise RequestError(public_text(str(error), "未能确认双跳出口。"), 422) from None
         finally:
@@ -427,7 +530,7 @@ class Server(ThreadingHTTPServer):
                         and public_text(m, hide_paths=False) == m for m in mounts)
                     or len(mounts) != len(request["mounts"])
                     or any(not Path(m).is_absolute() for m in mounts)
-                    or len({plan["host_port"], *ports.values()}) != 4
+                    or len({plan["host_port"], *ports.values()}) != len(engine.GUEST_PORTS) + 1
                     or set(ports) != engine.GUEST_PORTS
                     or not all(type(v) is int and 0 < v <= 65535 for v in [plan["host_port"], *ports.values()])
                     or type(plan["host_requires_maintenance"]) is not bool
@@ -443,12 +546,17 @@ class Server(ThreadingHTTPServer):
         return {"ticket": ticket, "summary": clean, "requires_maintenance": maintenance,
                 "host_maintenance": plan["host_requires_maintenance"], "vm_maintenance": guest_plan["requires_maintenance"],
                 "mounts": mounts, "host_port": plan["host_port"], "ports": ports,
-                "landing_server": request["landing"]["server"]}
+                **({} if "client" in request else {"landing_server": request["landing"]["server"]})}
 
     def host_api(self, path, body):
         if path == "/api/local/policy":
             fields(body, ())
             return {"rules": local.runtime.required_rules()}
+        if path == "/api/local/checks":
+            fields(body, ("name",), ("name",))
+            # Home needs a passive snapshot, never a ticket authorizing a browser test.
+            items = acceptance.host_report(instance(body["name"]), False)
+            return {"items": [{"title": i["title"], "state": i["state"]} for i in items]}
         if path == "/api/local/list":
             fields(body, ())
             rows = hosts.inventory()
@@ -474,7 +582,7 @@ class Server(ThreadingHTTPServer):
                     raise RequestError("找不到原出口，请切回部署时使用的订阅并重载。", 422)
             return {"groups": [{"value": key, "label": public_text(label)} for key, label in groups.items()]}
         if path == "/api/local/verify":
-            fields(body, ("name","confirmed"), ("name",))
+            fields(body, ("name","confirmed","location"), ("name",))
             name = instance(body["name"])
             host = next((item for item in hosts.envs.discover(Path.home().resolve()) if item.name == name), None)
             if not host:
@@ -483,7 +591,7 @@ class Server(ThreadingHTTPServer):
                 if host.kind == "ny":
                     raise RequestError("请先确认本次原装环境联网检查。", 409)
                 return hosts.inspect(host, hosts.current_handler())
-            result = acceptance.verify_exit(host)
+            result = acceptance.verify_exit(host, location=body.get("location") is True)
             if result.get("online") is False:
                 with self.lock:
                     self.invalidate_evidence("host", name, online_only=True)
@@ -509,7 +617,7 @@ class Server(ThreadingHTTPServer):
             return {"verified": True}
 
     def local_api(self, path, body):
-        if path in ("/api/local/policy", "/api/local/list", "/api/local/options", "/api/local/verify",
+        if path in ("/api/local/policy", "/api/local/checks", "/api/local/list", "/api/local/options", "/api/local/verify",
                     "/api/local/link-preview", "/api/local/link"):
             try:
                 return 200, self.host_api(path, body)
@@ -644,7 +752,7 @@ class Server(ThreadingHTTPServer):
             directory = target.directory.stat()
             files = tuple(local.stamp(target.directory / key) for key in
                           ("env.sh", "ctl.sh", "status-panel.py", "open-claude-browser.sh",
-                           "proxy-tunnel.sh", "asvm-limactl", "pair-orca"))
+                           "proxy-tunnel.sh", "asvm-limactl"))
             epoch = panel.readiness_epoch(target.directory / ".vm-lifecycle.lock")
         except (OSError, ValueError):
             return None
@@ -662,8 +770,8 @@ class Server(ThreadingHTTPServer):
         checks = data.get("checks")
         if not isinstance(checks, dict):
             checks = {}
-        # status omits claude_binary on current collectors. Honor it when supplied.
-        required = (*guest.REQUIRED_STATUS, "orca", "clash_connections")
+        # Legacy collectors may omit claude_binary. Honor it when supplied.
+        required = (*guest.REQUIRED_STATUS, "clash_connections")
         if "claude_binary" in checks:
             required += ("claude_binary",)
         running = (guest.status_state(checks, "vm") == "pass" and checks["vm"].get("value") == "Running")
@@ -687,25 +795,25 @@ class Server(ThreadingHTTPServer):
                 # Replacing the pending tuple also rejects a late successful ready response.
                 self.readiness[env] = None
 
-    def pairing(self, env, targets, saved, *, vm=None):
+    def cached_readiness(self, env, targets, *, vm=None):
         with self.lock:
             cached = self.readiness.get(env)
             if not cached:
                 # Old deployment records have no epoch, file identity or expiry.
-                return {"pairing": saved if env not in self.readiness and saved == "pending" else "unverified"}
+                return {"readiness": "unverified"}
             if cached[1] == "unverified":
-                return {"pairing": "unverified"}
+                return {"readiness": "unverified"}
         target = (targets if targets is not None else instances.discover()[0]).get(env)
         if target and vm is None:
             vm = target.vm_state()
         with self.lock:
             if self.readiness.get(env) is not cached:
-                return {"pairing": "unverified"}
+                return {"readiness": "unverified"}
             if vm != "Running" or cached[0] != self.readiness_stamp(env, target):
                 self.readiness[env] = None
-                return {"pairing": "unverified"}
+                return {"readiness": "unverified"}
             expired = time.monotonic() >= cached[2]
-            return {"pairing": "unverified" if expired else cached[1],
+            return {"readiness": "unverified" if expired else cached[1],
                     "checked_at": cached[3], "expired": expired}
 
     def status(self, env, targets=None, *, resolve=True):
@@ -728,7 +836,7 @@ class Server(ThreadingHTTPServer):
                     "部署记录无法读取。请核对 status.json 归属、权限（0600）与格式，损坏时从可信备份恢复。",
                     "control_blocked": blocked,
                     "deployed": bool(targets and env in targets), "record_error": True,
-                    "pairing": "unverified", "login": "unverified"}
+                    "readiness": "unverified", "login": "unverified"}
         except Exception:
             raise RequestError("当前无法读取部署进度。请稍后重新查询。", 503) from None
         if record == job.get("base_record"):
@@ -739,13 +847,15 @@ class Server(ThreadingHTTPServer):
         elif job.get("error") and state != "running":
             state = "failed"
         deployed = state == "complete" or (state == "action_required" and record["deployed"])
-        pairing = {"pairing": "unverified"}
+        readiness = {"readiness": "unverified"}
         if state != "running":
-            pairing = self.pairing(env, targets, record.get("pairing")) if resolve else {"pairing": record.get("pairing")}
+            readiness = self.cached_readiness(env, targets) if resolve else {"readiness": record.get("readiness")}
         login = record.get("login")
         return {
             "env": env, "state": state, "steps": record["steps"], "error": job.get("error", ""), "deployed": deployed,
-            **pairing,
+            **({key: record[key] for key in ("deployed_version", "verified_at") if key in record}
+               if state == "complete" else {}),
+            **readiness,
             "login": login if login in ("ready", "pending", "unverified") else "unverified",
         }
 
@@ -759,25 +869,27 @@ class Server(ThreadingHTTPServer):
             try:
                 status = self.status(env, targets)
             except RequestError:
-                status = {"state": "action_required", "record_error": True, "pairing": "unverified", "login": "unverified"}
+                status = {"state": "action_required", "record_error": True, "readiness": "unverified", "login": "unverified"}
             target = targets.get(env)
             managed = maintenance.managed(env)
             if not target and not managed and status["state"] in ("idle", "complete"):
                 continue
             deployed = bool(target and status["state"] != "running")
             result.append({"env": env, "state": status["state"], "deployed": deployed,
-                           "pairing": status["pairing"], "login": status["login"],
-                           **{k: status[k] for k in ("record_error", "control_blocked", "checked_at", "expired") if k in status},
+                           "readiness": status["readiness"], "login": status["login"],
+                           **{k: status[k] for k in ("record_error", "control_blocked", "checked_at", "expired",
+                                                     "deployed_version", "verified_at") if k in status},
                            **({"error": status["error"]} if status.get("record_error") and status.get("error") else {}),
-                           "can_pair": deployed and not status.get("record_error") and target.can_pair(env), **({"managed": True} if managed else {})})
+                           **({"managed": True} if managed else {})})
         return {"instances": result}
 
     def control(self, path, env, lease, prior=None):
         with self.lock:
             if self.stopping:
                 raise RequestError("控制台正在关闭。", 503)
-            if self.maintaining and not (self.maintaining == "project" and path in (
-                    "/api/panel/summary", "/api/panel/operation", "/api/panel/status")):
+            passive = path in ("/api/panel/summary", "/api/panel/operation", "/api/panel/status")
+            if self.maintaining and not (self.maintaining in ("project", "terminal") and passive or
+                                         self.maintaining == "terminal" and path == "/api/accept/current"):
                 raise RequestError("正在执行维护，请稍后操作。", 409)
             targets, _ = instances.discover()
             target = targets.get(env)
@@ -807,17 +919,32 @@ class Server(ThreadingHTTPServer):
         try:
             if path in ("/api/accept/read", "/api/accept/test", "/api/accept/current"):
                 return 200, acceptance.vm_report(env, target, controller, path == "/api/accept/test", prior)
+            controls_current = True
+            if path in ("/api/ready", "/api/panel/status") and maintenance.managed(env):
+                ctl = target.directory / "ctl.sh"
+                try:
+                    controls_current = (instances.trusted(ctl, private=True, executable=True)
+                                        and ctl.read_bytes() == (guest.ROOT / "host/ctl.sh").read_bytes())
+                except OSError:
+                    controls_current = False
+                if not controls_current:
+                    with self.lock:
+                        self.readiness[env] = None
+                    if path == "/api/ready":
+                        raise RequestError("请停止 VM，在「维护」中更新控制脚本后核验 Claude Code 2.1.332。", 409)
             if path == "/api/ready":
                 return 200, self.ready(env, target)
             if path == "/api/panel/summary":
                 vm = target.vm_state()
                 state = controller.operation()
                 busy = state["external_lock"] or (state["operation"] or {}).get("state") == "running"
-                pairing = self.pairing(env, targets, status["pairing"],
+                readiness = self.cached_readiness(env, targets,
                                        vm="unknown" if busy or status.get("record_error") else vm)
                 return 200, {"vm": vm, "operation": state["operation"], "external_lock": state["external_lock"],
-                             **pairing}
+                             **readiness}
             code, data = controller.dispatch("/api/" + path.removeprefix("/api/panel/"), authorized=True, lease=lease)
+            if path == "/api/panel/status" and not controls_current and code == 200:
+                data["checks"]["claude_binary"] = {"status": "unknown", "outdated": True}
             if path == "/api/panel/status" and status.get("record_error"):
                 data["record_error"] = True
                 if code == 200:
@@ -831,7 +958,7 @@ class Server(ThreadingHTTPServer):
         with self.lock:
             stamp = self.readiness_stamp(env, target)
             if stamp is None:
-                return {"pairing": "unverified"}
+                return {"readiness": "unverified"}
             # A stop or another verification can supersede this request while ctl runs.
             pending = self.readiness[env] = (stamp, "unverified")
         ctl = str(target.directory / "ctl.sh")
@@ -841,27 +968,50 @@ class Server(ThreadingHTTPServer):
             record = load_json(result.stdout)
             if result.returncode not in (0, 1) or record.get("schema_version") != 1 or type(record.get("ready")) is not bool:
                 raise ValueError
-            pairing = guest.readiness_result(record, result.returncode)
+            readiness = guest.readiness_result(record, result.returncode)
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-            raise RequestError("暂时无法核验 Orca 派单状态。请在实例状态面板查看服务状态。", 503) from None
+            raise RequestError("暂时无法核验环境就绪状态。请在实例状态面板查看服务状态。", 503) from None
         vm = target.vm_state()
         with self.lock:
             current = instances.discover()[0].get(env)
             if (self.readiness.get(env) is not pending or stamp != self.readiness_stamp(env, current)
                     or vm != "Running"):
-                return {"pairing": "unverified"}
+                return {"readiness": "unverified"}
             egress = record.get("egress")
             if (isinstance(egress, dict) and egress.get("checked") is True
                     and egress.get("expected_matched") is False and egress.get("status") == "fail"
                     and egress.get("reason") == "egress_mismatch"):
                 self.invalidate_evidence("vm", env, online_only=True)
             checked_at = panel.now()
-            self.readiness[env] = (stamp, pairing, time.monotonic() + READINESS_TTL, checked_at)
-        return {"pairing": pairing, "checked_at": checked_at}
+            self.readiness[env] = (stamp, readiness, time.monotonic() + READINESS_TTL, checked_at)
+        return {"readiness": readiness, "checked_at": checked_at}
 
     def busy(self):
         return (self.maintaining or self.checking or bool(self.thread and self.thread.is_alive()) or any(self.in_use.values())
                 or any(controller.running() for controller in self.panels.values()))
+
+    def terminal(self, body):
+        keys = ("kind", "name", "confirmed")
+        fields(body, keys, keys)
+        kind, name = body["kind"], instance(body["name"])
+        if kind not in ("vm", "host") or body["confirmed"] is not True:
+            raise RequestError("请明确选择要启动的环境。")
+        with self.lock:
+            if self.stopping or self.busy() or time.monotonic() < self.next_terminal:
+                raise RequestError("正在处理其他操作，请稍后再试。", 409)
+            self.maintaining = "terminal"
+        try:
+            try:
+                argv = terminal_command(kind, name)
+            except hosts.INVALID + (SetupError, hosts.Problem, release.Error):
+                raise RequestError("无法确认启动入口，请刷新状态并检查环境。", 409) from None
+            # The macOS permission prompt must not hold file locks or the server mutex.
+            open_terminal(argv)
+            return {"opened": True}
+        finally:
+            with self.lock:
+                self.next_terminal = time.monotonic() + 1
+                self.maintaining = False
 
     def maintain(self, path, body):
         if path == "/api/maintenance/preview":
@@ -957,7 +1107,8 @@ class Server(ThreadingHTTPServer):
         subject = (kind, name, phase)
         snapshot = None
         with self.lock:
-            if self.stopping or self.maintaining or (not verify and (self.checking or self.thread and self.thread.is_alive())):
+            blocked = self.maintaining and not (verify and self.maintaining == "terminal")
+            if self.stopping or blocked or (not verify and (self.checking or self.thread and self.thread.is_alive())):
                 raise RequestError("请等待部署或检查完成。", 409)
             if online or verify:
                 prior = self.lookup("accept", body["ticket"])
@@ -1034,6 +1185,8 @@ class Server(ThreadingHTTPServer):
                 raise RequestError(str(error), 409) from None
             except hosts.INVALID + (release.Error,):
                 raise RequestError(checkup.UNSAFE, 409) from None
+        if path == "/api/terminal":
+            return 200, self.terminal(body)
         if path == "/api/version":
             fields(body, ())
             return 200, {"version": maintenance.version()}
@@ -1044,22 +1197,27 @@ class Server(ThreadingHTTPServer):
                 raise RequestError(str(error), 409) from None
             except Exception:
                 raise RequestError("无法确认安装归属或维护条件，请检查工具、目录权限和服务状态，再重新预览。", 409) from None
-        if path == "/api/pair":
-            fields(body, ("env", "confirmed"), ("env", "confirmed"))
-            if body["confirmed"] is not True:
-                raise RequestError("请确认打开本机终端。")
-            with self.lock:
-                try:
-                    if self.busy():
-                        raise RequestError("请等待其他任务完成。", 409)
-                    maintenance.pair(instance(body["env"]))
-                except hosts.INVALID + (release.Error, hosts.Problem):
-                    raise RequestError("请确认托管 VM 已启动，或按下方说明手动配对。", 409) from None
-            return 200, {"opened": True}
         if path in ("/api/measure", "/api/local/measure", "/api/prepare", "/api/local/prepare"):
             return 200, self.auto_prepare(body, path.startswith("/api/local/"), measure_only=path.endswith("/measure"))
         if path.startswith("/api/local/") and path != "/api/local/cancel":
             return self.local_api(path, body)
+        if path == "/api/clients":
+            fields(body, ())
+            try:
+                return 200, {"clients": [{"value": key, "label": panel.CLIENTS[key][0]}
+                                         for key in panel.running_clients()]}
+            except panel.CLIENT_ERRORS:
+                raise RequestError("无法检测运行中的代理客户端。", 422) from None
+        if path == "/api/clients/nodes":
+            with self.lock:
+                if self.busy() or self.stopping:
+                    raise RequestError("请等待其他操作完成。", 409)
+                self.checking = True
+            try:
+                return 200, self.client_nodes(body)
+            finally:
+                with self.lock:
+                    self.checking = False
         if path == "/api/catalog":
             fields(body, ("subscription_file",))
             source = absolute_path(body["subscription_file"]) if "subscription_file" in body else None
@@ -1098,7 +1256,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def send_payload(self, code, mime, content):
+    def send_payload(self, code, mime, content, *, policy=None):
         self.send_response(code)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(content)))
@@ -1108,7 +1266,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", panel.content_security_policy(self.server.nonce))
+        self.send_header("Content-Security-Policy", policy or panel.content_security_policy(self.server.nonce))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(content)
@@ -1131,6 +1289,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.is_local((None, [self.server.origin])):
             self.send_json(403, {"error": "本机页面校验未通过。"})
+            return
+        if self.path == "/simulation":
+            nonce = secrets.token_urlsafe(24)
+            page = panel.render_page(nonce, "simulation").replace(
+                f'<meta name="control-token" content="{nonce}">'.encode(), b"")
+            policy = ("sandbox allow-scripts; default-src 'none'; connect-src 'none'; "
+                      f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+                      "img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            self.send_payload(200, "text/html; charset=utf-8", page, policy=policy)
             return
         if self.path != "/":
             self.send_error(404)

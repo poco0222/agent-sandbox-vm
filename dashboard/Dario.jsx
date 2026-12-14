@@ -11,6 +11,7 @@ import hammer from "./assets/dario/hammer.svg";
 
 // Only a fresh, complete audit gets one of the upstream verdict lines.
 const moods = {
+  home: [doze, "我在，随时可以敲我。"],
   idle: [doze, "来，点它。大家都在点。"],
   scanning: [search, "让我用放大镜瞧瞧……"],
   partial: [search, "还有几项没看全，先不下结论。"],

@@ -11,7 +11,7 @@ import { GlassButtonGroup, GlassButtonGroupItem, GlassButtonGroupSeparator } fro
 import { GlassDialog, GlassDialogContent, GlassDialogTitle, GlassDialogDescription, GlassDialogFooter, GlassDialogClose } from "./liquid-glass/glass-dialog";
 import { NavigationGlass } from "./Glass";
 import { Clock, Icon, Rows, State } from "./components.jsx";
-import { Acceptance } from "./Care";
+import VMHome from "./VMHome.jsx";
 import {
   ExitArea,
   ExitReport,
@@ -272,7 +272,7 @@ function Lifecycle({ state, closeConfirm }) {
         <GlassDialogContent className="panel-dialog" tint={.92} initialFocus="#cancel-stop">
           <GlassDialogTitle>确认停止 VM</GlassDialogTitle>
           <GlassDialogDescription>
-            停止 {local?.environment || "当前 VM"} 将先切断反向隧道，并中断 Orca 与 Firefox 会话。
+            停止 {local?.environment || "当前 VM"} 将先切断反向隧道，并中断 Claude Code 与 Firefox 会话。
           </GlassDialogDescription>
           <GlassDialogFooter>
             <GlassDialogClose id="cancel-stop">取消</GlassDialogClose>
@@ -284,8 +284,10 @@ function Lifecycle({ state, closeConfirm }) {
     </>
   );
 }
-/** @param {{env?: string, home?:boolean, Pairing?: React.ComponentType<{env: string, state: import("./api").PairingState, disabled:boolean}>}} props */
-export default function Dashboard({ env = "", Pairing, home = false }) {
+/** @param {{env?:string, item?:import("./api").Instance, change?:React.ReactNode, refreshInstances?:()=>void}} props */
+export default function Dashboard({env = "", item, change, refreshInstances}) {
+  const home = Boolean(env);
+  const [launching, setLaunching] = useState(false);
   const [panel] = useState(() => createPanel(env, !home));
   const { subscribe, getSnapshot, refresh, askStop, cancelStop } = panel;
   useEffect(() => {
@@ -321,7 +323,7 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
   const c = local?.checks || {};
   const stopped = !localError && c.vm?.status === "stopped";
   const busy = Boolean(
-    state.busy || state.opRunning || state.opSubmitting || confirmingStop,
+    launching || state.inspection?.running || state.busy || state.opRunning || state.opSubmitting || confirmingStop,
   );
   const disabled = busy || Boolean(localError) || c.vm?.status !== "pass";
   const issues = local
@@ -343,9 +345,6 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
     )
       isolation = "隔离规则符合 · 待观测连接";
   }
-  const paired = ["ready", "connected", "ready / connected"].includes(
-    c.orca?.value,
-  );
   return (
     <>
       {!env && <header className="appbar">
@@ -367,13 +366,18 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
           </span>
         </div>
       </header>}
-      <main className="wrap">
+      <main className={home ? "wrap vm-home" : "wrap"}>
         <div className="page-head">
-          <div>
-            <h1>{env ? <>{state.opRunning ? "VM 正在启停" : stopped ? "VM 已停止" : localError ? "无法读取 VM" :
-              c.vm?.status === "pass" ? "VM 正在运行" : local ? "检查 VM 状态" : "正在读取 VM…"}<small>{env}</small></> : "检测概览"}</h1>
+          {home ? <div className="vm-title">
+            <h1>{env}</h1>
+            <State tone={!localError && !state.opRunning && c.vm?.status==="pass" ? "good" : ""}>
+              {state.opRunning ? "启停中" : stopped ? "已停止" : localError ? "待确认" :
+                c.vm?.status==="pass" ? "运行中" : local ? "状态未知" : "读取中…"}
+            </State>
+          </div> : <div>
+            <h1>检测概览</h1>
             <div className="health">
-              {!env && <State
+              <State
                 tone={
                   !localError && !state.opRunning && c.vm?.status === "pass"
                     ? "good"
@@ -386,15 +390,7 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
                   : localError
                     ? "待确认"
                     : label(c.vm?.value)}
-              </State>}
-              <span>
-                Orca{" "}
-                {localError
-                  ? "待确认"
-                  : paired
-                    ? "已连接"
-                    : label(c.orca?.value)}
-              </span>
+              </State>
               <span>
                 Firefox{" "}
                 {localError
@@ -407,23 +403,23 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
                 {isolation}
               </span>
             </div>
-          </div>
+          </div>}
           <div className="page-actions">
-            <span className="update-time">
+            {!home && <span className="update-time">
               {localError ? "上次刷新" : "本地刷新"}{" "}
               <Clock value={local?.checked_at} />
-            </span>
+            </span>}
             <GlassButton tint={.82}
               id="refresh"
               aria-busy={state.busy === "refresh"}
               className="quiet"
               disabled={Boolean(
-                state.busy || state.opSubmitting || confirmingStop,
+                state.busy || state.opSubmitting || confirmingStop || launching || state.inspection?.running,
               )}
               onClick={() => refresh()}
             >
               <Icon name="refresh" />
-              {state.busy === "refresh" ? "正在刷新…" : "刷新状态"}
+              {state.busy === "refresh" ? "正在刷新…" : home ? "刷新本地状态" : "刷新状态"}
             </GlassButton>
             {canControl && !(recordError && stopped) && (local || localError || state.opRunning) && (
               <GlassButton material="tinted" pull={false}
@@ -463,15 +459,14 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
           </div>
         )}
         <Lifecycle state={state} closeConfirm={closeConfirm} />
-        {issue && !localError && (!stopped || c[issue]?.status === "fail") && (
+        {!home && issue && !localError && (!stopped || c[issue]?.status === "fail") && (
           <div className="incident">
             <Icon name="alert" />
             <strong>
               {issues.length} 项异常或待确认
             </strong>
             <span>
-              {labels[issue][0]} ·{" "}
-              {buildCheckDetails(issue, local).glance || "未取得完整证据"}
+              {labels[issue][0]} · {buildCheckDetails(issue, local).glance || "未取得完整证据"}
             </span>
             <button onClick={(e) => open(issue, e.currentTarget)}>
               查看证据
@@ -479,17 +474,13 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
             </button>
           </div>
         )}
-        {Pairing && local && !recordError && !localError && !state.opRunning && c.vm?.status==="pass" &&
-          state.pairing.item?.deployed && state.pairing.item.state!=="running" &&
-          <Acceptance key={state.pairing.canVerify ? state.pairing.item?.login : "paused"} kind="vm" name={env} inlineVM login={state.pairing.item?.login}
-            disabled={disabled || !state.pairing.canVerify || state.pairing.checking} onTest={state.markPreviousSamples}/>}
-        {!recordError && (!env || local) && (
+        {!home && !recordError && (
           <div className="workspace">
-            <ExitArea state={state} disabled={disabled} open={open} home={home} />
+            <ExitArea state={state} disabled={disabled} open={open} />
             <FirefoxArea state={state} disabled={disabled} open={open} />
           </div>
         )}
-        {report && (
+        {!home && report && (
           <Report
             kind={report}
             state={state}
@@ -500,8 +491,8 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
             close={close}
           />
         )}
-        {!recordError && local && Pairing &&
-          <Pairing env={env} state={state.pairing} disabled={disabled} />}
+        {home ? <VMHome env={env} initial={item} state={state} refresh={refresh} busy={busy}
+          setLaunching={setLaunching} change={change} refreshInstances={refreshInstances}/> :
         <Checks
           report={report}
           state={state}
@@ -509,14 +500,14 @@ export default function Dashboard({ env = "", Pairing, home = false }) {
           onlyIssues={onlyIssues}
           setOnlyIssues={setOnlyIssues}
           open={open}
-        />
+        />}
       </main>
-      <footer>
+      {!home && <footer>
         <div className="wrap footer-inner">
           <span>刷新状态仅检查本机与客机</span>
           <span>Firefox 参考分仅用于环境自查</span>
         </div>
-      </footer>
+      </footer>}
     </>
   );
 }

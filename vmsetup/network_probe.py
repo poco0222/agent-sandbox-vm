@@ -1,6 +1,7 @@
 """Verify the running Clash controller and correlate a fresh loopback CONNECT."""
 
 import http.client
+import importlib.util
 from ipaddress import ip_address, ip_network
 import json
 import os
@@ -14,6 +15,11 @@ import time
 from . import ActionRequired
 from .network_catalog import LocalFiles, document
 
+
+# Import the same standalone script shipped to deployed instances, never a file from state.
+_spec = importlib.util.spec_from_file_location("status_panel", Path(__file__).resolve().parents[1] / "host/status-panel.py")
+panel = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(panel)
 
 API_LIMIT = 8 * 1024 * 1024
 DOMAIN_RULES = {'DOMAIN', 'DOMAINSUFFIX', 'DOMAINKEYWORD', 'DOMAINREGEX', 'DOMAINWILDCARD', 'GEOSITE'}

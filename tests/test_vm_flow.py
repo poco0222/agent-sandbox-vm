@@ -300,9 +300,9 @@ class VMFlowTest(unittest.TestCase):
                     self.assertFalse(preview['requires_maintenance'])
                     self.assertEqual(preview['landing_server'], TARGET)
                     self.assertIn(f'宿主首跳监听端口 {port}', preview['summary'])
-                    ports = re.search(r'SSH (\d+)，Orca (\d+)，浏览器转发 (\d+)', preview['summary'])
+                    ports = re.search(r'SSH (\d+)，浏览器转发 (\d+)', preview['summary'])
                     self.assertIsNotNone(ports, preview['summary'])
-                    self.assertEqual(len({port, *map(int, ports.groups())}), 4)
+                    self.assertEqual(len({port, *map(int, ports.groups())}), 3)
                     subscribed = clash / 'profiles/fixture.yaml'
                     valid = subscribed.read_bytes()
                     subscribed.write_text(json.dumps({'proxies': [dict(PROXY, type='ss')]}))

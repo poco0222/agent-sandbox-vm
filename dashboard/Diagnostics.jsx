@@ -105,7 +105,7 @@ function sourceStatus(status) {
   };
   return Object.hasOwn(labels, status) ? labels[status] : "状态未知";
 }
-function expired(s) {
+export function expired(s) {
   return Boolean(
     s && (s.stale || Date.now() - Date.parse(s.checked_at) >= 300000),
   );
@@ -116,7 +116,7 @@ function reachabilityText(s) {
   if (s.reachability === "unreachable") return "公网不可达";
   return s.status === "not_run" ? "未检测" : "待确认";
 }
-export function ExitArea({ state, disabled, open, home }) {
+export function ExitArea({ state, disabled, open }) {
   const s = state.lastSample,
     pending = state.busy === "probe",
     stopped = state.local?.checks?.vm?.status === "stopped";
@@ -223,7 +223,7 @@ export function ExitArea({ state, disabled, open, home }) {
           <Icon name="refresh" />
           {pending ? "正在检测…" : s ? "重新检测出口" : "检测出口"}
         </GlassButton>
-        {!home && state.canControl && (
+        {state.canControl && (
           <div className="auto" id="auto-egress" aria-busy={state.busy === "preference"}>
             <Switch label="打开时自动检测" size="sm" theme="dark" color="#34865c"
               key={state.probeError === "preference_failed" ? "reset" : "saved"}

@@ -12,7 +12,7 @@ from native.runtime import node_digest
 
 from . import ActionRequired, SetupError
 from .network_catalog import catalog_sources, helper, valid_auth, wireguard_node
-from .network_probe import verify_connection
+from .network_probe import panel, verify_connection
 
 
 PROXY_OPTIONS = {
@@ -207,7 +207,43 @@ def _plan(request, *, host_port=None):
     return plan, chain, dict(proxy, name=chain[-1]), landing
 
 
+def client_route(request, *, measure=False):
+    key = request['client']
+    if (not isinstance(key, str) or key not in panel.CLIENTS or request.get('subscription_file') is not None
+            or {'first_hop', 'subscription'} & request.keys()):
+        raise ActionRequired('请仅选择一个运行中的客户端和具体节点。')
+    landing = validate_landing(request.get('landing'), allow_domain=True)
+    if landing['type'] in UDP_TYPES:
+        raise ActionRequired('此客户端暂不支持 WireGuard 或 Hysteria2 落地，请选择 TCP 落地。')
+    try:
+        ip = IPv4Address(landing['server'])
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
+            raise ValueError
+    except ValueError:
+        raise ActionRequired('此客户端仅支持落地公网 IPv4，暂不支持域名。') from None
+    try:
+        route = panel.Client(key).route(str(ip), landing['port'], request['node'])
+        if not measure and request.get('source_digest') != route.binding:
+            raise ActionRequired('首跳或落地绑定已变化，请重新检测。')
+        return route
+    except panel.MissingRule:
+        if measure:
+            raise
+        raise ActionRequired('首跳规则已变化，请重新检测。') from None
+    except panel.ClientError as error:
+        raise ActionRequired(str(error)) from None
+    except ActionRequired:
+        raise
+    except panel.CLIENT_ERRORS:
+        raise ActionRequired('无法核验本机客户端，请检查授权并刷新节点。') from None
+
+
 def preview(request) -> dict:
+    if 'client' in request:
+        route = client_route(request)
+        return {'port': route.listener, 'changed': False, 'requires_maintenance': False,
+                'requires_relaunch': False, 'summary': panel.CLIENTS[route.key][0] + ' 已固定首跳，部署时将复查连接。',
+                'fingerprint': route.binding, 'first_hop_sha256': route.binding}
     plan, chain, _, _ = _plan(request)
     return {'port': plan.port, 'changed': plan.changed, 'requires_maintenance': plan.changed,
             'requires_relaunch': plan.requires_relaunch, 'summary': plan.summary, 'fingerprint': plan.preview_digest,
@@ -215,6 +251,16 @@ def preview(request) -> dict:
 
 
 def ensure_first_hop(request, *, expected_fingerprint=None, expected_first_hop_sha256=None) -> int:
+    if 'client' in request:
+        route = client_route(request)
+        if (expected_first_hop_sha256 != route.binding
+                or expected_fingerprint is not None and expected_fingerprint != route.binding):
+            raise ActionRequired('首跳绑定已更改，请重新预览。')
+        try:
+            with route.connect():
+                return route.listener
+        except panel.CLIENT_ERRORS:
+            raise ActionRequired('未核实本次连接经过所选首跳，请检查客户端和落地服务。') from None
     plan, chain, proxy, landing = _plan(request)
     if expected_fingerprint is not None and plan.preview_digest != expected_fingerprint:
         raise ActionRequired('Clash 配置自确认后发生变化，请重新预览并确认维护影响。')

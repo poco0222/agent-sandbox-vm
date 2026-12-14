@@ -1,5 +1,6 @@
 """Fresh local or explicitly authorized measurements. Never infer an authentication state."""
 import ipaddress
+import json
 from pathlib import Path
 import re
 import socket
@@ -7,7 +8,7 @@ import subprocess
 import time
 
 from native import environments, install, runtime
-from . import browser_probe, checkup, guest, hosts, instances, local
+from . import browser_probe, checkup, egress, guest, hosts, instances, local
 from .checkup import row
 
 DRIFT = '环境、服务或浏览器已变化。本轮结果已作废，请重新检查。'
@@ -112,7 +113,15 @@ def web_egress(host, tools, checks, route, before):
     return state, runtime.IPV6_DETAILS[signal]
 
 
-def verify_exit(host):
+def exit_location(port):
+    result = subprocess.run(['/usr/bin/curl', '-q', '--noproxy', '', '--proxy', runtime.proxy_url(port),
+                             '--fail', '--silent', '--max-time', '10', '--max-filesize', '32768',
+                             'https://ipinfo.io/json'], capture_output=True, timeout=12, check=True,
+                            env={'PATH': '/usr/bin:/bin'})
+    return egress.observation(json.loads(result.stdout))
+
+
+def verify_exit(host, *, location=False):
     before = host_snapshot(host)
     result = hosts.inspect(host, hosts.current_handler())
     checks = result['checks']
@@ -122,6 +131,18 @@ def verify_exit(host):
             tools = {'nc':'/usr/bin/nc','curl':'/usr/bin/curl'}
             _, result['ipv6Probe'] = web_egress(host, tools, checks, local_route(), before)
             result['online'] = True
+            if location:
+                if before != host_snapshot(host):
+                    raise hosts.Problem(DRIFT)
+                # Only an explicitly requested, ipify-verified address may leave this check.
+                _, _, _, port, expected, _ = host.data()
+                result['exit'] = {'egress_ip': str(expected)}
+                observed = exit_location(port)
+                if observed['egress_ip'] == str(expected):
+                    result['exit'] = observed
+                else:
+                    result['online'] = False
+                    result['location_mismatch'] = True
         except hosts.INVALID:
             pass
         if before != host_snapshot(host):
@@ -139,7 +160,10 @@ def host_report(name, online, guide=None):
     inspected = hosts.inspect(host, None)
     route = local_route()
     checks = inspected['checks']
-    items = [row('主机应用与命令', flag(not local.dependencies()), '检查 Chrome、Clash Verge 和 Claude Code 可执行文件。'),
+    apps_ok = all(local.deps.installed(app) for app in local.deps.APP_EXECUTABLES)
+    items = [row('主机应用与命令', flag(apps_ok and (ny or local.deps.installed(local.deps.CLI))),
+                 '检查 Chrome 和 Clash Verge，原装命令版本不受管。' if ny else
+                 '检查 Chrome、Clash Verge 和官方 Claude Code 2.1.332。'),
              row('专用入口', 'found' if ny and inspected['ready'] else flag(inspected['ready']),
                  '仅识别原装入口结构，不执行脚本或确认脚本版本。' if ny else '核对入口、发布记录与专用账号目录。')]
     browser = 'unknown'
@@ -156,18 +180,17 @@ def host_report(name, online, guide=None):
             isolated = bool(identity)
             if items[0]['state'] == 'pass':
                 tools = install.installed_tools(home)
-                path = install.release_path(host.state, host.entry, host.config, tools, name)[0]
                 blocked = ('ANTHROPIC_API_KEY','ALL_PROXY','CLAUDE_CONFIG_DIR','NODE_OPTIONS','OPENAI_API_KEY','OPENAI_OTHER')
                 kept = ('CLAUDE_CODE_ENTRYPOINT','CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS')
                 sample = runtime.isolated_env(port, dict.fromkeys(blocked + kept, 'fixture'))
-                contract = (host.entry.read_bytes() == install.entry_script(path, host.config)
+                contract = (checks.get('cli')
                             and not set(blocked).intersection(sample) and all(sample.get(k) == 'fixture' for k in kept)
                             and sample.get('HTTPS_PROXY') == runtime.proxy_url(port))
     items += [
         row('专用资料与账号目录', flag(isolated), '核对原装资料路径和账号目录权限。' if ny else '检查目录归属、权限及与其他环境的重叠。'),
         row('命令环境隔离', 'manual' if ny else flag(contract),
             '原装脚本未执行。可在可信原入口核对变量过滤，勿粘贴变量值。' if ny else
-            '核对入口版本与合成变量过滤，包括 OPENAI_*、NODE_OPTIONS 和 Orca 必需变量。版本不一致请先维护入口。'),
+            '核对入口版本与合成变量过滤，包括 OPENAI_*、NODE_OPTIONS 和 Claude Code 会话变量。版本不一致请先维护入口。'),
         row('专用监听与拒绝规则', flag(checks.get('reject') and checks.get('listener')), '核对本地监听、分组与规则优先级。'),
         row('TUN 已启用', flag(checks.get('tun')), '来自当前生效配置。'),
         row('代理配置禁用 IPv6', flag(checks.get('ipv6')), '仅代表生效配置。'),
@@ -221,10 +244,10 @@ def host_report(name, online, guide=None):
 
 
 def vm_observation(checks):
-    watched = (*guest.REQUIRED_STATUS, 'orca', 'claude_binary', 'clash_connections')
+    watched = (*guest.REQUIRED_STATUS, 'claude_binary', 'clash_connections')
     return (checks.get('browser'), checks.get('guest_tz'), checks.get('clash_rules', {}).get('fingerprint'),
             tuple(checks.get(k,{}).get('pid') for k in ('vm_agent','tunnel_agent')),
-            tuple(checks.get(k,{}).get('value') for k in ('host_proxy','tunnel_listener','orca')),
+            tuple(checks.get(k,{}).get('value') for k in ('host_proxy','tunnel_listener')),
             tuple(guest.status_state(checks, k) for k in watched),
             checks.get('clash_connections', {}).get('fingerprint'))
 
@@ -302,14 +325,13 @@ def vm_report(name, target, controller, online, prior=None):
             raise hosts.Problem(DRIFT)
     browser = checks.get('browser', {})
     idle = guest.idle_connections(checks.get('clash_connections', {}))
-    unpaired = state('orca') == 'fail' and checks['orca'].get('value') == 'unpaired'
     session = browser.get('value') if browser.get('status') == 'info' else None
     if session not in ('active','inactive'):
         session = 'unknown'
     browser_command = (f"~/DevTools/state/{name}-vm/ctl.sh browser" if target.directory.name == name + "-vm"
                        else "该实例控制目录中的 ./ctl.sh browser")
     return [group('运行与服务依赖', '复用该实例的服务检查。', ('vm','VM 运行状态'),
-                  ('orca-serve.service','Orca 服务'), ('mihomo.service','Mihomo 服务')),
+                  ('mihomo.service','Mihomo 服务')),
             group('项目挂载与环境变量', '只读挂载边界和客机环境检查。', ('mount_boundary','项目挂载'),
                   ('claude_env_hygiene','客机环境变量')),
             group('防火墙和隧道', '防火墙规则检查未模拟断网故障。', ('firewall','防火墙'), ('tunnel_listener','隧道监听')),
@@ -322,14 +344,11 @@ def vm_report(name, target, controller, online, prior=None):
             row('首跳活动连接', 'untested' if idle else state('clash_connections'),
                 '未观测到活动连接，可继续联网采样。' if idle else '核对当前活动连接是否经过预期首跳。'),
             row('客机时区', state('guest_tz'), '核对客机系统、用户和 Firefox 启动脚本的时区。'),
-            row('Orca 配对', 'manual' if unpaired else state('orca'),
-                '尚未配对，可继续检测。' if unpaired else '仅反映本机配对状态，派单就绪需单独核验。'),
             row('VM 启动服务', state('vm_agent'), '核对宿主 VM 启动服务。'),
             row('nftables 服务', state('nftables.service'), '核对客机防火墙服务。'),
             row('systemd-networkd 服务', state('systemd-networkd.service'), '核对客机网络服务。'),
             row('客机语言环境', state('guest_locale'), '核对客机系统与用户语言设置。'),
             row('systemd 服务加固', state('systemd_hardening'), '核对防火墙持久化和网络服务启动顺序。'),
-            row('Orca 用量设置', state('orca_usage'), '核对客机 Orca 用量采集设置。'),
             row('联网、固定出口与时区', command, '仅采信本次客机出口实测。'),
             row('Firefox WebRTC 实测', ice, icedetail),
             row('Firefox 与命令端出口一致', 'manual', '使用该 VM 的 Firefox 访问 ipinfo.io/json，与实例出口明细对照。宿主浏览器不作证据。')], before

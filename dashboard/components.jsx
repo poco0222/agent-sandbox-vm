@@ -1,5 +1,5 @@
 import React from "react";
-import { time } from "./panel.js";
+import { time, exitRegion } from "./panel.js";
 
 const paths = {
   terminal: (
@@ -120,6 +120,28 @@ export function Rows({ items }) {
     </dl>
   );
 }
+export function ExitSummary({sample, status, busy, disabled, onCheck, children}) {
+  return <section className="exit-summary" aria-label="公网出口">
+    <div>
+      <dl>
+        <div><dt>公网 IP</dt><dd>{sample?.egress_ip || "未检测"}</dd></div>
+        <div><dt>出口地区</dt><dd>{exitRegion(sample?.meta) || "—"}</dd></div>
+        <div><dt>出口时区</dt><dd>{sample?.timezone || "—"}</dd></div>
+      </dl>
+      <div className="exit-note" role="status">
+        {status}
+        {sample?.checked_at && <span>{time(sample.checked_at)}</span>}
+      </div>
+    </div>
+    <div className="exit-control">
+      <button type="button" className="quiet" disabled={disabled || busy} aria-busy={busy} onClick={onCheck}>
+        <Icon name="refresh"/>{busy ? "正在检测…" : "联网检测出口"}
+      </button>
+      {children}
+    </div>
+  </section>;
+}
+
 export function Facts({ items }) {
   return (
     <div className="facts">

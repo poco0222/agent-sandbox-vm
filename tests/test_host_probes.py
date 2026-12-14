@@ -16,6 +16,16 @@ from test_host_environments import HostCase
 
 
 class NetworkEvidence(unittest.TestCase):
+    def test_exit_location_uses_only_the_dedicated_proxy_and_public_fields(self):
+        report = dict(ip='8.8.8.8', timezone='Asia/Tokyo', country='JP', city='Tokyo', extra='private')
+        with patch('subprocess.run', return_value=SimpleNamespace(stdout=json.dumps(report))) as fetch:
+            self.assertEqual(acceptance.exit_location(1234), dict(egress_ip='8.8.8.8', timezone='Asia/Tokyo',
+                                                                  meta=dict(country='JP', city='Tokyo')))
+            args = fetch.call_args.args[0]
+            self.assertEqual(args[args.index('--proxy')+1], 'http://127.0.0.1:1234')
+            self.assertEqual(args[args.index('--noproxy')+1], '')
+            self.assertEqual(args[-1], 'https://ipinfo.io/json')
+
     def test_route_lookup_is_separate_and_numeric(self):
         valid = b'   route to: ::\ndestination: default\n  interface: en0\n'
         missing = b'route: writing to routing socket: not in table\n'
@@ -127,6 +137,12 @@ class NYEvidence(HostCase):
         self.chrome=self.mock(patch.object(runtime,'chrome_running',return_value='matching'))
         self.mock(patch.object(runtime,'user_processes',return_value=[]))
         self.subject=dict(kind='host',name='ny',phase='before')
+
+    def test_ny_does_not_require_managed_cli(self):
+        (self.mac.bin / 'claude').write_text('2.1.341')
+        with patch('native.dependencies.resolve_cli', side_effect=AssertionError):
+            self.assertEqual(self.post('accept/read',self.subject)['items'][0]['state'], 'pass')
+            self.assertTrue(self.post('local/list')['hosts'][0]['ready'])
 
     def test_ny_immutable_and_inconclusive_denies_browser(self):
         self.mock(patch.object(runtime,'ipv6_probe',return_value='tls'))
@@ -251,6 +267,28 @@ class HostComparison(HostCase):
 
     def detail(self):
         return self.post('local/verify',{'name':self.subject['name'],'confirmed':True})
+
+    def test_location_is_opt_in_and_cannot_hide_an_exit_change(self):
+        body = dict(name='ny', confirmed=True, location=True)
+        with patch.object(acceptance, 'exit_location') as locate:
+            self.post('local/verify', dict(body, confirmed=False), expected=409)
+            self.assertNotIn('exit', self.detail())
+            with patch.object(runtime, 'check_proxy', side_effect=runtime.SetupError):
+                self.assertNotIn('exit', self.post('local/verify', body))
+            locate.assert_not_called()
+            locate.side_effect = OSError
+            partial = self.post('local/verify', body)
+            self.assertEqual(partial['exit'], {'egress_ip':'203.0.113.8'})
+            locate.side_effect = None
+            locate.return_value = dict(egress_ip='203.0.113.8', timezone='Asia/Tokyo')
+            match = self.post('local/verify', body)
+            self.assertTrue(match['online'])
+            self.assertEqual(match['exit'], locate.return_value)
+            locate.return_value = dict(egress_ip='203.0.113.9', timezone='Asia/Tokyo')
+            mismatch = self.post('local/verify', body)
+            self.assertFalse(mismatch['online'])
+            self.assertTrue(mismatch['location_mismatch'])
+            self.assertEqual(mismatch['exit'], {'egress_ip':'203.0.113.8'})
 
     def test_explicit_consent_both_views_and_managed(self):
         report=self.post('accept/read',self.subject)

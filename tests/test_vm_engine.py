@@ -20,7 +20,7 @@ from vmsetup import ActionRequired, SetupError, engine, network, web
 FIXTURE_VALUE = 'example-only-credential'
 FIRST_HOP_NODE = '具体首跳节点'
 FIRST_HOP_SHA256 = sha256(FIRST_HOP_NODE.encode()).hexdigest()
-PORTS = {'SSH_LOCAL_PORT': 22340, 'ORCA_PORT': 22341, 'BROWSER_VNC_PORT': 22342}
+PORTS = {'SSH_LOCAL_PORT': 22340, 'BROWSER_VNC_PORT': 22342}
 SEQUENCE = ['catalog', 'preview', 'first_hop', 'prepare', 'create', 'network', 'first_hop',
             'verify_egress', 'apps', 'verify']
 
@@ -48,7 +48,7 @@ class EngineTests(unittest.TestCase):
         self.guest_preview = MagicMock(return_value=self.guest_plan)
         self.ctx = object()
         self.calls.prepare.return_value = self.ctx
-        self.calls.verify.return_value = {'deployed': True, 'pairing': 'pending', 'state_dir': FIXTURE_VALUE}
+        self.calls.verify.return_value = {'deployed': True, 'readiness': 'ready', 'state_dir': FIXTURE_VALUE}
         self.enter(patch.object(engine, 'network', SimpleNamespace(catalog=self.calls.catalog,
                             preview=self.calls.preview, ensure_first_hop=self.calls.first_hop,
                             validate_landing=engine.network.validate_landing)))
@@ -71,7 +71,7 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(plan['requires_maintenance'])
         self.assertIn('7897', plan['summary'])
         self.assertIn('新建 VM 和磁盘', plan['summary'])
-        self.assertIn('SSH 22340，Orca 22341，浏览器转发 22342', plan['summary'])
+        self.assertIn('SSH 22340，浏览器转发 22342', plan['summary'])
         self.assertEqual(plan['first_hop_sha256'], FIRST_HOP_SHA256)
         self.assertEqual(plan['guest'], self.guest_plan)
         self.guest_preview.assert_called_once_with(engine._validated(request()), 7897)
@@ -135,7 +135,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.calls.prepare.call_args.kwargs['expected_preview'], self.guest_plan)
 
     def test_guest_changes_after_lock_require_a_new_confirmation(self):
-        for changes in ({'instance': 'existing'}, {'ports': {**PORTS, 'ORCA_PORT': 22343}},
+        for changes in ({'instance': 'existing'}, {'ports': {**PORTS, 'BROWSER_VNC_PORT': 22343}},
                         {'requires_maintenance': True}):
             with self.subTest(changes=changes):
                 self.guest_preview.side_effect = None
@@ -235,8 +235,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.names(), SEQUENCE)
         guest_request = {**engine._validated(request()), '_first_hop_sha256': FIRST_HOP_SHA256}
         self.calls.prepare.assert_called_once_with(guest_request, 7897, expected_preview=self.guest_plan, report=ANY)
-        self.calls.verify.assert_called_once_with(self.ctx)
-        self.assertIn('Orca 派单待配对', engine.status('unit-vm')['steps'][-1]['message'])
+        self.calls.verify.assert_called_once_with(self.ctx, ANY)
+        self.assertIn('安装及必检项已完成', engine.status('unit-vm')['steps'][-1]['message'])
         self.assertNotIn(FIXTURE_VALUE, (self.directory / 'status.json').read_text())
         self.assertNotIn(FIRST_HOP_SHA256, (self.directory / 'status.json').read_text())
         self.assertEqual(self.directory.stat().st_mode & 0o777, 0o700)
@@ -248,8 +248,9 @@ class EngineTests(unittest.TestCase):
         source = self.home / 'package'
         data = b'valid'
         package = {'path': str(source), 'sha256': sha256(data).hexdigest()}
-        config = request(assets={'orca': package}, maintenance=True)
-        with self.assertRaisesRegex(SetupError, 'orca 材料不存在'):
+        self.enter(patch.object(engine.guest_assets, 'CLAUDE_SHA256', package['sha256']))
+        config = request(assets={'claude': package}, maintenance=True)
+        with self.assertRaisesRegex(SetupError, 'claude 材料不存在'):
             engine.preview(config)
         source.write_bytes(data)
         plan = engine.preview(config)
@@ -265,33 +266,58 @@ class EngineTests(unittest.TestCase):
     def test_app_progress_visible_while_deploying(self):
         snapshots = []
         def download(ctx, report):
-            report('Orca · 第 2 次下载，已接收 128,348,160 字节')
+            report('Claude Code · 第 2 次下载，已接收 128,348,160 字节')
             snapshots.append(engine.status('unit-vm')['steps'][-2])
         self.calls.apps.side_effect = download
         self.assertEqual(engine.run(request())['state'], 'complete')
         self.assertEqual(snapshots[0]['state'], 'running')
         self.assertIn('128,348,160', snapshots[0]['message'])
 
-    def test_saved_deployment_and_pairing_reach_a_new_web_server(self):
-        for pairing in ('pending', 'ready'):
-            self.calls.verify.return_value = {'deployed': True, 'pairing': pairing, 'login': 'unverified',
-                                              'state_dir': FIXTURE_VALUE}
-            completed = engine.run(request())
-            self.assertEqual(engine.status('unit-vm'), completed)
-            self.assertIs(completed['deployed'], True)
-            with web.Server(engine) as reopened:
-                record = reopened.status('unit-vm')
-            self.assertIs(record['deployed'], True)
-            self.assertEqual(record['pairing'], 'unverified' if pairing == 'ready' else pairing)
-            self.assertEqual(record['login'], 'unverified')
-            self.assertNotIn(FIXTURE_VALUE, (self.directory / 'status.json').read_text())
+    def test_saved_deployment_requires_fresh_verification(self):
+        self.calls.verify.return_value['deployed_version'] = '2.1.345'
+        completed = engine.run(request())
+        self.assertEqual(engine.status('unit-vm'), completed)
+        self.assertIs(completed['deployed'], True)
+        with web.Server(engine) as reopened:
+            record = reopened.status('unit-vm')
+        self.assertIs(record['deployed'], True)
+        self.assertEqual(record['readiness'], 'unverified')
+        self.assertEqual(record['login'], 'unverified')
+        self.assertEqual(record['deployed_version'], '2.1.345')
+        self.assertRegex(record['verified_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$')
+        self.assertNotIn(FIXTURE_VALUE, (self.directory / 'status.json').read_text())
 
         ledger = self.directory / 'status.json'
         old_record = {key: completed[key] for key in ('env', 'state', 'steps')}
-        ledger.write_text(json.dumps(old_record))
+        ledger.write_text(json.dumps(dict(old_record, pairing='pending')))
         legacy = engine.status('unit-vm')
         self.assertIs(legacy['deployed'], True)
-        self.assertEqual(legacy['pairing'], 'unverified')
+        self.assertEqual(legacy['readiness'], 'unverified')
+        self.assertNotIn('deployed_version', legacy)
+        self.assertNotIn('verified_at', legacy)
+
+    def test_failed_retry_does_not_reuse_previous_evidence(self):
+        self.calls.verify.return_value['deployed_version'] = '2.1.345'
+        self.assertIn('verified_at', engine.run(request()))
+
+        def fail(ctx, report):
+            report('复用 Firefox 和 noVNC\n正在核验签名')
+            raise SetupError('发布清单签名未通过，未覆盖原程序。')
+
+        self.calls.apps.side_effect = fail
+        result = engine.run(request())
+        self.assertEqual(result, engine.status('unit-vm'))
+        self.assertEqual(result['state'], 'failed')
+        self.assertNotIn('verified_at', result)
+        self.assertNotIn('deployed_version', result)
+        self.assertIn('复用 Firefox', result['steps'][-2]['message'])
+        self.assertIn('未覆盖原程序', result['steps'][-2]['message'])
+        self.calls.apps.side_effect = None
+        self.calls.verify.return_value['deployed_version'] = '2.1.345\n' + FIXTURE_VALUE
+        completed = engine.run(request())
+        self.assertNotIn('deployed_version', completed)
+        self.assertIn('verified_at', completed)
+        self.assertNotIn(FIXTURE_VALUE, (self.directory / 'status.json').read_text())
 
     def test_changed_first_hop_port_blocks_app_installation(self):
         self.calls.first_hop.side_effect = [7897, 7898]
@@ -306,7 +332,8 @@ class EngineTests(unittest.TestCase):
         release = threading.Event()
         results = []
 
-        def block(_ctx):
+        def block(_ctx, report):
+            report('正在启动 VM 和反向隧道')
             entered.set()
             if not release.wait(5):
                 raise RuntimeError('test did not release')
@@ -319,6 +346,7 @@ class EngineTests(unittest.TestCase):
             active = engine.status('unit-vm')
             self.assertEqual(active['state'], 'running')
             self.assertEqual(active['steps'][4]['state'], 'running')
+            self.assertIn('反向隧道', active['steps'][4]['message'])
             self.assertEqual(engine.run(request()), active)
             self.assertEqual(engine.status('another-vm')['state'], 'idle')
             self.calls.prepare.assert_called_once()

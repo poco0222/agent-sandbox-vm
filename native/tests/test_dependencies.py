@@ -1,6 +1,7 @@
 """Exercise the dependency installer without using host applications or the network."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -21,7 +22,9 @@ class DependencyTests(unittest.TestCase):
         self.apps = root / "Applications"
         settings = {"HOME": str(root), "PATH": str(root / "bin"),
                     "ASVM_APPLICATIONS_DIR": str(self.apps)}
+        stub = (deps.DOWNLOADS[deps.CLI][0], hashlib.sha256(b"fixture").hexdigest())
         for guard in (patch.dict(os.environ, settings, clear=True),
+                      patch.dict(deps.DOWNLOADS, {deps.CLI: stub}),
                       patch.object(deps.platform, "system", return_value="Darwin"),
                       patch.object(deps.platform, "machine", return_value="arm64"),
                       patch.object(os, "geteuid", return_value=501)):
@@ -49,6 +52,25 @@ class DependencyTests(unittest.TestCase):
         self.make_executable(Path.home() / ".local/bin/claude")
         with patch.object(deps.subprocess, "run", side_effect=AssertionError), patch("builtins.input", side_effect=AssertionError):
             self.assertEqual(self.run_main([]), 0)
+
+    def test_exact_version_selection_and_override(self):
+        old = Path.home() / "DevTools/cli/claude-code/bin/claude"
+        other = Path.home() / "bin/claude"
+        self.make_executable(old)
+        self.make_executable(other)
+        self.assertNotEqual(old, deps.cli_destination())
+        for version in ("2.1.331", "2.1.341"):
+            other.write_text(version)
+            self.assertEqual(deps.resolve_cli(), str(old.resolve()))
+            with patch.dict(os.environ, {"CLAUDE_BIN": str(other)}):
+                self.assertFalse(deps.installed(deps.CLI))
+                with self.assertRaisesRegex(ValueError, "CLAUDE_BIN"):
+                    deps.install(deps.CLI)
+        old.write_text("2.1.341")
+        self.assertFalse(deps.installed(deps.CLI))
+        self.make_executable(deps.cli_destination())
+        self.assertEqual(deps.resolve_cli(), str(deps.cli_destination().resolve()))
+        self.assertEqual(old.read_text(), "2.1.341")
 
     def test_cli_only_publishes_verified_binary(self):
         dest = deps.cli_destination()

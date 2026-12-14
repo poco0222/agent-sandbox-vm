@@ -72,8 +72,10 @@ def stamp(path):
 
 
 def dependencies():
+    if os.environ.get("CLAUDE_BIN") and not deps.installed(deps.CLI):
+        raise Problem(f"CLAUDE_BIN 必须指向官方 Claude Code {deps.CLI_VERSION}，请修正路径。")
     return [{"name": name, "source": source,
-             "destination": "~/DevTools/cli/claude-code/bin" if name == deps.CLI else "应用程序（手动拖入）"}
+             "destination": f"~/DevTools/cli/claude-code/{deps.CLI_VERSION}/bin" if name == deps.CLI else "应用程序（手动拖入）"}
             for name, (source, _) in deps.DOWNLOADS.items() if not deps.installed(name)]
 
 

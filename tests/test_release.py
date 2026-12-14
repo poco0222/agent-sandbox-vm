@@ -170,9 +170,24 @@ print(launcher.connect())
             body = dict(kind='vm', name=name, remove=False)
             self.assertFalse(self.post('maintenance/preview', body)['changes'])
             ctl = ctx['state_dir'] / 'ctl.sh'
+            launch = dict(kind="vm", name=name, confirmed=True)
+            with patch("vmsetup.web.open_terminal") as opened:
+                self.post("terminal", launch, expected=409)
+                self.server.next_terminal = 0
+                with patch("vmsetup.instances.Target.vm_state", return_value="Running"):
+                    self.assertTrue(self.post("terminal", launch)["opened"])
+                    opened.assert_called_once_with([str(ctl), "claude"])
+                    self.server.next_terminal = 0
+                    with engine._instance_lock(engine._directory(name), create=True):
+                        self.post("terminal", launch, expected=409)
+                    self.assertEqual(opened.call_count, 1)
             ctl.write_bytes(b'previous release')
             owner['controls'][ctl.name] = sha(ctl)
             guest._save_owner(ctx, owner)
+            self.server.next_terminal = 0
+            with patch("vmsetup.web.open_terminal") as opened, patch("vmsetup.instances.Target.vm_state", return_value="Running"):
+                self.post("terminal", launch, expected=409)
+                opened.assert_not_called()
             upgrade = self.post('maintenance/preview', body)
             self.assertIn('更新 ctl.sh', upgrade['changes'])
             self.post('maintenance/apply', dict(ticket=upgrade['ticket'], confirmed=True))

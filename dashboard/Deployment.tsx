@@ -1,12 +1,13 @@
 import {GlassButton} from "./liquid-glass/glass-button";
 import {createInputController} from "@ui-sdk/react/input";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
-import { ArrowRight, Box, Check, ChevronRight, CircleAlert, CirclePause, Globe2, Link2, LoaderCircle, Monitor, RefreshCw, Server, Waypoints } from "lucide-react";
-import { api, stages, type DeploymentState, type Progress } from "./api";
+import { ArrowRight, Check, ChevronRight, CircleAlert, CirclePause, Link2, LoaderCircle, RefreshCw } from "lucide-react";
+import { api, simulation, stages, type DeploymentState, type Progress } from "./api";
+import {demoEnv, firstExample, landingExample} from "./simulation.js";
 import { useExitProbe, type Exit, type ExitProbe } from "./useExitProbe";
-import { formatEgressRegion } from "./panel.js";
-import { vmAction } from "./request";
+import { exitRegion, rememberExit } from "./panel.js";
+import { canRebind, nodeFileError, vmAction } from "./request";
 import Picker from "./Picker";
 import { parseLandingInput } from "./landing";
 import {action} from "./Glass";
@@ -15,15 +16,17 @@ import {GlassTabs} from "./liquid-glass/glass-tabs";
 import {GlassInput, type GlassInputProps} from "./liquid-glass/glass-input";
 import {GlassCounter} from "./liquid-glass/glass-counter";
 import {Checkbox} from "./liquid-glass/controls/Checkbox";
-import {GlassLens} from "./liquid-glass/glass-lens";
+import {GlassSelect} from "./liquid-glass/glass-select";
 import Globe from "./Globe.jsx";
 import css from "./Console.module.css";
+import vm from "./Deployment.module.css";
 
+type Choice = {value:string; label:string};
 export interface Subscription { id: string; label: string; nodes: string[] }
 interface Preview extends Exit {
-  ticket: string; summary: string; requires_maintenance: boolean; landing_server: string;
+  ticket: string; summary: string; requires_maintenance: boolean; landing_server?: string;
   host_maintenance: boolean; vm_maintenance: boolean; mounts: string[]; host_port: number;
-  ports: { SSH_LOCAL_PORT: number; ORCA_PORT: number; BROWSER_VNC_PORT: number };
+  ports: { SSH_LOCAL_PORT: number; BROWSER_VNC_PORT: number };
 }
 
 const protocols = [
@@ -46,147 +49,88 @@ function Field({label, name, ...props}: GlassInputProps & {label:string; name:st
   </div>;
 }
 
-function exitRegion(meta:Exit["meta"]) {
-  const country = meta?.country && /^[A-Z]{2}$/.test(meta.country)
-    ? new Intl.DisplayNames(["zh-CN"], {type:"region"}).of(meta.country) : meta?.country;
-  return formatEgressRegion({...meta, country});
-}
-
-export function RouteSummary({host=false, saved=false, name, node, server, custom=false, waiting=false, probe, result}: {
-  host?:boolean; saved?:boolean; name:string; node:string; server:string; custom?:boolean; waiting?:boolean;
-  probe:ExitProbe; result?:Partial<Exit>;
+export function RouteSummary({probe, result, saved, disabled}: {
+  probe:ExitProbe; result?:Partial<Exit>; saved?:boolean; disabled:boolean;
 }) {
-  const exit = result?.egress_ip ? result : probe.failure ? undefined : probe.result;
-  const current = saved || result ? 0 : probe.step;
-  const meta = exit?.meta;
-  const region = exitRegion(meta);
-  const status = saved ? "沿用原出口" : probe.checking ? "正在检测…" : probe.failure ? "请重新检测" :
-    !node ? (custom ? "待填写首跳" : "待选择首跳") : current===1 ? "待配置落地" :
-    server ? "待补全配置" : "填入 VPS 后自动检测";
-  const rows = [
-    {label:host ? "主机入口" : "虚拟机", icon:host ? Monitor : Box, value:name},
-    ...saved ? [] : [
-      {label:custom ? "首跳 VPS" : "首跳节点", icon:Waypoints, value:node, hint:custom ? "待填写" : waiting ? "待检测订阅" : "待选择"},
-      {label:"落地 VPS", icon:Server, value:server, hint:"待填写"},
-    ],
-  ];
-  return <aside className={css.route} aria-label="部署路径">
-    <div className={css.destination}><Globe meta={meta} historical={false} illustration /></div>
-    <ol>{rows.map(({label,icon:Icon,value,hint},index)=>
-      <li key={label} data-filled={!!value} data-active={index>0 && index===current}>
-        <span className={css.station}><Icon aria-hidden="true"/></span>
-        <span>{label}</span><strong>{value || hint}</strong>
-      </li>)}</ol>
-    <div className={css.outlet} role={current===3 ? undefined : "status"} data-active={current===3}
-      data-phase={probe.failure ? "failed" : probe.checking ? "checking" : exit ? "measured" : "idle"}>
-      {probe.checking ? <LoaderCircle className={css.spinner}/> : probe.failure ? <CircleAlert/> : exit ? <Check/> : <Globe2/>}
-      <span>公网出口</span>
-      <strong>{current===3 && exit ? "已测得，请核对" : exit?.egress_ip || status}</strong>
-      {current!==3 && (region || exit?.timezone) && <span>{[region,exit?.timezone].filter(Boolean).join(" · ")}</span>}
+  const exit = result?.egress_ip ? result : probe.result;
+  const {checking, failure} = probe;
+  const status = checking ? "正在检测…" : failure ? "检测未通过" : saved ? "沿用原出口" : "等待节点";
+  return <aside className={css.route} aria-label="公网出口">
+    <div className={css.destination}><Globe meta={exit?.meta} historical={false} illustration /></div>
+    <div className={css.outlet} data-phase={failure ? "failed" : checking ? "checking" : exit ? "measured" : "idle"}>
+      <div className={css.heading}>
+        <h2>公网出口</h2>
+        {!result && !saved && (exit || failure || checking) &&
+          <button type="button" disabled={disabled} aria-disabled={!!checking} aria-busy={!!checking}
+            onClick={probe.retry}><RefreshCw/>重新检测出口</button>}
+      </div>
+      <div role="status" aria-atomic="true">
+        <strong>{exit?.egress_ip || status}</strong>
+        <p>{exit ? [exitRegion(exit.meta) || "地区未知",exit.timezone].join(" · ") :
+          failure || (simulation ? "选好首跳并填入示例后，自动模拟出口检测" : saved ? "部署前将复核原有连接" : "填好后自动联网，通过 IPinfo 查询出口和时区")}</p>
+      </div>
     </div>
   </aside>;
 }
 
-const stepNames = ["选择首跳", "配置落地", "确认出口", "部署环境"];
-
-export function StepBar({current, back}: {current:number; back?:(step:number)=>void}) {
-  const bar = useRef<HTMLOListElement>(null);
-  const previous = useRef(current);
-  useEffect(()=>{
-    if (previous.current !== current) bar.current?.querySelector<HTMLElement>('[aria-current]')?.focus();
-    previous.current = current;
-  },[current]);
-  return <div className={css.stepRail}><ol className={css.stepBar} ref={bar} aria-label="部署步骤">
-    {stepNames.map((name,index)=>{
-      const step = index + 1;
-      const done = step < current;
-      const content = <><span aria-hidden="true">{done ? <Check/> : step}</span>{name}</>;
-      return <li key={name} data-done={done} aria-current={step === current ? "step" : undefined} tabIndex={step === current ? -1 : undefined}>
-        {step===current && <i data-glass-highlight="" aria-hidden="true"/>}
-        {done && back ? <button type="button" aria-label={"返回"+name} onClick={()=>back(step)}>{content}</button> : content}
-      </li>;
-    })}
-  </ol><GlassLens value={current}/></div>;
-}
-
-export function SetupFields({probe, onServer, children}: {
-  probe:ExitProbe; onServer:(text:string)=>void; children:ReactNode;
+export function DeployAction({host=false, disabled, submitting, text, probe, onDeploy}: {
+  host?:boolean; disabled:boolean; submitting:boolean; text:string; probe?:ExitProbe; onDeploy:()=>void;
 }) {
-  const {step, result, checking, failure} = probe;
-  return <div className={css.panes} data-back={probe.back}>
-    <div hidden={step!==1}>{children}</div>
-    <fieldset hidden={step!==2} disabled={step===1}>
-      <Landing onServer={onServer} invalidate={probe.refresh}/>
-    </fieldset>
-    {step===3 && <section className={css.card} aria-live="polite">
-      <div className={css.heading}>
-        <h2>{checking ? "正在检测公网出口…" : failure ? "请重新检测出口" : "确认公网出口"}</h2>
-        {result && !failure && <button type="button" className={css.link} onClick={probe.refresh}><RefreshCw/>重新检测出口</button>}
-      </div>
-      {failure ? <p className={css.error} role="alert">{failure}</p> : result ? <>
-        <dl className={css.exitFacts}>
-          <dt>公网 IP</dt><dd>{result.egress_ip}</dd>
-          <dt>所在地</dt><dd>{exitRegion(result.meta) || "未获取"}</dd>
-          <dt>时区</dt><dd>{result.timezone}</dd>
-        </dl>
-        <p>请核对出口所在地和时区。若与预期不符，可返回修改节点。</p>
-      </> : <p>正在通过首跳和落地 VPS 查询出口地址和时区。</p>}
-    </section>}
-  </div>;
-}
-
-export function DeployAction({host=false, disabled, submitting, text, hint, probe, server}: {
-  host?:boolean; disabled:boolean; submitting:boolean; text:string; hint:string; probe?:ExitProbe; server:string;
-}) {
-  const step = probe?.step ?? 3;
-  const blocked = disabled || (step===2 && !server) || (step>=3 && !!probe && !probe.ready);
-  const pending = step===3 && (submitting || !!probe?.checking);
-  const liquid = (!blocked || pending) && <GlassLayer material="clear" tint={.84} optics={action}
-    droplet={pending ? "merged" : "apart"}/>;
+  const pending = submitting || !!probe?.checking;
+  const blocked = disabled || (!!probe && !probe.ready);
   return <div className={css.routeActions}>
-    <div>
-    {probe && step>1 && <GlassButton className={css.back} tint={.86} disabled={disabled}
-      onClick={()=>probe.setStep(step-1)}>上一步</GlassButton>}
-    {probe && step < 3 ?
-      <button data-glass-host="" key="advance" type="button" disabled={blocked}
-        onClick={()=>{ if (probe.form.current?.reportValidity()) probe.setStep(step+1); }}>
-        {liquid}<GlassSwap>{step===1 ? "配置落地 VPS" : "确认公网出口"}</GlassSwap>
-        <span data-glass-drop="" aria-hidden="true"><ArrowRight/></span>
-      </button> : probe?.failure ?
-      <GlassButton material="tinted" disabled={disabled} onClick={probe.refresh}><RefreshCw/>重新检测出口</GlassButton>
-    :
-      <button id={host ? "host-deploy" : "deploy"} form={host ? "host-form" : "configuration"}
-        type="submit" data-glass-host="" disabled={blocked} aria-busy={pending}>
-        {liquid}
-        <GlassSwap>{probe?.checking ? "正在检测出口…" : text}</GlassSwap>
-        <span data-glass-drop="" aria-hidden="true">
-          {pending ? <LoaderCircle className={css.spinner}/> : <ArrowRight/>}
-        </span>
-      </button>
-    }
-    </div>
-    <p>{step===1 ? "首跳负责连接落地 VPS，最终出口由落地 VPS 决定。" :
-      step===2 ? "填好后自动通过两跳网络向 IPinfo 查询出口和时区。" : probe?.failure ? "可以重试，或返回上一步修改连接。" : hint}</p>
+    <button id={host ? "host-deploy" : "deploy"} type="button" data-glass-host="" disabled={blocked}
+      aria-busy={pending} onClick={()=>{
+        if (!probe || probe.form.current?.reportValidity()) onDeploy();
+      }}>
+      {(!blocked || pending) && <GlassLayer material="clear" tint={.84} optics={action} droplet={pending ? "merged" : "apart"}/>}
+      <GlassSwap>{probe?.checking ? "正在检测出口…" : text}</GlassSwap>
+      <span data-glass-drop="" aria-hidden="true">
+        {pending ? <LoaderCircle className={css.spinner}/> : <ArrowRight/>}
+      </span>
+    </button>
   </div>;
 }
 
-export function FirstHop({first, setFirst, invalidate, children}: {
+export function NodePicker({source, node, onSelect, multiple=false}: {
+  source?:Subscription; node:string; onSelect:(value:string)=>void; multiple?:boolean;
+}) {
+  const nodes = source?.nodes ?? [];
+  return <>
+    {!multiple && <input type="hidden" name="subscription" value={source?.id ?? ""}/>}
+    <Picker key={source?.id} name="node" label={multiple || !source ? "首跳节点" : source.label}
+      placeholder={source ? "搜索或选择节点" : "请先选择订阅来源"} searchable disabled={!nodes.length}
+      options={nodes.map(value=>({value,label:value}))} value={node} onSelect={onSelect}/>
+  </>;
+}
+
+export function FirstHop({first, setFirst, invalidate, children, vmClient=false}: {
+  vmClient?:boolean;
   first:string|null; setFirst:(value:string|null)=>void; invalidate:()=>void; children:ReactNode;
 }) {
   const custom = first !== null;
   return <section className={css.card}>
     <div className={css.heading}>
-      <h2>首跳来源</h2>
+      <h2>首跳节点</h2>
       <GlassTabs className="segmented" aria-label="首跳来源" value={custom ? "vps" : "subscription"}
-        options={[{value:"subscription",label:"Clash 订阅"},{value:"vps",label:"首跳 VPS"}]}
+        options={[{value:"subscription",label:vmClient ? "本机代理" : "Clash 订阅"},{value:"vps",label:"首跳 VPS"}]}
         onValueChange={next=>{
           if (custom === (next==="vps")) return;
           invalidate();
           setFirst(next==="vps" ? "" : null);
         }}/>
     </div>
-    {custom ? <Landing first invalidate={invalidate} onServer={setFirst}/> : children}
+    {custom ? simulation ? <Sample first value={first}/> :
+      <Landing first invalidate={invalidate} onServer={setFirst}/> : children}
   </section>;
+}
+
+function Sample({first=false,value}:{first?:boolean;value:string}) {
+  const label = first ? "首跳 VPS" : "出口 VPS";
+  return <label className={css.example}>
+    {label}
+    <input readOnly name={first?"first-link":"landing-link"} value={value} placeholder="点击填入示例，无需提供真实资料"/>
+  </label>;
 }
 
 export function Landing({first=false, onServer, invalidate}: {
@@ -194,7 +138,7 @@ export function Landing({first=false, onServer, invalidate}: {
 }) {
   const field = (name:string) => first ? "first-"+name : name;
   const id = first ? "first" : "landing";
-  const title = first ? "首跳 VPS" : "落地 VPS";
+  const title = first ? "首跳 VPS" : "出口 VPS";
   const Container = first ? "div" : "section";
   const [mode,setMode] = useState("粘贴解析");
   const [feedback,setFeedback] = useState("");
@@ -202,9 +146,8 @@ export function Landing({first=false, onServer, invalidate}: {
   function parse(input:HTMLInputElement, text:string) {
     try {
       const node = text ? parseLandingInput(text) : null;
-      const summary = node ? node.type.toUpperCase() + (node.tls ? " + TLS" : "") + " · " + node.server + ":" + node.port : "";
-      onServer(summary);
-      setFeedback(summary ? "已识别 " + summary : "");
+      onServer(node ? node.server : "");
+      setFeedback(node ? "已识别 " + node.type.toUpperCase() + (node.tls ? " + TLS" : "") : "");
       input.setCustomValidity("");
     } catch (e) {
       onServer("");
@@ -218,14 +161,15 @@ export function Landing({first=false, onServer, invalidate}: {
   const [vision,setVision] = useState(true);
   const basic = ["socks5","http"].includes(protocol);
   const uuid = ["vless","vmess"].includes(protocol);
-  return <Container className={first ? css.firstFields : css.card} role="group" aria-label={title}>
+  return <Container className={first ? css.firstFields : css.card} data-paste={mode==="粘贴解析"} role="group" aria-label={title}>
     <div className={css.heading}>
-      {first ? <span>接入节点</span> : <h2>连接落地 VPS</h2>}
-      <GlassTabs className="segmented" aria-label={title+"配置方式"} value={mode}
+      {!first && <h2>出口 VPS</h2>}
+      <GlassSelect className={css.method} label={title+"配置方式"} value={mode}
         options={["粘贴解析","手动填写","导入文件"].map(label=>({value:label,label}))}
         onValueChange={next=>{
-          if (mode===next) return;
+          if (!next || mode===next) return;
           invalidate();
+          link.clear();
           setMode(next);
           setFeedback("");
           onServer("");
@@ -234,7 +178,7 @@ export function Landing({first=false, onServer, invalidate}: {
     {mode==="粘贴解析" ? <>
       <GlassInput controller={link} className={css.paste} start={<Link2 aria-hidden="true"/>} optics={fieldOptics} size="lg" clearLabel={"清空"+title+"链接"}
         aria-label={title+" 节点链接"} key="link" type="password" id={id+"-link"} name={id+"-link"} required
-        autoComplete="new-password" placeholder={"粘贴"+title+" 分享链接，自动识别节点"}
+        autoComplete="new-password" placeholder={first ? "粘贴首跳 VPS 的代理分享链接" : "粘贴出口 VPS 的代理分享链接"}
         onPaste={e=>{
           const text = e.clipboardData.getData("text").trim();
           if (/[\r\n]/.test(text) || text.length>49152) {
@@ -249,7 +193,7 @@ export function Landing({first=false, onServer, invalidate}: {
           }
         }} onChange={e=>parse(e.currentTarget,e.currentTarget.value)} />
       <p role="status" className={feedback ? feedback.startsWith("已识别") ? css.parsed : css.error : ""}>
-        {feedback || (first ? "使用已开通代理服务的 VPS，部署时沿用 Clash 当前配置。" : "支持 Mixed（SOCKS5 / HTTP）、VLESS、Trojan、WireGuard、Hysteria2、SS 和 VMess。")}
+        {feedback}
       </p>
     </> : mode==="手动填写" ? <div className={css.fields}>
       <Picker label="代理协议" name={field("protocol")} value={protocol} options={protocols}
@@ -275,36 +219,50 @@ export function Landing({first=false, onServer, invalidate}: {
         <Field label="服务器名称（SNI，可选）" name={field("sni")} maxLength={253} />}
     </div> : <>
       <label>选择单节点配置<input type="file" id={id+"-file"} name={id+"-file"} required accept=".json,.yaml,.yml,.conf"
-        onChange={e=>onServer(e.target.files?.length ? "已选择配置文件" : "")}/></label>
-      <p>支持 Mihomo 单节点 JSON、YAML 或 WireGuard 单对端 .conf，最多 48 KB。</p>
+        onChange={e=>{
+          const file = e.currentTarget.files?.[0];
+          const error = file ? nodeFileError(file) : "";
+          e.currentTarget.setCustomValidity(error);
+          setFeedback(error);
+          onServer(file && !error ? "已选择配置文件" : "");
+        }}/></label>
+      <p role="status" className={feedback ? css.error : ""}>{feedback || "支持 Mihomo 单节点 JSON、YAML 或 WireGuard 单对端 .conf，最多 48 KB。"}</p>
     </>}
   </Container>;
 }
 
-function Configuration({env, active, run, inspect}: {
-  env: string; active: boolean; run: (name:string) => void; inspect: (name:string) => void;
+function Configuration({env, active, rebind, run, inspect}: {
+  env: string; active: boolean; rebind: boolean; run: (name:string) => void; inspect: (name:string) => void;
 }) {
   const [controller] = useState(() => new AbortController());
   const {signal} = controller;
-  const name = env || "sandbox";
+  const name = env || (simulation ? demoEnv : "sandbox");
   const [server,setServer] = useState("");
+  const [clients,setClients] = useState<Choice[]>([]);
+  const [client,setClient] = useState("");
+  const [nodes,setNodes] = useState<Choice[]>([]);
+  const [port,setPort] = useState("9090");
+  const [copied,setCopied] = useState(false);
+  const [secret] = useState(createInputController);
+  const external = !!client && client!=="verge";
   const [subscriptions,setSubscriptions] = useState<Subscription[]>([]);
   const [subscription,setSubscription] = useState("");
   const [node,setNode] = useState("");
   const [first,setFirst] = useState<string|null>(null);
   const selected = first ?? node;
-  const probe = useExitProbe(active ? selected : "");
-  const [source,setSource] = useState("");
+  const probe = useExitProbe(active && server ? selected : "");
   const [gate,setGate] = useState("");
   const [busy,setBusy] = useState("");
   const [preview,setPreview] = useState<Preview>();
   const [error,setError] = useState("");
   const previewTitle = useRef<HTMLHeadingElement>(null);
-  const nodes = subscriptions.find(item=>item.id===subscription)?.nodes ?? [];
-  const count = subscriptions.reduce((total,item)=>total+item.nodes.length,0);
+  const nodeName = nodes.find(item=>item.value===node)?.label;
+  const rule = "- "+JSON.stringify("IP-CIDR,"+probe.missingRule+"/32,"+nodeName+",no-resolve");
+  const count = external ? nodes.length : subscriptions.reduce((total,item)=>total+item.nodes.length,0);
   function invalidate() {
     setPreview(undefined);
     setError("");
+    setCopied(false);
   }
   function edited() {
     invalidate();
@@ -312,20 +270,36 @@ function Configuration({env, active, run, inspect}: {
   }
   function choose(item?: Subscription) {
     setSubscription(item?.id ?? "");
-    setNode(item?.nodes.length === 1 ? item.nodes[0] : "");
+    setNode(!rebind && item?.nodes.length === 1 ? item.nodes[0] : "");
   }
-  async function detect() {
-    invalidate();
+  async function detect(preferred="", authorize=false) {
+    edited();
     setBusy("detect");
     setSubscriptions([]);
+    setNodes([]);
     choose();
-    setGate("正在检测本机已有订阅…");
+    setGate("正在检测本机代理…");
     try {
-      const result = await api<{subscriptions:Subscription[]}>("catalog",source.trim() ? {subscription_file:source.trim()} : {},signal);
+      const auth = authorize ? {secret:secret.getValue(), port:preferred==="party" ? Number(port) : 9090} : {};
+      if (external) secret.clear();
+      const {clients} = await api<{clients:Choice[]}>("clients",{},signal);
+      setClients(clients);
+      const key = preferred || (clients.length>1 ? "" : clients[0]?.value ?? (rebind ? "" : "verge"));
+      setClient(key);
+      if (!key) { setGate(clients.length ? "检测到多个客户端，请选择一个。" : "请启动之前的客户端后重新检测，或手动选择 Clash Verge。"); return; }
+      if (key!=="verge") {
+        if (!clients.some(item=>item.value===key)) { setGate("之前选择的代理未运行，请重新打开或选择其他客户端。"); return; }
+        const {nodes} = await api<{nodes:Choice[]}>("clients/nodes",{client:key,...auth},signal);
+        setNodes(nodes);
+        setNode(!rebind && nodes.length===1 ? nodes[0].value : "");
+        setGate("未找到可核验的具体节点，请更新客户端内核或检查当前配置。");
+        return;
+      }
+      const result = await api<{subscriptions:Subscription[]}>("catalog",{},signal);
       const choices = result.subscriptions;
       setSubscriptions(choices);
       choose(choices.length === 1 ? choices[0] : undefined);
-      setGate("未找到订阅节点。可填写首跳 VPS，或指定已有订阅文件后重新检测。");
+      setGate("未找到可用节点。请在 Clash Verge 中选中订阅并更新节点，然后重新检测。");
     } catch (e) { setGate((e as Error).message); }
     finally { setBusy(""); }
   }
@@ -350,8 +324,7 @@ function Configuration({env, active, run, inspect}: {
     if (!active) invalidate();
   }, [active]);
 
-  async function prepare(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function prepare() {
     if (!probe.ready || busy || !active || preview) return;
     invalidate();
     setBusy("preview");
@@ -359,6 +332,7 @@ function Configuration({env, active, run, inspect}: {
       const plan = await probe.prepare<Preview>(signal);
       if (signal.aborted || !plan) return;
       try {
+        if (rebind && !plan.vm_maintenance) throw new Error("未确认原实例的维护计划，请重新预览。");
         if (vmAction(plan) === "maintenance") setPreview(plan);
         else await start(plan, false);
       } catch (e) {
@@ -373,6 +347,7 @@ function Configuration({env, active, run, inspect}: {
     const result = await api<{env:string}>("run",{ticket:plan.ticket,maintenance},signal);
     if (signal.aborted) return;
     invalidate();
+    rememberExit("vm/"+result.env, plan, "部署前实测");
     run(result.env);
   }
   async function confirmPlan() {
@@ -384,41 +359,70 @@ function Configuration({env, active, run, inspect}: {
   return <div className={css.layout+" "+css.setup} hidden={!active}>
     <div className={css.editor}>
     <header>
-      <h1>{env ? "继续初始化" : "部署 VM 环境"}{env && <small>{env}</small>}</h1>
-      <p>在独立虚拟机中运行 Firefox、Claude Code 和 Orca，使用两跳网络。</p>
+      <h1>{rebind ? "重新选择首跳" : env ? "继续部署 VM 环境" : "部署 Claude Code 环境"}{(env || simulation) && <small>{name}</small>}</h1>
+      <p>{simulation ? "选择虚拟客户端和节点，或切换到首跳 VPS。填入示例，体验约 20 秒的模拟部署。" :
+        rebind ? "请选择具体节点并重新填写落地。出口复测后确认维护，保留原磁盘和只读挂载，更新隧道并重新验收。" : "在独立虚拟机里运行，用内置的 Firefox 登录。"}</p>
     </header>
-    <StepBar current={preview || busy==="run" ? 4 : probe.step} back={busy || preview ? undefined : step=>{invalidate();probe.setStep(step);}}/>
-    <form id="configuration" ref={probe.form} method="post" autoComplete="off" spellCheck={false} onSubmit={prepare} onChange={edited}>
+    <form id="configuration" ref={probe.form} method="post" autoComplete="off" spellCheck={false} onSubmit={e=>e.preventDefault()} onChange={edited}>
       <fieldset hidden={!!preview} disabled={Boolean(busy) || !active}>
         <input type="hidden" name="env" value={name} />
-        <SetupFields probe={probe} onServer={setServer}>
-        <FirstHop first={first} setFirst={setFirst} invalidate={edited}>
+        {rebind && <input type="hidden" name="rebind" value="true"/>}
+        <FirstHop first={first} setFirst={setFirst} invalidate={edited} vmClient>
+          {(rebind || clients.length > 0 || external) && <Picker label="本机代理" name="proxy-app" value={client}
+            placeholder="选择正在运行的客户端" options={[...clients,{value:"verge",label:"Clash Verge"}]}
+            onSelect={value=>detect(value)}/>}
+          {external && <>
+            <input type="hidden" name="client" value={client}/>
+            <p className={css.gate}>{simulation ? "已模拟授权，仅显示示例节点。" : "仅支持公网 IPv4 的 TCP 落地。首次测量将下载并校验 Mac 检测工具。"}</p>
+            {nodes.length > 0 && <Picker label="首跳节点" name="node" value={node} searchable
+              placeholder="搜索或选择节点" options={nodes} onSelect={value=>{edited(); setNode(value);}}/>}
+            {!simulation && <details key={client} open={!nodes.length && !busy}>
+              <summary>授权读取本机代理</summary>
+              <p>在{client==="party" ? " Clash Party " : " FlClash 的常规设置"}中启用外部控制器，使用规则模式，关闭局域网访问。
+                只允许本机回环监听，并设置独立密钥。授权后密钥只保存在本机用户专属目录，供启动和诊断复查。</p>
+              {client==="party" ? <Picker name="controller-choice" label="控制器地址" value={port}
+                options={["9090","9091"].map(value=>({value,label:"127.0.0.1:"+value}))}
+                onSelect={setPort}/> : <p>控制器地址为 127.0.0.1:9090</p>}
+              <div className={css.field}>
+                <label htmlFor="controller-key">外部控制器密钥</label>
+                <GlassInput id="controller-key" className={css.input} optics={fieldOptics} size="lg" clearLabel="清空控制器密钥"
+                  controller={secret} type="password" autoComplete="new-password" maxLength={1024}/>
+              </div>
+              <button type="button" className={css.link} onClick={()=>detect(client,true)}>授权并读取节点</button>
+            </details>}
+            {probe.missingRule==="" && <p className={css.gate}>无法从文件中唯一识别规则地址，请改用手动填写或粘贴链接。</p>}
+            {!simulation && probe.missingRule && nodeName && <div className={css.gate}>
+              <p>请将下面的规则加到当前配置的 rules 列表首行。它会影响这台 Mac 上访问该地址的所有连接，请先确认没有其他环境使用不同首跳。</p>
+              <code style={{overflowWrap:"anywhere",userSelect:"all"}}>{rule}</code>
+              <button type="button" className={css.link} onClick={async()=>{
+                try { await navigator.clipboard.writeText(rule); setCopied(true); }
+                catch { setError("请选中上方规则手动复制。"); }
+              }}>{copied ? "已复制" : "复制规则"}</button>
+              <p>保存并重载客户端配置后，刷新节点并重新选择。控制台会自动复检。</p>
+            </div>}
+          </>}
           {!count && <p role="status" className={css.gate}>{gate}</p>}
-          {count > 0 && <div className={css.fields}>
-            <Picker label="订阅来源" name="subscription" value={subscription} placeholder="选择订阅来源" searchable
+          {!external && subscriptions.length > 0 && <>
+            {subscriptions.length > 1 && <Picker label="订阅来源" name="subscription" value={subscription} placeholder="搜索或选择订阅来源" searchable
               options={subscriptions.map(item => ({value:item.id, label:item.label}))}
-              onSelect={value => { edited(); choose(subscriptions.find(s => s.id === value)); }} />
-            <Picker label="首跳节点" name="node" value={node} placeholder="选择首跳节点" searchable disabled={!nodes.length}
-              options={nodes.map(value => ({value, label:value}))}
-              onSelect={value => { invalidate(); setNode(value); }} />
-          </div>}
+              onSelect={value => { edited(); choose(subscriptions.find(s => s.id === value)); }} />}
+            <NodePicker source={subscriptions.find(item=>item.id===subscription)} multiple={subscriptions.length>1} node={node}
+              onSelect={value => { edited(); setNode(value); }} />
+          </>}
           <div className={css.sources}>
-          <details><summary>使用已有订阅文件</summary>
-            <Field label="订阅文件绝对路径" name="source-file" placeholder="/path/to/subscription.yaml" maxLength={4096}
-              value={source} onValueChange={next => {
-                setSource(next); setSubscriptions([]); choose(); setGate("订阅文件已更改，请重新检测。");
-              }} onKeyDown={e => {if (e.key==="Enter") {e.preventDefault(); detect();}}} />
-          </details>
-            <button id="detect" aria-busy={busy === "detect"} type="button" className={css.link} onClick={detect}><RefreshCw />{busy === "detect" ? "检测中…" : "重新检测"}</button>
+            <button id="detect" aria-busy={busy === "detect"} type="button" className={css.link} onClick={()=>detect(client)}><RefreshCw />{busy === "detect" ? "检测中…" : count ? "刷新节点" : "重新检测"}</button>
           </div>
         </FirstHop>
-        </SetupFields>
+        {simulation ? <section className={css.card}>
+          <Sample value={server}/>
+          <button type="button" className="quiet" onClick={()=>{
+            edited();
+            if (first!==null) setFirst(firstExample);
+            setServer(landingExample);
+          }}>{first===null ? "填入示例落地" : "填入两跳示例"}</button>
+        </section> : <Landing onServer={setServer} invalidate={edited}/>}
       </fieldset>
     </form>
-    {!preview && <DeployAction probe={probe} server={server} disabled={!selected || Boolean(busy) || !active}
-      submitting={busy==="preview" || busy==="run"}
-      text={busy === "preview" ? "正在复核出口…" : busy === "run" ? "正在提交…" : env ? "继续部署" : "一键部署 VM 环境"}
-      hint="部署前会再次核对出口 IP 和时区。" />}
       {env && <button className={css.link} type="button" disabled={Boolean(busy)} onClick={()=>inspect(env)}>返回部署进度</button>}
       {error && !preview && <p role="alert" className="incident">{error}</p>}
       {preview && <section className={css.card} id="preview">
@@ -443,7 +447,10 @@ function Configuration({env, active, run, inspect}: {
         </div>
       </section>}
     </div>
-    <RouteSummary probe={probe} name={name} node={selected} custom={first !== null} waiting={!count} server={preview?.landing_server || server} result={preview}/>
+    <RouteSummary probe={probe} result={preview} disabled={!!busy || !active}/>
+    {!preview && <DeployAction probe={probe} disabled={!!busy || !active} onDeploy={prepare}
+      submitting={busy==="preview" || busy==="run"}
+      text={busy === "preview" ? "正在复核出口…" : busy === "run" ? "正在提交…" : rebind ? "预览网络维护" : env ? "继续部署" : "一键部署 VM 环境"} />}
   </div>;
 }
 
@@ -454,7 +461,7 @@ export function TaskProgress({state, steps=[], step, message, stale=false}: {
   // A new run may be visible before its first progress record has replaced the previous one.
   const rows = state==="running" && !active ? [] : steps;
   const finished = rows.filter(s=>s.state==="complete" || s.state==="skipped").length;
-  const title = active?.label || step || (state==="running" ? "等待部署进度" : "初始化 VM");
+  const title = active?.label || step || (state==="running" ? "等待部署进度" : stages[state]);
   const detail = message || active?.message;
   return <div className={css.tracking} data-stale={stale}>
     <div className={css.live} data-phase={state}>
@@ -481,7 +488,7 @@ export function TaskProgress({state, steps=[], step, message, stale=false}: {
         return <li key={s.id} data-phase={s.state} aria-current={s===active ? "step" : undefined}>
           <span aria-hidden="true">{Icon ? <Icon/> : i+1}</span>
           <div><strong>{s.label}</strong>
-            {s!==active && s.message && s.message!=="已通过。" && <p>{s.message}</p>}</div>
+            {s!==active && s.state!=="complete" && s.message && s.message!=="已通过。" && <p>{s.message}</p>}</div>
           <span>{stale && s===active ? "上次进度" : stages[s.state]}</span>
         </li>;
       })}
@@ -489,16 +496,106 @@ export function TaskProgress({state, steps=[], step, message, stale=false}: {
   </div>;
 }
 
+const vmPhases = [
+  {name:"准备环境", ids:["catalog","preview","first_hop","prepare"]},
+  {name:"创建与联网", ids:["create","network","egress"]},
+  {name:"安装应用", ids:["apps"]},
+  {name:"完成验收", ids:["verify"]},
+];
+type VMProgress = Progress & {readAt:string};
+type Step = Progress["steps"][number];
+const processed = (step:Step) => step.state==="complete" || step.state==="skipped";
+
+function StepDetails({step, stale}: {step:Step; stale:boolean}) {
+  const {message, state} = step;
+  const text = message && message!=="已通过。" ? message : stages[state];
+  const lines = step.id==="apps" || step.id==="verify" ? text.split("\n") : [text];
+  return <>{lines.map((line,index)=>{
+    const last = index===lines.length-1;
+    const separator = lines.length>1 ? line.indexOf(" · ") : -1;
+    const label = lines.length===1 ? step.label : last && (state==="failed" || state==="action_required") ? "停止原因" :
+      last && state==="running" ? stale ? "上次动作" : "当前动作" : step.label;
+    return <li key={index}>
+      <span>{separator>0 ? line.slice(0,separator) : label}</span>
+      <small data-state={last && !stale && !processed(step) ? state : undefined}>
+        {separator>0 ? line.slice(separator+3) : line}
+      </small>
+    </li>;
+  })}</>;
+}
+
+function DeploymentProgress({status, stale, children}: {status:VMProgress; stale:boolean; children:ReactNode}) {
+  const {state, steps} = status;
+  const running = state==="running";
+  const stopped = state==="failed" || state==="action_required";
+  const active = (running || stopped) ? steps.find(step=>step.state===state) : undefined;
+  // The job can start before the previous ledger is replaced, or fail before its first write.
+  if (!steps.length || ((running || stopped) && !active)) return <div className={css.card}>
+    <strong role="status">{stale ? "进度更新中断" : running ? "等待读取本次部署进度" : stages[state]}</strong>
+    {children}
+  </div>;
+  const current = vmPhases.findIndex(phase=>active && phase.ids.includes(active.id));
+  const count = steps.filter(processed).length;
+  const detail = active?.message.split("\n").at(-1) || active?.label;
+  return <div className={vm.progress}>
+    <section className={css.card+" "+vm.live}>
+      <div role="status" aria-atomic="true">
+        <small>{stale ? "进度更新中断 · 上次进度" : current>=0 ? `第 ${current+1} / 4 阶段 · ${stages[state]}` : stages[state]}</small>
+        <h2>{current>=0 ? vmPhases[current].name : state==="complete" ? "部署完成" : "等待部署"}</h2>
+        {detail && <p data-state={stale ? undefined : state}>{detail}</p>}
+      </div>
+      <div className={vm.counter}><b>{count}</b> / {steps.length} 项已处理</div>
+      <div className={vm.meter} role="progressbar" aria-label="本次部署进度" aria-valuenow={count}
+        aria-valuemin={0} aria-valuemax={steps.length}>
+        {steps.map(step=><span key={step.id} data-done={processed(step)}/>)}
+      </div>
+      {running && <p>最近读取于 {status.readAt}。{stale ? "正在重新连接。" : "按处理项计数，不估算剩余时间。"}</p>}
+      {stopped && !stale && <p>{count>=2 && "前面的网络改动可能已经生效。"}继续部署会重新预检，验收通过后才能启动 Claude Code。</p>}
+      {state==="complete" && <p>这是上次部署的验收结果。启动前仍会重新核验。</p>}
+      {children}
+    </section>
+    <section className={css.card+" "+vm.phases} aria-label="部署阶段">
+      {vmPhases.map(({name,ids},index)=>{
+        const rows = steps.filter(step=>ids.includes(step.id));
+        const done = rows.length===ids.length && rows.every(processed);
+        const selected = index===current;
+        const phase = done ? "complete" : selected ? state : "pending";
+        return <details key={name} open={selected || (state==="complete" && index===3)}
+          aria-current={selected ? "step" : undefined}>
+          <summary>
+            <span className={vm.number} data-state={phase} aria-hidden="true">{done ? <Check/> : index+1}</span>
+            <strong>{name}</strong>
+            <small data-state={stale && selected ? undefined : phase}>
+              {selected && running && !stale && <LoaderCircle className={css.spinner}/>}
+              {stale && selected ? "上次进度" : stages[phase]}
+            </small>
+            <ChevronRight aria-hidden="true"/>
+          </summary>
+          <ul>{rows.map(step=><StepDetails key={step.id} step={step} stale={stale}/>)}</ul>
+        </details>;
+      })}
+    </section>
+  </div>;
+}
+
 function Workflow({env,followOnOpen}: {env: string; followOnOpen:boolean}) {
   const navigate = useNavigate();
   const {key, state} = useLocation();
-  const [status,setStatus] = useState<Progress>();
+  const [status,setStatus] = useState<VMProgress>();
   const [error,setError] = useState("");
   const [editing,setEditing] = useState(!env);
   const [initialized,setInitialized] = useState(!env);
+  const [rebind,setRebind] = useState(false);
   const [revision,setRevision] = useState(0);
   const [refreshing,setRefreshing] = useState(false);
   const follow = useRef(followOnOpen || Boolean(env && state?.follow === env));
+  const fromHome = useRef(Boolean(env && state?.rebind===env));
+  function edit(existing:boolean) {
+    setRebind(existing);
+    setInitialized(true);
+    setEditing(true);
+    window.scrollTo(0,0);
+  }
   useEffect(() => {
     if (!env || editing) return;
     const controller = new AbortController();
@@ -510,14 +607,18 @@ function Workflow({env,followOnOpen}: {env: string; followOnOpen:boolean}) {
         const next = await api<Progress>("status",{env},signal);
         if (signal.aborted) return;
         if (next.env !== env) throw new Error("无法确认当前 VM 的进度，请刷新重试。");
-        setStatus(next);
+        setStatus({...next,readAt:new Date().toLocaleTimeString("zh-CN",{hour12:false})});
         setError("");
-        if (next.state === "running") {
+        if (fromHome.current && canRebind(next)) {
+          fromHome.current = false;
+          edit(true);
+        } else if (next.state === "running") {
+          fromHome.current = false;
           follow.current = true;
           timer = window.setTimeout(load,1400);
         } else if (next.state === "complete" && next.deployed && follow.current) {
           follow.current = false;
-          navigate("/instances/"+env,{replace:true});
+          navigate("/",{replace:true,state:{deployed:env}});
         } else {
           follow.current = false;
         }
@@ -543,29 +644,30 @@ function Workflow({env,followOnOpen}: {env: string; followOnOpen:boolean}) {
     navigate("/deploy/"+name,{replace:true,state:{...draft,follow:started ? name : ""}});
     window.scrollTo(0,0);
   }
-  const canRetry = status && !status.record_error && ["idle","failed","action_required"].includes(status.state);
+  const canRetry = status && !status.record_error && !status.control_blocked &&
+    (["idle","failed","action_required"].includes(status.state) || canRebind(status));
   return <main className={"wrap "+css.focusPage}>
     {!editing && <div className="page-head">
-      <div><h1>初始化进度<small>{env}</small></h1>
-        {status?.state==="running" && <p className="health">初始化在后台进行，关闭页面后可回来查看。</p>}
+      <div><h1>部署进度<small>{env}</small></h1>
+        {status?.state==="running" && !error && !status.record_error && <p className="health">
+          {simulation ? "正在模拟部署。刷新或关闭标签页会清空本次演练。" : "部署在后台进行，关闭页面后可回来查看。"}
+        </p>}
       </div>
       {env && <GlassButton tint={.82} id="refresh" className="quiet" disabled={refreshing} aria-busy={refreshing}
         onClick={()=>setRevision(r=>r+1)}><RefreshCw />{refreshing ? "正在刷新…" : "刷新进度"}</GlassButton>}
     </div>}
     {error && <p role="alert" className="incident">{error}</p>}
-    {env && !editing && <section className={css.card+" "+css.progressPanel} id="progress">
-      {status?.state==="running" && <StepBar current={4}/>}
-      {status?.error && <p role="alert" className={css.error}>{status.error}</p>}
-      {status ? <TaskProgress state={status.state} steps={status.steps} stale={!!error}/> :
+    {env && !editing && <section id="progress">
+      {status?.error && <p role="alert" className="incident">{status.error}</p>}
+      {status ? <DeploymentProgress status={status} stale={!!error}>
+        {status.deployed && status.state!=="running" && !status.control_blocked && <Link className={css.link} to="/" state={{deployed:env}}>查看 VM 状态<ChevronRight /></Link>}
+        {canRetry && <GlassButton material="tinted" id="retry" className={css.primary} disabled={refreshing || !!error} onClick={() => {
+          edit(canRebind(status));
+        }}>{canRebind(status) ? "重新选择首跳" : status.state === "idle" ? "配置 VM" : "继续部署"}<ArrowRight/></GlassButton>}
+      </DeploymentProgress> :
         !error && <p role="status"><LoaderCircle className={css.spinner}/> 正在读取部署进度…</p>}
-      <div className={css.buttons}>
-        {status?.deployed && status.state!=="running" && !status.control_blocked && <Link className={css.link} to={"/instances/"+env}>打开 VM<ChevronRight /></Link>}
-        {canRetry && <GlassButton material="tinted" id="retry" className={css.primary} onClick={() => {
-          setInitialized(true); setEditing(true); window.scrollTo(0,0);
-        }}>{status.state === "idle" ? "配置 VM" : "继续初始化"}</GlassButton>}
-      </div>
     </section>}
-    {initialized && <Configuration env={env} active={editing} run={name => openProgress(name,true)} inspect={name => openProgress(name,false)} />}
+    {initialized && <Configuration key={String(rebind)} env={env} rebind={rebind} active={editing} run={name => openProgress(name,true)} inspect={name => openProgress(name,false)} />}
   </main>;
 }
 

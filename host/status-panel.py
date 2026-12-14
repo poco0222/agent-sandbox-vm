@@ -2,6 +2,14 @@
 """Serve the local sandbox diagnostics and lifecycle control panel."""
 
 import argparse
+from contextlib import contextmanager
+import ctypes
+import hashlib
+from functools import lru_cache
+import http.client
+import select
+import socket
+import socketserver
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -23,14 +31,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 HOST_FILES = Path(__file__).resolve().parent
-HOST_CHECKS = ("vm", "vm_agent", "orca", "host_proxy", "tunnel_agent")
+HOST_CHECKS = ("vm", "vm_agent", "host_proxy", "tunnel_agent")
 GUEST_CHECKS = (
     "tunnel_listener",
     "nftables.service",
     "systemd-networkd.service",
     "mihomo.service",
-    "orca-serve.service",
-    "orca_usage",
     "firewall",
     "browser",
 )
@@ -47,13 +53,436 @@ NEW_GUEST_CHECKS = (
 CHECK_STATES = {"pass", "fail", "unknown", "stopped", "info"}
 EXTRA_CHECK_STATES = CHECK_STATES | {"not_run"}
 INVOCATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-READY_HOST_CHECKS = ("vm", "vm_agent", "host_proxy", "tunnel_agent", "orca", "clash_rules", "clash_connections")
+READY_HOST_CHECKS = ("vm", "vm_agent", "host_proxy", "tunnel_agent", "clash_rules", "clash_connections")
 READY_GUEST_CHECKS = GUEST_CHECKS[:-1] + NEW_GUEST_CHECKS[:-1] + ("claude_binary",)
 READY_CONFIG = (
-    "ENV_NAME", "LIMA_BIN", "LIMA_HOME", "LIMA_INSTANCE", "SSH_HOST", "ORCA_ENV",
+    "ENV_NAME", "LIMA_BIN", "LIMA_HOME", "LIMA_INSTANCE", "SSH_HOST",
     "GUEST_USER", "GUEST_UID", "HOST_PROXY_PORT", "VM_TUNNEL_PORT", "EGRESS_IP", "EGRESS_TZ",
-    "ORCA_CLI_COMMAND",
 )
+
+
+# The installer and deployed controls import this same standalone implementation.
+CLIENTS = {
+    "party": ("Clash Party", ("Resources/sidecar/mihomo", "Resources/sidecar/mihomo-alpha",
+                               "Resources/sidecar/mihomo-smart")),
+    "flclash": ("FlClash", ("MacOS/FlClashCore",)),
+}
+CLIENT_PORTS = {"party": (9090, 9091), "flclash": (9090,)}
+CLIENT_TYPES = {"shadowsocks", "shadowsocksr", "socks5", "http", "vmess", "vless", "trojan",
+                "snell", "anytls", "wireguard", "hysteria", "hysteria2", "tuic"}
+CLIENT_UUID = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
+CLIENT_ERRORS = (OSError, ValueError, KeyError, AttributeError, TypeError, IndexError, OverflowError,
+                 RecursionError, http.client.HTTPException, subprocess.SubprocessError)
+
+
+class ClientError(ValueError):
+    pass
+
+
+class MissingRule(ClientError):
+    pass
+
+
+def _executable(pid):
+    buffer = ctypes.create_string_buffer(4096)
+    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, buffer, len(buffer)) <= 0:
+        raise OSError
+    return Path(os.fsdecode(buffer.value))
+
+
+@lru_cache(maxsize=16)
+def _signed_binary(path, version):
+    # Include filesystem identity in the cache key so an update must pass verification again.
+    return subprocess.run(["/usr/bin/codesign", "--verify", "--strict", path], timeout=5,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def _trusted_executable(path, root):
+    if path.resolve(strict=True) != path:
+        return False
+    for entry in (path, *path.parents):
+        if entry == root:
+            break
+        info = entry.lstat()
+        if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+            return False
+    binary = path.stat()
+    return (stat.S_ISREG(binary.st_mode) and
+            _signed_binary(path, (binary.st_dev, binary.st_ino, binary.st_ctime_ns, binary.st_size)))
+
+
+def running_clients():
+    # comm contains the executable, never arguments, profiles or environment.
+    raw = subprocess.check_output(["/bin/ps", "-axww", "-o", "uid=,pid=,comm="],
+                                  stderr=subprocess.DEVNULL, timeout=3)
+    processes = {}
+    for line in os.fsdecode(raw).splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3 and fields[0] in ("0", str(os.getuid())) and fields[1].isdigit():
+            processes.setdefault(Path(fields[2]), []).append(int(fields[1]))
+    found = {}
+    for key, (name, binaries) in CLIENTS.items():
+        for root in (Path("/Applications"), Path.home().resolve() / "Applications"):
+            bundle = root / (name + ".app") / "Contents"
+            app = bundle / "MacOS" / name
+            if app not in processes:
+                continue
+            try:
+                if not _trusted_executable(app, root) or not any(_executable(p) == app for p in processes[app]):
+                    continue
+                cores = [(pid, bundle / binary) for binary in binaries for pid in processes.get(bundle / binary, ())
+                         if _executable(pid) == bundle / binary and _trusted_executable(bundle / binary, root)]
+                found[key] = cores[0] if len(cores) == 1 and key not in found else None
+            except (OSError, subprocess.SubprocessError):
+                found[key] = None
+    return found
+
+
+def _socket_owners(lines, port, peer):
+    local, remote = f"127.0.0.1.{port}", f"127.0.0.1.{peer}"
+    listeners, accepted = [], []
+    columns = None
+    for line in lines:
+        if line.startswith("Proto"):
+            columns = line.replace("Local Address", "Local").replace("Foreign Address", "Foreign").split()
+            if columns[:6] != ["Proto", "Recv-Q", "Send-Q", "Local", "Foreign", "(state)"]:
+                raise ValueError
+            index = columns.index("process:pid" if "process:pid" in columns else "pid")
+            continue
+        row = line.split()
+        if len(row) < 6 or row[0] not in ("tcp4", "tcp46", "tcp6"):
+            continue
+        if row[3] == f"*.{port}" and row[5] == "LISTEN":
+            raise ValueError
+        if row[3] != local:
+            continue
+        listening = row[5] == "LISTEN" and row[4] == "*.*"
+        if not listening and not (peer and row[4] == remote and row[5] == "ESTABLISHED"):
+            continue
+        # A process name containing spaces must not shift a lookalike PID into the owner column.
+        if (not columns or row[0] != "tcp4" or len(row) != len(columns)
+                or not all(field.isdecimal() for field in row[6:index])):
+            raise ValueError
+        owner = row[index]
+        if columns[index] == "process:pid":
+            owner = owner.split(":", 1)[1]
+        if not owner.isdecimal():
+            raise ValueError
+        (listeners if listening else accepted).append(int(owner))
+    return listeners, accepted
+
+
+def _check_owner(core, port, peer=None):
+    # macOS denies cross-UID fd enumeration for setuid cores. Stream the kernel TCP table instead.
+    pid, path = core
+    try:
+        for attempt in range(4):
+            with subprocess.Popen(["/usr/sbin/netstat", "-anv", "-p", "tcp"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, encoding="ascii", errors="replace",
+                                  env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}) as proc:
+                timer = threading.Timer(3, proc.kill)
+                timer.start()
+                try:
+                    listeners, accepted = _socket_owners(proc.stdout, port, peer)
+                    if proc.wait() or listeners != [pid] or _executable(pid) != path:
+                        break
+                finally:
+                    timer.cancel()
+            if peer is None or accepted == [pid]:
+                return
+            # The kernel may not have assigned the accepted socket to its process yet.
+            if accepted not in ([], [0]) or attempt == 3:
+                break
+            time.sleep(.04)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        pass
+    raise ClientError("无法确认回环监听或连接归属，请核对客户端内核、本机监听和端口占用。")
+
+
+def client_file(key):
+    if key not in CLIENTS:
+        raise ValueError
+    path = Path.home().resolve() / "DevTools/state/asvm-clients"
+    if path.resolve() != path:
+        raise OSError
+    return path / (key + ".json")
+
+
+def client_credentials(key, *, validate_only=False):
+    path = client_file(key)
+    parent = path.parent.stat()
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+        raise OSError
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        info = os.fstat(src.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_mode & 0o077 or info.st_size > 8192):
+            raise OSError
+        if not validate_only:
+            return json.load(src)
+
+
+def _unique(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError
+    return result
+
+
+class Client:
+    def __init__(self, key, credentials=None):
+        if key not in CLIENTS:
+            raise ValueError
+        self.key = key
+        self.core = running_clients().get(key)
+        if not self.core:
+            raise ClientError("未确认运行中的客户端内核，请从应用程序目录启动自带内核。")
+        try:
+            auth = credentials if credentials is not None else client_credentials(key)
+            self.port, self.secret = auth["port"], auth["secret"]
+        except CLIENT_ERRORS:
+            raise ClientError("无法读取本机授权，请启用外部控制器并重新授权。") from None
+        if (type(self.port) is not int or self.port not in CLIENT_PORTS[key]
+                or not isinstance(self.secret, str) or not re.fullmatch(r"[!-~]{1,1024}", self.secret)):
+            raise ClientError("请检查本机控制端口和外部控制器密钥。")
+        self.get("/configs", anonymous=True)
+        config = self.get("/configs")
+        self.listener = config.get("mixed-port") or config.get("port")
+        if (config.get("allow-lan") is not False or type(self.listener) is not int
+                or not 1 <= self.listener <= 65535 or self.listener == self.port):
+            raise ClientError("请关闭允许局域网连接，仅启用本机 mixed 或 HTTP 监听。")
+        _check_owner(self.core, self.listener)
+        self.mode = config["mode"]
+        self.nodes = self.list_nodes()
+
+    def get(self, resource, anonymous=False):
+        # Verify the accepted TCP connection before sending a bearer token, even after a port takeover.
+        if anonymous:
+            _check_owner(self.core, self.port)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            try:
+                conn.connect()
+            except OSError:
+                raise ClientError("无法连接本机控制器，请检查监听设置和端口占用。") from None
+            _check_owner(self.core, self.port, conn.sock.getsockname()[1])
+            conn.request("GET", resource, headers={} if anonymous else {"Authorization": "Bearer " + self.secret})
+            response = conn.getresponse()
+            if anonymous:
+                if response.status != 401:
+                    raise ClientError("请启用外部控制器密钥，拒绝匿名访问后重试。")
+                return
+            if response.status != 200:
+                raise ClientError("客户端拒绝了读取请求，请重新授权。")
+            limit = 8 * 1024 * 1024
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError
+            return json.loads(data, object_pairs_hook=_unique)
+        finally:
+            conn.close()
+
+    def list_nodes(self):
+        nodes = {}
+        for name, proxy in self.get("/proxies")["proxies"].items():
+            if (not 0 < len(name) <= 200 or name != name.strip() or not name.isprintable()
+                    or re.search(r"[,\\?]|://|:[^\s@]+@|(?i:bearer |password|secret|token|private.key|密钥|密码)", name)
+                    or name.upper() in {"DIRECT", "REJECT", "REJECT-DROP", "GLOBAL", "PASS", "MATCH", "COMPATIBLE"}
+                    or (len(self.secret) >= 6 and self.secret in name)
+                    or proxy.get("name") != name or proxy.get("type", "").lower() not in CLIENT_TYPES
+                    or proxy.get("dialer-proxy") != ""
+                    or not CLIENT_UUID.fullmatch(proxy.get("id", ""))):
+                continue
+            # Mihomo generates a fresh UUID on reload. Never silently adopt a same-name replacement.
+            token = json.dumps([self.key, self.port, self.listener, name, proxy["id"], proxy["type"]])
+            nodes[hashlib.sha256(token.encode()).hexdigest()] = name
+        return nodes
+
+    def route(self, ip, port, node):
+        address = ipaddress.IPv4Address(ip)
+        if not address.is_global or address.is_multicast or type(port) is not int or not 1 <= port <= 65535:
+            raise ClientError("请填写落地公网 IPv4 和有效端口。")
+        if node not in self.nodes:
+            raise ClientError("首跳节点或监听已变化，请刷新节点并重新选择。")
+        if self.mode != "rule":
+            raise ClientError("请在客户端切换到规则模式并重新检测。")
+        self.ip, self.target, self.name, self.node = ip, port, self.nodes[node], node
+        self.binding = hashlib.sha256(json.dumps([node, ip, port]).encode()).hexdigest()
+        rules = self.get("/rules")["rules"]
+        if not isinstance(rules, list):
+            raise ValueError
+        exact = []
+        shadowed = False
+        for rule in rules:
+            extra = rule.get("extra")
+            disabled = False if extra is None else extra.get("disabled", False)
+            if type(disabled) is not bool:
+                raise ValueError
+            if disabled:
+                continue
+            kind = rule["type"].upper().replace("-", "")
+            if kind in ("IPCIDR", "IPCIDR6"):
+                if address not in ipaddress.ip_network(rule["payload"], strict=False):
+                    continue
+                if kind == "IPCIDR" and rule["payload"] == ip + "/32":
+                    exact.append(rule["proxy"])
+                    continue
+            if not exact:
+                shadowed = True
+        if not exact:
+            raise MissingRule("尚未固定此落地的首跳。")
+        if shadowed or exact != [self.name]:
+            raise ClientError("请核对已有精确规则及其他 VM 的使用情况，将唯一匹配所选节点的规则置顶后重载。")
+        return self
+
+    def _rows(self):
+        rows = self.get("/connections")["connections"]
+        if rows is None:  # Mihomo serializes its empty connection slice as null.
+            rows = []
+        if not isinstance(rows, list):
+            raise ValueError
+        for row in rows:
+            if (not CLIENT_UUID.fullmatch(row["id"]) or not isinstance(row["metadata"], dict)
+                    or not {"host", "destinationIP"}.intersection(row["metadata"]) or "destinationPort" not in row["metadata"]):
+                raise ValueError
+        return rows
+
+    def connections(self, source=None, previous=()):
+        count = 0
+        for row in self._rows():
+            meta = row["metadata"]
+            if source is not None and str(meta.get("sourcePort")) != str(source):
+                continue
+            if (meta.get("destinationIP") or meta.get("host")) != self.ip or str(meta.get("destinationPort")) != str(self.target):
+                continue
+            if (row["id"] in previous or meta.get("sourceIP") != "127.0.0.1" or meta.get("inboundIP") != "127.0.0.1"
+                    or str(meta.get("inboundPort")) != str(self.listener)
+                    or meta.get("network") != "tcp" or meta.get("type") != "HTTPS"
+                    or row["chains"] != [self.name] or row["rule"].upper().replace("-", "") != "IPCIDR"
+                    or row.get("rulePayload") != self.ip + "/32"):
+                raise ClientError("活动连接与指定首跳不符，已拒绝使用。")
+            count += 1
+        return count
+
+    @contextmanager
+    def connect(self):
+        with socket.create_connection(("127.0.0.1", self.listener), timeout=5) as sock:
+            source = sock.getsockname()[1]
+            _check_owner(self.core, self.listener, source)
+            previous = {row["id"] for row in self._rows()}
+            authority = f"{self.ip}:{self.target}"
+            sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
+            if not re.match(rb"HTTP/1\.[01] 200 ", _header(sock)):
+                raise ClientError("客户端未接受落地连接，请检查 HTTP 监听。")
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                count = self.connections(source, previous)
+                if count:
+                    if count != 1 or self.list_nodes().get(self.node) != self.name:
+                        raise ClientError("首跳证据已变化，请重新检测。")
+                    yield sock
+                    return
+                time.sleep(.1)
+            raise ClientError("未观察到本次连接经过指定首跳，请检查落地端口和节点。")
+
+
+def _header(sock):
+    data = bytearray()
+    while len(data) < 8192:
+        byte = sock.recv(1)
+        if not byte:
+            break
+        data.extend(byte)
+        if data.endswith(b"\r\n\r\n"):
+            return bytes(data)
+    raise ValueError
+
+
+def bound_client(key, ip, port, binding, listener):
+    client = Client(key)
+    matches = [node for node in client.nodes if hashlib.sha256(json.dumps([node, ip, port]).encode()).hexdigest() == binding]
+    if client.listener != listener or len(matches) != 1:
+        raise ClientError("客户端、节点或监听已变化，请重新选择节点并确认维护。")
+    return client.route(ip, port, matches[0])
+
+
+class LandingRelay(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            self.request.settimeout(10)
+            ip, port = self.server.binding[1:3]
+            if _header(self.request).split(b"\r\n", 1)[0] not in (
+                    f"CONNECT {ip}:{port} HTTP/1.1".encode(), f"CONNECT {ip}:{port} HTTP/1.0".encode()):
+                return
+            # Do not forward any guest data or landing credentials until this very connection is attested.
+            with bound_client(*self.server.binding).connect() as remote:
+                self.request.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                self.request.settimeout(None)
+                remote.settimeout(None)
+                self.server.verified.set()
+                while True:
+                    for src in select.select([self.request, remote], [], [])[0]:
+                        chunk = src.recv(65536)
+                        if not chunk:
+                            return
+                        (remote if src is self.request else self.request).sendall(chunk)
+        except CLIENT_ERRORS:
+            return
+
+
+@contextmanager
+def landing_relay(binding, path=None):
+    server_class = socketserver.ThreadingUnixStreamServer if path else socketserver.ThreadingTCPServer
+    with server_class(path or ("127.0.0.1", 0), LandingRelay) as server:
+        server.daemon_threads = True
+        server.binding = binding
+        server.verified = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1}, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def client_command(action):
+    env = os.environ
+    binding = (env["ASVM_CLIENT"], env["LANDING_IP"], int(env["LANDING_PORT"]),
+               env["FIRST_HOP_SHA256"], int(env["HOST_PROXY_PORT"]))
+    client = bound_client(*binding)
+    if action in ("status", "records"):
+        count = client.connections()
+        if action == "records":
+            print("clash\t" + json.dumps({
+                "clash_rules": {"status": "pass", "value": "matched", "mode": "rule", "fingerprint": client.binding},
+                "clash_connections": {"status": "pass" if count else "not_run", "value": count,
+                                      "fingerprint": client.binding if count else None}}))
+        else:
+            print(f"{CLIENTS[client.key][0]} 首跳规则通过，匹配活动连接 {count} 条。")
+        return
+    with client.connect():
+        pass
+    if action == "tunnel":
+        # OpenSSH connects to a private Unix socket, never directly to a reusable TCP port.
+        with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="asvm-") as work:
+            path = work + "/landing.sock"
+            with landing_relay(binding, path):
+                command = ["/usr/bin/ssh", "-F", f'{env["LIMA_HOME"]}/{env["LIMA_INSTANCE"]}/ssh.config',
+                           "-N", "-S", "none", "-o", "ControlMaster=no", "-o", "ExitOnForwardFailure=yes",
+                           "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "-o", "BatchMode=yes",
+                           "-R", f'127.0.0.1:{env["VM_TUNNEL_PORT"]}:{path}', env["SSH_HOST"]]
+                with subprocess.Popen(command) as ssh:
+                    signal.signal(signal.SIGTERM, lambda *_: ssh.terminate())
+                    while True:
+                        try:
+                            sys.exit(ssh.wait(timeout=5))
+                        except subprocess.TimeoutExpired:
+                            try:
+                                bound_client(*binding).connections()
+                            except CLIENT_ERRORS:
+                                ssh.terminate()
+                                raise
 
 
 def now():
@@ -498,8 +927,10 @@ def parse_check_records(records, *, lima_yaml=None, ready=False):
                 obj = json.loads(raw_json)
             except ValueError:
                 continue
-            extra_checks = NEW_GUEST_CHECKS if not ready else ("claude_binary",) + NEW_GUEST_CHECKS[:-2]
-            if name in extra_checks and isinstance(obj, dict) and obj.get("status") in EXTRA_CHECK_STATES:
+            extra_checks = NEW_GUEST_CHECKS[:-2] if ready else NEW_GUEST_CHECKS
+            if name == "claude_binary" and isinstance(obj, dict) and obj.get("status") in ("pass", "fail", "unknown"):
+                checks[name] = {"status": obj["status"]}
+            elif name in extra_checks and isinstance(obj, dict) and obj.get("status") in EXTRA_CHECK_STATES:
                 checks[name] = obj
             elif name == "guest_mounts" and isinstance(obj, dict):
                 guest_mounts_info = obj
@@ -535,7 +966,7 @@ def pack_status(environment):
             if checks[name].get("value") in ("unloaded", "not running"):
                 checks[name]["status"] = "info"
 
-    for name in GUEST_CHECKS + NEW_GUEST_CHECKS:
+    for name in GUEST_CHECKS + NEW_GUEST_CHECKS + ("claude_binary",):
         checks.setdefault(name, {"status": "not_run" if stopped else "unknown"})
 
     checks["firewall"].setdefault("note", "rules_only_no_fault_drill")
@@ -700,9 +1131,6 @@ def collect_readiness(state_dir, checks, egress):
                           and type(record.get("value")) is int and record["value"] == 0)
             if status == "pass" or idle_clash:
                 checks[name] = status
-            elif name == "orca" and status == "fail" and record.get("value") == "unpaired" and rc == 1:
-                checks[name] = "fail"
-                blockers.append("orca_unpaired")
             elif name == "vm" and status == "stopped":
                 checks[name] = "stopped"
                 blockers.append("vm_stopped")
@@ -753,7 +1181,7 @@ def report_readiness(state_dir, as_json):
         "blockers": sorted(blockers),
         "egress": egress,
         "checks": checks,
-        "unverified": ["claude_auth", "claude_quota_or_rate_limit", "live_dispatch", "firewall_fault_drill"],
+        "unverified": ["claude_auth", "claude_quota_or_rate_limit", "firewall_fault_drill"],
     }
     if as_json:
         print(json.dumps(result))
@@ -1525,6 +1953,19 @@ def serve(state_dir, open_browser, write_token_file=None):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--client" and sys.argv[2] in ("status", "records", "probe", "tunnel"):
+        try:
+            client_command(sys.argv[2])
+        except CLIENT_ERRORS as error:
+            if sys.argv[2] == "tunnel":
+                (HOST_FILES / ".tunnel-enabled").unlink(missing_ok=True)
+            if sys.argv[2] == "records":
+                print('clash\t{"clash_rules":{"status":"fail","value":"invalid_route"},"clash_connections":{"status":"unknown"}}')
+            else:
+                print(str(error) if isinstance(error, ClientError) else
+                      "请检查本机代理、授权及首跳绑定，重载后请重新选择节点。", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("state_dir", type=Path, nargs="?", help="deployed state directory containing env.sh")
     parser.add_argument("--no-open", action="store_true", help="print the URL instead of opening a browser")

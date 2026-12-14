@@ -1,6 +1,7 @@
 """Run fail-closed VM deployment from the web UI."""
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -39,11 +40,11 @@ STATE_ERROR = '无法安全读取或保存部署进度，请检查部署进度�
 INTERRUPTED = '上次部署已中断。继续部署时会重新核对当前配置和运行状态。'
 STEP_STATES = {'pending', 'running', 'complete', 'failed', 'action_required'}
 RUN_STATES = {'idle', 'running', 'failed', 'complete', 'action_required'}
-GUEST_PORTS = {'SSH_LOCAL_PORT', 'ORCA_PORT', 'BROWSER_VNC_PORT'}
+GUEST_PORTS = {'SSH_LOCAL_PORT', 'BROWSER_VNC_PORT'}
 DRIFT = '部署预览已发生变化，请重新预览并确认。'
 RESERVED_NODES = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL', 'MATCH'}
-REQUEST_FIELDS = {'env', 'subscription', 'node', 'first_hop', 'landing', 'egress_ip', 'timezone', 'mounts',
-                  'maintenance', 'subscription_file', 'assets', 'source_digest'}
+REQUEST_FIELDS = {'client', 'env', 'subscription', 'node', 'first_hop', 'landing', 'egress_ip', 'timezone', 'mounts',
+                  'maintenance', 'subscription_file', 'assets', 'source_digest', 'rebind'}
 
 
 def _text(value, limit=512):
@@ -95,6 +96,9 @@ def catalog(subscription_file=None):
 def _select(request):
     if not isinstance(request, dict):
         raise ActionRequired('部署配置须为一个 JSON 对象。')
+    if 'client' in request:
+        network.client_route(request)
+        return
     if 'first_hop' in request:
         network.selection(request)
         return
@@ -166,11 +170,13 @@ def _plan(request):
     instance_summary = ('复用已有 VM，保留现有磁盘和数据。' if guest_plan['instance'] == 'existing'
                         else '新建 VM 和磁盘，并安装独立的宿主控制入口。')
     first = "首跳 VPS" if "first_hop" in request else "所选订阅节点"
+    if 'client' in request:
+        first = network.panel.CLIENTS[request['client']][0] + " 指定节点"
     summary = [f"实例 {request['env']}：VM → {first} → 落地 VPS → 公网。",
                instance_summary,
                f"落地连接端口 {request['landing']['port']}，预期出口时区 {request['timezone']}。",
                f'宿主首跳监听端口 {host_port}。',
-               f"实例回环端口：SSH {ports['SSH_LOCAL_PORT']}，Orca {ports['ORCA_PORT']}，"
+               f"实例回环端口：SSH {ports['SSH_LOCAL_PORT']}，"
                f"浏览器转发 {ports['BROWSER_VNC_PORT']}。",
                ("沿用原有目录权限。" if 'source_digest' in request and guest_plan['instance'] == 'existing'
                 else f"只读挂载：{len(request['mounts'])} 个目录。")]
@@ -202,14 +208,31 @@ def preview(request):
 
 def _progress(env, state='idle'):
     return {'env': env, 'state': state, 'deployed': state == 'complete',
-            'pairing': 'unverified', 'login': 'unverified',
+            'readiness': 'unverified', 'login': 'unverified',
             'steps': [{'id': key, 'label': label, 'state': 'pending', 'message': ''} for key, label in STEPS]}
 
 
 def _readiness(record):
-    pairing, login = record.get('pairing'), record.get('login')
-    return {'pairing': pairing if pairing in ('ready', 'pending', 'failed', 'unverified') else 'unverified',
+    readiness, login = record.get('readiness'), record.get('login')
+    return {'readiness': readiness if readiness in ('ready', 'failed', 'unverified') else 'unverified',
             'login': login if login in ('ready', 'pending', 'unverified') else 'unverified'}
+
+
+def deployment_evidence(record):
+    """Whitelist the version and timestamp independently of runtime readiness."""
+    evidence = {}
+    version = record.get('deployed_version')
+    if isinstance(version, str) and re.fullmatch(r'[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}', version):
+        evidence['deployed_version'] = version
+    stamp = record.get('verified_at')
+    if isinstance(stamp, str) and stamp.isascii() and len(stamp) in (20, 25):
+        try:
+            parsed = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+            if parsed.tzinfo and parsed.isoformat() == stamp.replace('Z', '+00:00'):
+                evidence['verified_at'] = stamp
+        except ValueError:
+            pass
+    return evidence
 
 
 def _directory(env, create=False):
@@ -276,6 +299,7 @@ def _read_progress(directory, env):
     progress = _progress(env, stored['state'])
     if progress['deployed']:
         progress.update(_readiness(stored))
+        progress.update(deployment_evidence(stored))
     for step, old in zip(progress['steps'], stored['steps']):
         if not isinstance(old, dict) or old.get('id') != step['id'] or old.get('state') not in STEP_STATES \
                 or not isinstance(old.get('message'), str):
@@ -312,12 +336,11 @@ def status(env):
             if not inactive:
                 progress['state'] = 'running'
             elif progress['state'] == 'running':
-                progress['state'] = 'action_required'
                 step = next((step for step in progress['steps'] if step['state'] == 'running'), None)
                 if step is None:
                     step = next((step for step in progress['steps'] if step['state'] == 'pending'),
                                 progress['steps'][-1])
-                step.update(state='action_required', message=INTERRUPTED)
+                _failed(progress, step, KeyboardInterrupt())
             return progress
     except (OSError, ValueError, TypeError, RuntimeError):
         raise SetupError(STATE_ERROR) from None
@@ -341,6 +364,9 @@ def _failed(progress, step, error):
     message = (str(error) if isinstance(error, SetupError) else
                INTERRUPTED if isinstance(error, KeyboardInterrupt) else FAILURES[step['id']])
     progress['state'] = state
+    if step['message']:
+        summary, _, last = step['message'].rpartition('\n')
+        message = f"{summary}\n停止时 · {last}\n{message}".lstrip()
     step.update(state=state, message=message)
     return progress
 
@@ -353,20 +379,22 @@ def _host_port(request, first_hop_sha256, expected_fingerprint=None):
     return port
 
 
-def _verify_egress(request, ctx, host_port, first_hop_sha256):
+def _verify_egress(request, ctx, host_port, first_hop_sha256, report):
+    report('正在复查宿主首跳')
     if _host_port({**request, 'maintenance': False}, first_hop_sha256) != host_port:
         raise SetupError('首跳监听端口在部署期间发生变化，请重新预览并继续部署。')
+    report('正在核对客机出口地址和时区')
     guest.verify_egress(ctx)
 
 
 def _record_verification(progress, result):
-    if not isinstance(result, dict) or result.get('deployed') is not True or result.get('pairing') not in ('ready','pending'):
+    if not isinstance(result, dict) or result.get('deployed') is not True or result.get('readiness') != 'ready':
         raise SetupError(FAILURES['verify'])
     progress.update(deployed=True, **_readiness(result))
+    progress.update(deployment_evidence({'deployed_version': result.get('deployed_version')}))
+    progress['verified_at'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
     login = {'ready': '账号已登录', 'pending': '账号待登录', 'unverified': '无法验证账号登录状态'}
-    pairing = {'ready': 'Orca 派单已就绪', 'pending': 'Orca 派单待配对或检查',
-               'failed': 'Orca 派单核验未通过', 'unverified': 'Orca 派单待核验'}
-    return f"安装及必检项已完成。{login[progress['login']]}。{pairing[progress['pairing']]}。"
+    return f"安装及必检项已完成。{login[progress['login']]}。"
 
 
 def run(request, *, expected_plan=None):
@@ -428,20 +456,26 @@ def run(request, *, expected_plan=None):
                 lambda: _host_port(host_request, first_hop_sha256, plan.get('fingerprint')),
                 lambda: guest.prepare({**request, '_first_hop_sha256': first_hop_sha256}, host_port,
                                       expected_preview=plan['guest'], report=report),
-                lambda: guest.create(ctx),
-                lambda: guest.network(ctx),
-                lambda: _verify_egress(request, ctx, host_port, first_hop_sha256),
+                lambda: guest.create(ctx, report),
+                lambda: guest.network(ctx, report),
+                lambda: _verify_egress(request, ctx, host_port, first_hop_sha256, report),
                 lambda: guest.apps(ctx, report),
-                lambda: guest.verify(ctx),
+                lambda: guest.verify(ctx, report),
             )
             for step, action in zip(steps, actions):
                 step['state'] = 'running'
                 _write_progress(directory, progress)
                 try:
                     result = action()
-                    message = _record_verification(progress, result) if step['id'] == 'verify' else '已通过。'
-                    if step['id'] == 'first_hop' and result != plan['host_port']:
-                        raise ActionRequired(DRIFT)
+                    message = step['message'] or '已通过。'
+                    if step['id'] == 'first_hop':
+                        if result != plan['host_port']:
+                            raise ActionRequired(DRIFT)
+                        message = '宿主首跳连接通过。'
+                    elif step['id'] == 'egress':
+                        message = '首跳复查通过，客机出口地址和时区匹配。'
+                    elif step['id'] == 'verify':
+                        message = (step['message'] + '\n' + _record_verification(progress, result)).strip()
                 except (Exception, KeyboardInterrupt) as error:
                     _failed(progress, step, error)
                     break

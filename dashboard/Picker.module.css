@@ -7,6 +7,8 @@
   margin-top:.9rem;
 }
 .field label { color:var(--muted); font-weight:510; font-size:.9rem; }
+.field:has(.control) label { display:flex; justify-content:space-between; gap:.5rem; overflow-wrap:anywhere; }
+.field label span { white-space:nowrap; font-size:.84rem; font-weight:450; }
 .control, .field button[role=combobox] {
   display:flex;
   align-items:center;
@@ -24,6 +26,7 @@
 .control:focus-within { outline:2px solid var(--focus); outline-offset:2px; }
 /* A growing menu fades out its trigger. The search field is still editable while open. */
 .field .control[data-glass-morphing] > :is(input,button) { filter:none; }
+.field .control[data-glass-morphing] button svg { opacity:1; }
 .control input {
   background:transparent;
   border:0;
@@ -34,6 +37,10 @@
   text-overflow:ellipsis;
 }
 .control button { width:2.4rem; height:2.4rem; border-radius:50%; color:var(--muted); }
+.control:has([aria-expanded=true]) button svg { rotate:180deg; }
+@media (prefers-reduced-motion:no-preference) {
+  .control button svg { transition:rotate .18s ease-out; }
+}
 .control:has(input:disabled) { opacity:.62; }
 .menu { padding:.375rem; border-radius:1.5rem; }
 .menu :global([role=listbox]) { overflow-y:auto; border-radius:1.1rem; }

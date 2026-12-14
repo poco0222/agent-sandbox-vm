@@ -7,13 +7,11 @@ LIMA_BIN="$HOME/DevTools/containers/lima/current/bin/limactl"
 LIMA_HOME="$HOME/.lima"
 LIMA_INSTANCE="example-sandbox"
 SSH_HOST="lima-example-sandbox"
-ORCA_ENV="example-vm"
 GUEST_USER="reviewer"
 GUEST_UID="1000"
 
 # Assign non-overlapping loopback ports for each VM instance
 SSH_LOCAL_PORT="16723"
-ORCA_PORT="16769"
 HOST_PROXY_PORT="7897"
 VM_TUNNEL_PORT="17898"
 BROWSER_VNC_PORT="16081"

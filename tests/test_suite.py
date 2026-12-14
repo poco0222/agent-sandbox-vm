@@ -903,14 +903,15 @@ def test_env_yaml_guest_consistency():
         lima_yaml = yaml_path.read_text(encoding="utf-8")
         assert f"timezone: {cfg['EGRESS_TZ']}" in lima_yaml
         assert f"localPort: {cfg['SSH_LOCAL_PORT']}" in lima_yaml
-        assert f"guestPort: {cfg['ORCA_PORT']}" in lima_yaml
-        assert f"hostPort: {cfg['ORCA_PORT']}" in lima_yaml
+        if "ORCA_PORT" in cfg:  # Existing local profiles retain their original loopback forward.
+            assert f"guestPort: {cfg['ORCA_PORT']}" in lima_yaml
+            assert f"hostPort: {cfg['ORCA_PORT']}" in lima_yaml
+        elif env_sh.parent.name == "example":
+            assert "guestPort:" not in lima_yaml
         assert f"tcp dport {cfg['VM_TUNNEL_PORT']}" in lima_yaml
 
         guest_dir = REPO / "templates/guest" / cfg["ENV_NAME"]
         if guest_dir.is_dir():
-            orca_unit = (guest_dir / "orca-serve.service").read_text(encoding="utf-8")
-            assert f"--port {cfg['ORCA_PORT']}" in orca_unit
             browser_sh = (guest_dir / "claude-browser-session.sh").read_text(encoding="utf-8")
             assert f"127.0.0.1:{cfg['BROWSER_VNC_PORT']}" in browser_sh
             assert f"TZ={cfg['EGRESS_TZ']}" in browser_sh
@@ -921,7 +922,7 @@ def test_env_yaml_guest_consistency():
 
     # Validate reference guest template security invariants unconditionally (even without local private envs)
     ref_guest = REPO / "templates/guest/claude-review"
-    assert "--bind 127.0.0.1" in (ref_guest / "orca-serve.service").read_text(encoding="utf-8")
+    assert "ExecStart" not in (ref_guest / "orca-serve.service").read_text(encoding="utf-8")
     assert "AllowTcpForwarding no" in (ref_guest / "90-agentspeed.conf").read_text(encoding="utf-8")
     assert "setpriv --no-new-privs" in (ref_guest / "agentspeed-nnp-exec").read_text(encoding="utf-8")
     assert "ro,nosuid,nodev,noexec" in (ref_guest / "mount-agentspeed-claude-projects.sh").read_text(encoding="utf-8")
@@ -1013,7 +1014,14 @@ def test_clash_first_hop_offline():
     print("[PASS] clash_first_hop_status() isolated offline mock suite (6 cases + zero host secret leak)")
 
 
-def test_orca_readiness():
+def guest_cli_fixture(source, content):
+    guard = source.split("claude_guard='", 1)[1].split("'\n\nvm_services_status", 1)[0]
+    digest = "50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0"
+    assert digest in guard
+    return source.replace("""'"$claude_guard"'""", guard.replace(digest, sha256(content).hexdigest()))
+
+
+def test_environment_readiness():
     """Exercise the deployed command with isolated host probes, SSH, and public egress."""
     with tempfile.TemporaryDirectory(prefix="asvm-ready-") as td:
         root = Path(td)
@@ -1038,10 +1046,10 @@ def test_orca_readiness():
         raw_error = "RAW_FIXTURE_STDERR"
         config = {
             "ENV_NAME": "fixture", "LIMA_BIN": mock_bin / "limactl", "LIMA_HOME": instance.parent,
-            "LIMA_INSTANCE": instance.name, "SSH_HOST": "lima-fixture", "ORCA_ENV": "fixture-vm",
+            "LIMA_INSTANCE": instance.name, "SSH_HOST": "lima-fixture",
             "GUEST_USER": user, "GUEST_UID": "1000", "HOST_PROXY_PORT": "17997",
             "VM_TUNNEL_PORT": "17998", "EGRESS_IP": ip, "EGRESS_TZ": timezone,
-            "ORCA_CLI_COMMAND": mock_bin / "orca", "DASHBOARD_IP_REPUTATION_SOURCE": "fuckclaude",
+            "DASHBOARD_IP_REPUTATION_SOURCE": "fuckclaude",
         }
         env_file = state_dir / "env.sh"
         profile = "".join(f"{name}={shlex.quote(str(value))}\n" for name, value in config.items())
@@ -1071,7 +1079,10 @@ def test_orca_readiness():
 
         ctl_source = (REPO / "host/ctl.sh").read_text()
         reviewer = root / "reviewer.py"
-        reviewer_source = ctl_source.split('REVIEWER_PY = r"""\n', 1)[1].split('\n"""', 1)[0]
+        executable = runtime_bin / "real-binary"
+        executable.write_text(f"#!/bin/sh\necho forbidden-execution >> {shlex.quote(str(calls))}\n")
+        executable.chmod(0o700)
+        reviewer_source = guest_cli_fixture(ctl_source, executable.read_bytes()).split('REVIEWER_PY = r"""\n', 1)[1].split('\n"""', 1)[0]
         # Record forbidden filesystem attempts even if a collector catches the error.
         guard = f'''
 import builtins
@@ -1090,7 +1101,7 @@ for name in ("stat", "lstat", "readlink", "access", "open"):
     setattr(os, name, guarded(getattr(os, name)))
 builtins.open = guarded(builtins.open)
 '''
-        reviewer.write_text(guard + reviewer_source)
+        reviewer.write_text(guard + reviewer_source.replace('f"/usr/local/bin:/home/{guest_user}/.local/bin"', repr(str(runtime_bin))))
         ctl_source = isolated_controller(ctl_source, sock)
         ctl_source = ctl_source.replace("/usr/bin/nc", shlex.quote(str(mock_bin / "nc")))
         ctl_source = ctl_source.replace("/usr/bin/ssh", shlex.quote(str(mock_bin / "ssh")))
@@ -1122,30 +1133,29 @@ elif tool == "launchctl":
     print("\\tstate = running")
 elif tool == "nc":
     sys.exit(int(mode.get("proxy_down", False)))
-elif tool == "orca":
-    if mode.get("orca") == "unpaired":
-        message = (f"Unknown Orca server in --environment {{sys.argv[3]}}: "
-                   f"no paired Orca server is named or has id {{sys.argv[3]}}.")
-        print(json.dumps(dict(ok=False, error=dict(code="invalid_argument", message=message,
-                              data=dict(knownEnvironments=[{raw_error!r}], knownSshTargets=[])))))
-        sys.exit(1)
-    if mode.get("orca") == "timeout":
-        time.sleep(7)
-    runtime = {{"reachable": True, "state": "ready", "connectionState": mode.get("orca", "connected")}}
-    print(json.dumps({{"ok": True, "result": {{"runtime": runtime}}}}))
 elif tool == "systemctl":
-    assert "--user" in sys.argv, sys.argv
-    if "show-environment" in sys.argv:
-        print("PATH=" + shlex.quote(mode.get("manager_path", "/unavailable")))
-    elif mode.get("unit_path", True):
-        print(shlex.quote("PATH=" + mode.get("service_path", {str(runtime_bin)!r})))
+    assert "--user" in sys.argv and "show-environment" in sys.argv, sys.argv
 elif tool == "ss":
     assert sys.argv[1:] == ["-H", "-ltn", "src 127.0.0.1 and sport = :17998"], sys.argv
     if mode.get("listener", True):
         print("LISTEN")
 elif tool == "ssh":
     command = sys.argv[-1]
-    if command == "egress":
+    if "-t" in sys.argv:
+        assert "ForwardAgent=no" in sys.argv and "ClearAllForwardings=yes" in sys.argv
+        assert "sudo -n -H -u reviewer -- /usr/bin/env -i" in command
+        assert "os.execve(cli[1]" in command and 'cli = verified_cli("reviewer")' in command
+        assert "DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1" in command and "LANG=en_US.UTF-8" in command
+        payload = shlex.split(command)[-1]
+        compile(payload, "<guest launcher>", "exec")
+        if mode.get("replaced"):
+            payload = payload.replace('f"/usr/local/bin:/home/{{guest_user}}/.local/bin"', repr({str(runtime_bin)!r}))
+            payload = payload.replace('os.chdir("/home/reviewer")', 'pass')
+            os.execve = lambda *_: sys.exit(90)
+            exec(payload)
+        with calls.open("a") as handle:
+            handle.write("interactive\\n")
+    elif command == "egress":
         assert sys.argv[-2].endswith("/.local/bin/claude-browser-session.sh"), sys.argv
         with calls.open("a") as handle:
             handle.write("egress\\n")
@@ -1167,7 +1177,7 @@ elif tool == "ssh":
         tunnel = subprocess.run(["/bin/sh", "-c", tunnel_script], capture_output=True, text=True)
         print(tunnel.stdout, end="")
         for name in ("nftables.service", "systemd-networkd.service", "mihomo.service",
-                     "orca-serve.service", "orca_usage", "firewall"):
+                     "firewall"):
             print(f"check\\t{{name}}\\tpass\\t{raw_error}\\t")
         for name in ("guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
                      "systemd_hardening", "claude_env_hygiene"):
@@ -1184,11 +1194,8 @@ else:
     raise AssertionError(sys.argv)
 """)
         mock.chmod(0o700)
-        for name in ("limactl", "launchctl", "nc", "orca", "ss", "ssh", "systemctl"):
+        for name in ("limactl", "launchctl", "nc", "ss", "ssh", "systemctl"):
             (mock_bin / name).symlink_to(mock)
-        executable = runtime_bin / "real-binary"
-        executable.write_text(f"#!/bin/sh\necho forbidden-execution >> {shlex.quote(str(calls))}\n")
-        executable.chmod(0o700)
         binary = runtime_bin / "claude"
         case_count = 0
 
@@ -1204,7 +1211,7 @@ else:
             assert calls.read_text().splitlines() == list(expected_calls), (settings, calls.read_text())
             assert result.stderr == "", result
             for value in (ip, "203.0.113.11", timezone, "Europe/Paris", user, config["SSH_HOST"],
-                          config["ORCA_ENV"], str(state_dir), str(home), node, raw_error):
+                          str(state_dir), str(home), node, raw_error):
                 assert value not in result.stdout, result
             if text:
                 assert "ready: " + ("yes" if blocker is None else "no") in result.stdout, result
@@ -1217,9 +1224,9 @@ else:
             assert data["schema_version"] == 1 and data["checked_at"].endswith("+00:00"), data
             assert data["ready"] is (blocker is None), data
             assert data["blockers"] == ([blocker] if blocker else []), data
-            assert len(data["checks"]) == 22 and not {"browser", "guest_fonts"} & data["checks"].keys(), data
+            assert len(data["checks"]) == 19 and not {"browser", "guest_fonts"} & data["checks"].keys(), data
             assert set(data["checks"].values()) <= {"pass", "fail", "unknown", "stopped", "not_run", "skipped"}, data
-            assert data["unverified"] == ["claude_auth", "claude_quota_or_rate_limit", "live_dispatch", "firewall_fault_drill"]
+            assert data["unverified"] == ["claude_auth", "claude_quota_or_rate_limit", "firewall_fault_drill"]
             egress = data["egress"]
             assert set(egress) == {"checked", "expected_matched", "status", "reason"}, egress
             assert egress["status"] == egress_status, egress
@@ -1251,10 +1258,6 @@ else:
             check("lifecycle_unavailable")
             lock.write_text("1\n")
             check("host_proxy_fail", proxy_down=True, text=True)
-            check("orca_fail", orca="disconnected")
-            check("orca_unknown", orca="timeout")
-            unpaired = check("orca_unpaired", orca="unpaired")
-            assert unpaired["checks"]["orca"] == "fail" and unpaired["checks"]["firewall"] == "skipped"
             answers["/configs"]["mode"] = "direct"
             check("clash_rules_fail")
             answers["/configs"]["mode"] = "rule"
@@ -1279,6 +1282,9 @@ else:
             binary.chmod(0o600)
             check("claude_binary_missing", expected_calls=guest_only)
             binary.chmod(0o700)
+            binary.write_text("2.1.341")
+            check("claude_binary_missing", expected_calls=guest_only)
+            shutil.copyfile(executable, binary)
             success = check(expected_calls=both, egress_status="pass")
             assert set(success["checks"].values()) == {"pass"}, success
             pinned_profile = profile + f'FIRST_HOP_SHA256={sha256(node.encode("utf-8")).hexdigest()}\n'
@@ -1302,8 +1308,15 @@ else:
             binary.symlink_to("real-binary")
             check(expected_calls=both, egress_status="pass", argv=[str(asvm), "--ready", "--json"])
             check(expected_calls=both, egress_status="pass", argv=[str(asvm), "--ready"], text=True)
-            check(expected_calls=both, egress_status="pass", unit_path=False, manager_path=str(runtime_bin))
-            check("claude_binary_unknown", expected_calls=guest_only, service_path=str(home / ".claude"))
+            env_file.write_text(profile.replace("GUEST_USER=" + user, "GUEST_USER=reviewer"))
+            for settings, expected in (({"vm": "Stopped"}, []), ({"actual_tz": "Europe/Paris"}, list(both)),
+                                       ({"replaced": True}, list(both)), ({}, [*both, "interactive"])):
+                calls.write_text("")
+                mode.write_text(json.dumps(settings))
+                result = run([str(ctl), "claude"], env=env, timeout=10)
+                assert result.returncode == int(bool(settings)), result
+                assert calls.read_text().splitlines() == expected, (settings, calls.read_text())
+            env_file.write_text(profile)
 
             answers["/connections"]["connections"] = []
             idle = check(expected_calls=both, egress_status="pass")
@@ -1329,7 +1342,7 @@ else:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
-    print(f"[PASS] Orca readiness ({case_count} isolated CLI cases, real Clash parser and PATH resolution)")
+    print(f"[PASS] Environment readiness ({case_count} isolated CLI cases, real Clash parser and PATH resolution)")
 
 
 def test_shared_console_artifact():
@@ -1814,8 +1827,8 @@ echo '{"status":"pass","actual":{"ip":"203.0.113.1","timezone":"America/Los_Ange
 
 
 def test_extended_checks_and_egress_compat():
-    """Verify pack_status 8 new checks, mount_boundary YAML parser, firewall note, browser invocation_id, and egress_gate compat."""
-    # 1. Stopped VM defaults all 8 new guest checks to not_run and attaches firewall note
+    """Verify extended guest checks, mount_boundary YAML parser, firewall note, browser invocation_id, and egress_gate compat."""
+    # 1. Stopped VM defaults guest checks to not_run and attaches firewall note
     packed_stop = run(
         [sys.executable, "-I", str(REPO / "host/status-panel.py"), "--pack", "stop-ext"],
         input="check\tvm\tstopped\tStopped\t\n",
@@ -1824,12 +1837,12 @@ def test_extended_checks_and_egress_compat():
     c_stop = json.loads(packed_stop.stdout)["checks"]
     for key in (
         "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
-        "systemd_hardening", "claude_env_hygiene", "mount_boundary", "guest_fonts",
+        "systemd_hardening", "claude_env_hygiene", "mount_boundary", "guest_fonts", "claude_binary",
     ):
         assert c_stop[key]["status"] == "not_run", (key, c_stop[key])
     assert c_stop["firewall"]["note"] == "rules_only_no_fault_drill"
 
-    # 2. Running VM packs all 8 new checks, browser invocation_id, and compares mount_boundary against lima.yaml
+    # 2. Running VM with legacy guest records, browser invocation_id, and mount_boundary against lima.yaml
     with tempfile.TemporaryDirectory(prefix="sandbox-pack-") as td:
         lima_yaml = Path(td) / "lima.yaml"
         lima_yaml.write_text(
@@ -1868,6 +1881,7 @@ def test_extended_checks_and_egress_compat():
         )
         assert r_ok.returncode == 0, r_ok.stderr
         c_ok = json.loads(r_ok.stdout)["checks"]
+        assert c_ok["claude_binary"] == {"status": "unknown"}
         assert c_ok["browser"]["invocation_id"] == "inv_abc_123"
         assert c_ok["mount_boundary"]["status"] == "pass" and c_ok["mount_boundary"]["value"] == "matched"
         assert "SECRET" not in json.dumps(c_ok["claude_env_hygiene"])
@@ -2127,7 +2141,7 @@ sys.exit(main())
         result = run([sys.executable, "-I", "-", "about:config"], input=launch_probe, env=env)
         assert result.returncode == 2, result
 
-    # 4. End-to-end ctl.sh status --json pipeline (100% isolated from host Orca, proxy port 7897, and host Clash socket)
+    # 4. End-to-end ctl.sh status --json pipeline (100% isolated from proxy port 7897, and host Clash socket)
     with tempfile.TemporaryDirectory(prefix="sandbox-ctl-json-") as td:
         tmp = Path(td)
         fake_home = tmp / "home"
@@ -2138,13 +2152,6 @@ sys.exit(main())
         call_log = tmp / "calls.log"
         write_mock_launchctl(fake_bin, lc_state, call_log)
         fake_lima = write_mock_limactl(fake_bin, call_log, mode="running_ok")
-
-        fake_orca = fake_bin / "fake-orca"
-        fake_orca.write_text(
-            '#!/bin/sh\nprintf \'{"ok":true,"result":{"runtime":{"state":"ready","connectionState":"connected","reachable":true}}}\\n\'\n',
-            encoding="utf-8",
-        )
-        fake_orca.chmod(0o700)
 
         import socket as _socket
         proxy_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
@@ -2189,8 +2196,6 @@ case "$cmd" in
     printf 'check\\tnftables.service\\tpass\\tactive\\t\\n'
     printf 'check\\tsystemd-networkd.service\\tpass\\tactive\\t\\n'
     printf 'check\\tmihomo.service\\tpass\\tactive\\t\\n'
-    printf 'check\\torca-serve.service\\tpass\\tactive\\t\\n'
-    printf 'check\\torca_usage\\tpass\\tdisabled\\t\\n'
     printf 'check\\tfirewall\\tpass\\tverified\\t\\n'
     printf 'extra\\tguest_tz\\t{"status":"pass","value":"matched","expected_tz":"America/Los_Angeles"}\\n'
     printf 'extra\\tguest_locale\\t{"status":"pass","value":"en_US.UTF-8"}\\n'
@@ -2198,6 +2203,7 @@ case "$cmd" in
     printf 'extra\\tipv6_isolation\\t{"status":"pass","value":"disabled"}\\n'
     printf 'extra\\tsystemd_hardening\\t{"status":"pass","value":"hardened"}\\n'
     printf 'extra\\tclaude_env_hygiene\\t{"status":"pass","value":"clean","anthropic_base_url_present":false,"proxy_vars_present":[]}\\n'
+    printf 'extra\\tclaude_binary\\t{"status":"fail"}\\n'
     printf 'extra\\tguest_mounts\\t{"readable":true,"mounts":[]}\\n'
     printf 'extra\\tguest_fonts\\t{"status":"info","value":"none","sc_hits":[],"tc_hits":[],"vendor_hits":[]}\\n'
     ;;
@@ -2228,7 +2234,6 @@ esac
             env_text = (REPO / "envs/example/env.sh").read_text(encoding="utf-8")
             env_text = re.sub(r'LIMA_BIN="[^"]*"', f'LIMA_BIN="{fake_lima}"', env_text)
             env_text = re.sub(r'HOST_PROXY_PORT="[^"]*"', f'HOST_PROXY_PORT="{ephemeral_proxy_port}"', env_text)
-            env_text += f'\nORCA_CLI_COMMAND="{fake_orca}"\n'
             (st_dir / "env.sh").write_text(env_text, encoding="utf-8")
             live_lima_yaml = fake_home / ".lima/example-sandbox/lima.yaml"
             live_lima_yaml.parent.mkdir(parents=True)
@@ -2236,7 +2241,8 @@ esac
             r_e2e = run([str(st_dir / "ctl.sh"), "status", "--json"], env=make_isolated_env(fake_home, fake_bin))
             assert r_e2e.returncode == 0, f"ctl.sh status --json failed: {r_e2e.stderr}"
             e2e_checks = json.loads(r_e2e.stdout)["checks"]
-            assert e2e_checks["orca"]["status"] == "pass", e2e_checks["orca"]
+            assert e2e_checks["claude_binary"] == {"status": "fail"}
+            assert not any("orca" in name for name in e2e_checks)
             assert e2e_checks["host_proxy"]["status"] == "pass", e2e_checks["host_proxy"]
             assert e2e_checks["clash_rules"]["status"] == "pass", e2e_checks["clash_rules"]
             assert e2e_checks["clash_connections"]["status"] == "pass", e2e_checks["clash_connections"]
@@ -2977,6 +2983,7 @@ settled.then(out => {
 def test_guest_isolation_decision_branches():
     """Execute ctl.sh ISOLATION_PY & REVIEWER_PY decision branches in a completely isolated mock guest filesystem."""
     ctl_text = (REPO / "host/ctl.sh").read_text(encoding="utf-8")
+    ctl_text = guest_cli_fixture(ctl_text, b'#!/bin/sh\ntouch "$0.called"\n')
     m = re.search(r"<<'\\''ISOLATION_PY'\\'' \|\| rc=1\n(.*?)\nISOLATION_PY\n", ctl_text, re.S)
     assert m, "Could not extract ISOLATION_PY from host/ctl.sh"
     iso_src_template = m.group(1)
@@ -2993,8 +3000,8 @@ def test_guest_isolation_decision_branches():
         force_not_loadable=False,
         extra_env=None,
         systemd_env="",
-        unit_env="",
         ready=False,
+        has_binary=False,
     ):
         with tempfile.TemporaryDirectory(prefix="sandbox-iso-py-") as td:
             root = Path(td)
@@ -3006,6 +3013,10 @@ def test_guest_isolation_decision_branches():
             (root / "proc/sys/net/ipv6/conf/lo").mkdir(parents=True)
             home_rev = root / "home/reviewer"
             (home_rev / ".local/bin").mkdir(parents=True)
+            binary = home_rev / ".local/bin/claude"
+            if has_binary:
+                binary.write_text('#!/bin/sh\ntouch "$0.called"\n')
+                binary.chmod(0o700)
 
             zone_src = Path("/usr/share/zoneinfo") / system_tz
             if zone_src.exists():
@@ -3042,8 +3053,6 @@ import sys
 args = sys.argv[1:]
 if "--user" in args and "show-environment" in args:
     sys.stdout.write({systemd_env!r})
-elif "--user" in args and "orca-serve.service" in args:
-    sys.stdout.write({unit_env!r})
 elif "systemd-resolved.service" in args:
     print("LoadState=masked")
     print("ActiveState=inactive")
@@ -3080,7 +3089,7 @@ sys.exit(p.returncode)
             )
             (mbin / "sudo").chmod(0o700)
 
-            patched = iso_src_template
+            patched = iso_src_template.replace('f"/usr/local/bin:/home/{guest_user}/.local/bin"', repr(str(binary.parent)))
             for orig, repl in (
                 ("/etc/localtime", str(etc / "localtime")),
                 ("/etc/timezone", str(etc / "timezone")),
@@ -3105,6 +3114,7 @@ sys.exit(p.returncode)
             )
             assert r.returncode == 0, f"ISOLATION_PY failed: {r.stderr}"
             assert fonts_marker.exists() is not ready
+            assert not binary.with_suffix(".called").exists()
             out = {}
             for ln in r.stdout.splitlines():
                 parts = ln.split("\t", 2)
@@ -3112,11 +3122,14 @@ sys.exit(p.returncode)
                     out[parts[1]] = json.loads(parts[2])
             return out, r.stdout + r.stderr
 
-    # guest_tz branches
+    # Passive status shares the ready path check without executing the candidate.
     res_ok, _ = run_iso_case()
+    assert res_ok["claude_binary"] == {"status": "fail"}
+    installed, _ = run_iso_case(has_binary=True)
+    assert installed["claude_binary"] == {"status": "pass"}
     assert res_ok["guest_tz"]["status"] == "pass" and res_ok["guest_tz"]["value"] == "matched", res_ok["guest_tz"]
     assert res_ok["guest_locale"]["status"] == "pass" and res_ok["guest_locale"]["value"] == "en_US.UTF-8", res_ok["guest_locale"]
-    readiness, _ = run_iso_case(ready=True, unit_env="PATH=/fixture-unavailable")
+    readiness, _ = run_iso_case(ready=True)
     assert "guest_fonts" not in readiness and readiness["claude_binary"]["status"] == "fail", readiness
 
     res_no_bs, _ = run_iso_case(browser_script_present=False)
@@ -3891,7 +3904,7 @@ if __name__ == "__main__":
     test_stop_failure_semantics()
     test_env_yaml_guest_consistency()
     test_clash_first_hop_offline()
-    test_orca_readiness()
+    test_environment_readiness()
     test_dashboard_build()
     test_shared_console_artifact()
     test_dashboard_local_request_boundary()

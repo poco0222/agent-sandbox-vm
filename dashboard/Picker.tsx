@@ -37,7 +37,7 @@ function SearchPicker({name, label, options, placeholder, disabled, value, commi
     itemToLabel={display} loop={false} onValueChange={commit}
     announcement={change=>change.type==="results" ? `匹配 ${change.count} 项` : null}>
     <div className={css.field}>
-      <ComboboxLabel>{label}</ComboboxLabel>
+      <ComboboxLabel>{label}{options.length > 0 && <span>共 {options.length} 项</span>}</ComboboxLabel>
       <div ref={setAnchor} data-glass-host="" className={css.control}>
         <GlassPopupAnchor popup={popup}/>
         <ComboboxInput id={name} autoComplete="off" placeholder={placeholder} title={display(value)}

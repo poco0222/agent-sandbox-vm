@@ -50,7 +50,7 @@ fi
 # cannot mask variables missing from env.sh.
 /usr/bin/env -i HOME="$HOME" /bin/sh -eu -c '
   . "$1"
-  for var in ENV_NAME STATE_DIR LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST ORCA_ENV \
+  for var in ENV_NAME STATE_DIR LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST \
              GUEST_USER GUEST_UID HOST_PROXY_PORT VM_TUNNEL_PORT BROWSER_VNC_PORT \
              EGRESS_IP EGRESS_TZ; do
     eval "val=\${$var:-}"
@@ -64,9 +64,9 @@ fi
 # Clear ambient profile variables before sourcing so optional fields
 # come strictly from env.sh rather than caller environment.
 unset ENV_NAME STATE_DIR LIMA_BIN LIMA_HOME LIMA_INSTANCE SSH_HOST SSH_LOCAL_PORT \
-      ORCA_PORT ORCA_ENV GUEST_USER GUEST_UID HOST_PROXY_PORT VM_TUNNEL_PORT \
+      GUEST_USER GUEST_UID HOST_PROXY_PORT VM_TUNNEL_PORT \
       BROWSER_VNC_PORT EGRESS_IP EGRESS_TZ \
-      AGENTSPEED_KEY_FILE ASVM_COMMAND_PATH ORCA_CLI_COMMAND
+      AGENTSPEED_KEY_FILE ASVM_COMMAND_PATH
 . "$env_file"
 
 asvm_path="${ASVM_COMMAND_PATH:-}"

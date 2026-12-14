@@ -27,7 +27,7 @@ def reserved():
     result = guest.reserved_ports()
     for target in instances.discover()[0].values():
         values = instances.profile(target.directory / 'env.sh', home)
-        result.update(int(values[key]) for key in (*engine.GUEST_PORTS, 'HOST_PROXY_PORT') if key in values)
+        result.update(int(values[key]) for key in (*engine.GUEST_PORTS, 'ORCA_PORT', 'HOST_PROXY_PORT') if key in values)
     return result
 
 
@@ -210,6 +210,12 @@ def current_handler():
         return None
 
 
+def current_entry(host):
+    tools = install.installed_tools(Path.home().resolve())
+    path = install.release_path(host.state, host.entry, host.config, tools, host.name)[0]
+    return host.entry.read_bytes() == install.entry_script(path, host.config)
+
+
 def inspect(host, handler):
     row = {'name': host.name, 'kind': host.kind, 'ready': False, 'saved': False,
            'default': None if handler is None else bool(handler and handler[0] == str(host.handler)),
@@ -234,7 +240,11 @@ def inspect(host, handler):
         checks['account'] = account.is_dir() and not account.stat().st_mode & 0o077
         if host.kind == 'managed':
             checks['app'] = host.registered()
-        row['ready'] = host.kind != 'managed' or (checks['app'] and checks['account'])
+            try:
+                checks['cli'] = current_entry(host)
+            except INVALID:
+                checks['cli'] = False
+        row['ready'] = host.kind != 'managed' or (checks['app'] and checks['account'] and checks['cli'])
         checks['webrtc'] = runtime.webrtc(profile)
         checks['listener'] = False
         flags = runtime.check_listener(Path.home().resolve(), port, '/usr/bin/ruby', group)
@@ -255,6 +265,8 @@ def inventory():
 def link_preview(host, restore):
     if host.kind != 'managed' or not host.inspect() or not host.data() or not host.registered():
         raise Problem('请先完成专用入口部署。')
+    if not restore and not current_entry(host):
+        raise Problem('请先更新主机入口并核对 Claude Code 2.1.332。')
     current = current_handler()
     if current is None:
         raise Problem('无法读取系统链接归属，请先检查 macOS 权限。')

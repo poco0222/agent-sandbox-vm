@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -29,12 +30,12 @@ LANDING_VALUE = secrets.token_hex(12)
 def ready_report(ready):
     checks = dict.fromkeys(web.panel.READY_HOST_CHECKS + web.panel.READY_GUEST_CHECKS, "pass" if ready else "skipped")
     if not ready:
-        checks.update(vm="pass", vm_agent="pass", host_proxy="pass", tunnel_agent="pass", orca="fail")
+        checks.update(vm="pass", vm_agent="pass", host_proxy="pass", tunnel_agent="pass", clash_rules="fail")
     return {"schema_version": 1, "checked_at": web.panel.now(), "ready": ready,
-            "blockers": [] if ready else ["orca_unpaired"], "checks": checks,
+            "blockers": [] if ready else ["clash_rules_fail"], "checks": checks,
             "egress": {"checked": ready, "expected_matched": True if ready else None,
                        "status": "pass" if ready else "skipped", "reason": "matched" if ready else "preflight_blocked"},
-            "unverified": ["claude_auth", "claude_quota_or_rate_limit", "live_dispatch", "firewall_fault_drill"]}
+            "unverified": ["claude_auth", "claude_quota_or_rate_limit", "firewall_fault_drill"]}
 
 
 class FakeEngine:
@@ -62,7 +63,7 @@ class FakeEngine:
         self.calls.append(("preview", copy.deepcopy(request)))
         return {"requires_maintenance": self.maintenance, "fingerprint": self.fingerprint,
                 "mounts": request["mounts"], "host_port": 18080, "host_requires_maintenance": self.maintenance,
-                "guest": {"ports": dict(SSH_LOCAL_PORT=20022, ORCA_PORT=21000, BROWSER_VNC_PORT=20080),
+                "guest": {"ports": dict(SSH_LOCAL_PORT=20022, BROWSER_VNC_PORT=20080),
                           "requires_maintenance": False},
                 "summary": "宿主首跳监听端口 18080，维护共享 Clash 配置。"}
 
@@ -161,6 +162,60 @@ class ConsoleTestCase(unittest.TestCase):
 
 
 class WebTests(ConsoleTestCase):
+    def test_simulation_has_its_own_sandbox_without_console_permissions(self):
+        for headers in ({"Host":"wrong.test"}, {"Sec-Fetch-Site":"cross-site"}, {"Origin":"null"}):
+            self.assertEqual(self.call("GET", "/simulation", headers=headers)[0], 403)
+        for path in ("/simulation/", "/simulation?mode=console", "/simulation/start"):
+            self.assertEqual(self.call("GET", path)[0], 404)
+        code, page, headers = self.call("GET", "/simulation")
+        self.assertEqual(code, 200)
+        self.assertIn(b'name="panel-mode" content="simulation"', page)
+        self.assertNotIn(b'<meta name="control-token"', page)
+        self.assertNotIn(self.nonce.encode(), page)
+        self.assertNotIn(self.control.encode(), page)
+        nonce = re.search(rb'<script nonce="([\w-]+)">', page)[1].decode()
+        policy = set(headers["Content-Security-Policy"].split("; "))
+        self.assertEqual(policy, {"sandbox allow-scripts", "connect-src 'none'", "img-src data:",
+                                  "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'",
+                                  "default-src 'none'", f"script-src 'nonce-{nonce}'", f"style-src 'nonce-{nonce}'"})
+        self.assertNotIn(nonce.encode(), self.call("GET", "/simulation")[1])
+        self.post("run", {}, headers={"X-Panel-Nonce": nonce}, expected=403)
+        self.post("simulation", {}, expected=404)
+        self.assertEqual(self.get_nonce(), self.nonce)
+        self.assertFalse(self.engine.calls)
+
+    def test_terminal_requires_explicit_authenticated_fixed_target(self):
+        body = dict(kind="vm", name="work", confirmed=True)
+        with patch.object(web, "open_terminal") as launch:
+            self.post("terminal", body, headers={"X-Panel-Write-Token": "wrong"}, expected=403)
+            self.post("terminal", body, headers={"Origin": "https://example.org"}, expected=403)
+            for change in ({"confirmed": 1}, {"confirmed": False}, {"kind": "shell"}, {"name": "../work"},
+                           {"args": []}, {"command": "x"}, {"cwd": "/"}, {"path": "/bin/sh"}):
+                self.post("terminal", {**body, **change}, expected=400)
+            self.server.checking = True
+            self.post("terminal", body, expected=409)
+            self.server.checking = False
+            self.post("terminal", dict(body, kind="host", name="ny"), expected=409)
+            self.assertFalse(self.server.maintaining)
+            launch.assert_not_called()
+
+    def test_terminal_script_and_errors(self):
+        argv = ["/example/Some User's Folder/$test", "claude"]
+        with patch.object(web.subprocess, "run") as run:
+            web.open_terminal(argv)
+            command = run.call_args.args[0]
+            self.assertEqual(command[:2], ["/usr/bin/osascript", "-e"])
+            self.assertEqual(shlex.split(command[-1]), argv)
+            self.assertNotIn(argv[0], command[2])
+            self.assertIn('application id "com.apple.Terminal"', command[2])
+            self.assertNotIn("window", command[2])
+            self.assertEqual(set(run.call_args.kwargs["env"]), {"HOME", "PATH"})
+            for error in (subprocess.CalledProcessError(1, "private"), subprocess.TimeoutExpired("private", 20)):
+                run.side_effect = error
+                with self.assertRaises(web.RequestError) as caught:
+                    web.open_terminal(argv)
+                self.assertNotIn("private", str(caught.exception))
+
     def test_loopback_origin_and_independent_control(self):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
         self.assertEqual(self.call("GET", "/", headers={"Host": "fake.test"})[0], 403)
@@ -300,7 +355,7 @@ class WebTests(ConsoleTestCase):
         complete = self.post("status", {"env": "review-test"})
         self.assertEqual(complete["state"], "complete")
         self.assertTrue(complete["deployed"])
-        self.assertEqual(complete["pairing"], "unverified")
+        self.assertEqual(complete["readiness"], "unverified")
         self.assertEqual(complete["login"], "unverified")
 
     def test_confirmed_preview_drift_with_previous_deployment_record(self):
@@ -379,6 +434,37 @@ echo '{{"status":"pass","source":"{env}"}}'
         path.write_text("#!/bin/sh\nset -eu\n" + body)
         path.chmod(0o700)
 
+    def test_managed_old_controller_cannot_report_cli_ready(self):
+        self.deploy("old", ready=True)
+        with patch.object(web.maintenance, "managed", return_value=True):
+            self.post("ready", {"env":"old"}, expected=409)
+            checks = self.post("panel/status", {"env":"old"})["checks"]
+            self.assertEqual(checks["claude_binary"], {"status":"unknown", "outdated":True})
+
+    def test_deployment_evidence_is_optional_filtered_and_separate_from_readiness(self):
+        self.deploy("demo")
+        evidence = dict(deployed_version="2.1.345", verified_at="2026-12-13T10:20:30Z")
+        record = dict(state="complete", steps=[], deployed=True, readiness="ready", **evidence)
+        self.engine.records["demo"] = record
+
+        def results():
+            return self.post("status", {"env": "demo"}), self.post("instances")["instances"][0]
+
+        for row in results():
+            self.assertEqual({k: row[k] for k in evidence}, evidence)
+            self.assertNotIn("checked_at", row)
+            self.assertEqual(row["readiness"], "unverified")
+        for change in (dict(state="failed"), dict(state="running"), dict(deployed=False),
+                       dict(deployed_version="2.1.3\nprivate", verified_at="2026-13-32T10:20:30Z"),
+                       dict(deployed_version=True, verified_at=["private"])):
+            self.engine.records["demo"] = {**record, **change}
+            for row in results():
+                self.assertFalse(row.keys() & evidence.keys())
+        self.engine.records["demo"] = record
+        self.server.job = dict(env="demo", running=True)
+        for row in results():
+            self.assertFalse(row.keys() & evidence.keys())
+
     def test_discover_and_control_legacy_without_wizard_or_pairing(self):
         old = self.deploy("legacy", "custom folder")
         new = self.deploy("review-test")
@@ -387,10 +473,10 @@ echo '{{"status":"pass","source":"{env}"}}'
         with patch.object(web.subprocess, "Popen", side_effect=AssertionError):
             rows = self.post("instances")["instances"]
         self.assertEqual(rows, [
-            {"env": "legacy", "state": "idle", "deployed": True, "can_pair": False,
-             "pairing": "unverified", "login": "unverified"},
-            {"env": "review-test", "state": "complete", "deployed": True, "can_pair": True,
-             "pairing": "unverified", "login": "unverified"},
+            {"env": "legacy", "state": "idle", "deployed": True,
+             "readiness": "unverified", "login": "unverified"},
+            {"env": "review-test", "state": "complete", "deployed": True,
+             "readiness": "unverified", "login": "unverified"},
         ])
         self.assertEqual(self.engine.calls, [])
         target = {"env": "legacy"}
@@ -401,10 +487,11 @@ echo '{{"status":"pass","source":"{env}"}}'
             "print(json.dumps({'status': 'pass'}))\n"
         )
         self.assertEqual(self.post("panel/firefox-audit", target)["status"], "pass")
-        self.assertEqual(self.post("ready", target)["pairing"], "pending")
-        self.assertEqual(self.post("status", target)["pairing"], "pending")
-        self.assertEqual(self.post("instances")["instances"][0]["pairing"], "pending")
-        self.assertEqual(self.post("instances")["instances"][1]["pairing"], "unverified")
+        self.assertEqual(self.post("ready", target)["readiness"], "failed")
+        self.assertEqual(self.post("status", target)["readiness"], "failed")
+        self.assertEqual(self.post("instances")["instances"][0]["readiness"], "failed")
+        self.assertEqual(self.post("instances")["instances"][1]["readiness"], "unverified")
+        self.post("pair", {**target, "confirmed":True}, expected=404)
         self.post("panel/pair-orca", target, expected=404)
         self.post("ready", {**target, "path": str(old)}, expected=400)
         self.post("instances", target, expected=400)
@@ -449,7 +536,7 @@ echo '{{"status":"pass","source":"{env}"}}'
         target = {"env": "summary"}
         with patch.object(web.subprocess, "run", wraps=subprocess.run) as run:
             self.assertEqual(self.post("panel/summary", target),
-                             {"vm": "Running", "operation": None, "external_lock": False, "pairing": "unverified"})
+                             {"vm": "Running", "operation": None, "external_lock": False, "readiness": "unverified"})
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0], [str(directory / "asvm-limactl"), "list",
                                                      "--format", "{{.Status}}", "summary-lima"])
@@ -476,48 +563,48 @@ echo '{{"status":"pass","source":"{env}"}}'
         self.deploy("other", ready=True)
         target = {"env": "old"}
         lock = directory / ".vm-lifecycle.lock"
-        self.engine.records["old"] = {"state": "complete", "steps": [], "pairing": "ready"}
-        self.assertEqual(self.post("status", target)["pairing"], "unverified")
+        self.engine.records["old"] = {"state": "complete", "steps": [], "readiness": "ready"}
+        self.assertEqual(self.post("status", target)["readiness"], "unverified")
         lock.write_text("2\n")
         with patch.object(web.subprocess, "run", side_effect=AssertionError):
-            self.assertEqual(self.post("status", target)["pairing"], "unverified")
-            self.assertEqual(self.post("instances")["instances"][0]["pairing"], "unverified")
-        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
+            self.assertEqual(self.post("status", target)["readiness"], "unverified")
+            self.assertEqual(self.post("instances")["instances"][0]["readiness"], "unverified")
+        self.assertEqual(self.post("panel/summary", target)["readiness"], "unverified")
         for name in ("old", "other"):
-            self.assertEqual(self.post("ready", {"env": name})["pairing"], "ready")
-        self.assertEqual(self.post("panel/summary", target)["pairing"], "ready")
+            self.assertEqual(self.post("ready", {"env": name})["readiness"], "ready")
+        self.assertEqual(self.post("panel/summary", target)["readiness"], "ready")
         lock.write_text("6\n")
-        self.assertEqual(self.post("status", target)["pairing"], "unverified")
-        self.assertEqual([i["pairing"] for i in self.post("instances")["instances"]], ["unverified", "ready"])
-        self.assertEqual(self.post("ready", target)["pairing"], "ready")
+        self.assertEqual(self.post("status", target)["readiness"], "unverified")
+        self.assertEqual([i["readiness"] for i in self.post("instances")["instances"]], ["unverified", "ready"])
+        self.assertEqual(self.post("ready", target)["readiness"], "ready")
         with lock.open() as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             summary = self.post("panel/summary", target)
             self.assertTrue(summary["external_lock"])
-            self.assertEqual(summary["pairing"], "unverified")
+            self.assertEqual(summary["readiness"], "unverified")
             with patch.object(web.subprocess, "run", side_effect=AssertionError):
-                self.assertEqual(self.post("ready", target)["pairing"], "unverified")
-        self.assertEqual(self.post("ready", target)["pairing"], "ready")
+                self.assertEqual(self.post("ready", target)["readiness"], "unverified")
+        self.assertEqual(self.post("ready", target)["readiness"], "ready")
         config = directory / "env.sh"
         config.write_text(config.read_text().replace("old-lima", "replacement"))
-        self.assertEqual(self.post("instances")["instances"][0]["pairing"], "unverified")
+        self.assertEqual(self.post("instances")["instances"][0]["readiness"], "unverified")
 
     def test_observed_stop_invalidates_readiness_even_without_an_epoch(self):
         directory = self.deploy("legacy", ready=True)
         target = {"env": "legacy"}
-        self.assertEqual(self.post("ready", target)["pairing"], "ready")
+        self.assertEqual(self.post("ready", target)["readiness"], "ready")
         self.script(directory / "asvm-limactl", "echo Stopped")
-        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
-        self.assertEqual(self.post("ready", target)["pairing"], "unverified")
+        self.assertEqual(self.post("panel/summary", target)["readiness"], "unverified")
+        self.assertEqual(self.post("ready", target)["readiness"], "unverified")
         self.script(directory / "asvm-limactl", "echo Running")
-        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
+        self.assertEqual(self.post("panel/summary", target)["readiness"], "unverified")
         (directory / "asvm-limactl").unlink()
-        self.assertEqual(self.post("ready", target)["pairing"], "unverified")
+        self.assertEqual(self.post("ready", target)["readiness"], "unverified")
         summary = self.post("panel/summary", target)
-        self.assertEqual((summary["vm"], summary["pairing"]), ("unknown", "unverified"))
+        self.assertEqual((summary["vm"], summary["readiness"]), ("unknown", "unverified"))
         self.script(directory / "ctl.sh", """echo '{"checks":{"vm":{"status":"stopped"}}}'""")
         self.post("panel/status", target)
-        self.assertEqual(self.post("instances")["instances"][0]["pairing"], "unverified")
+        self.assertEqual(self.post("instances")["instances"][0]["readiness"], "unverified")
 
     def test_stop_does_not_wait_for_or_accept_late_readiness(self):
         self.deploy("first", ready=True)
@@ -539,9 +626,9 @@ echo '{{"status":"pass","source":"{env}"}}'
                 self.post("panel/vm/stop", target, expected=202)
             finally:
                 release.set()
-            self.assertEqual(late.result(timeout=2), {"pairing": "unverified"})
-        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
-        self.assertEqual(self.post("instances")["instances"][0]["pairing"], "unverified")
+            self.assertEqual(late.result(timeout=2), {"readiness": "unverified"})
+        self.assertEqual(self.post("panel/summary", target)["readiness"], "unverified")
+        self.assertEqual(self.post("instances")["instances"][0]["readiness"], "unverified")
 
     def test_external_restart_during_ready_discards_the_result(self):
         directory = self.deploy("first", ready=True)
@@ -557,11 +644,11 @@ echo '{{"status":"pass","source":"{env}"}}'
             return result
 
         with patch.object(web.subprocess, "run", side_effect=restart):
-            self.assertEqual(self.post("ready", target)["pairing"], "unverified")
-        self.assertEqual(self.post("status", target)["pairing"], "unverified")
-        self.assertEqual(self.post("ready", target)["pairing"], "ready")
+            self.assertEqual(self.post("ready", target)["readiness"], "unverified")
+        self.assertEqual(self.post("status", target)["readiness"], "unverified")
+        self.assertEqual(self.post("ready", target)["readiness"], "ready")
         self.post("panel/vm/start", target, expected=202)
-        self.assertEqual(self.post("panel/summary", target)["pairing"], "unverified")
+        self.assertEqual(self.post("panel/summary", target)["readiness"], "unverified")
 
     def test_revalidate_and_reject_ambiguous_or_unsafe_targets(self):
         directory = self.deploy("legacy", "original")

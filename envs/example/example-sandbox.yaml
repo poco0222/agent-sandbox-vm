@@ -24,11 +24,6 @@ containerd:
   system: false
   user: false
 portForwards:
-  - guestIP: "127.0.0.1"
-    guestPort: 16769
-    hostIP: "127.0.0.1"
-    hostPort: 16769
-    proto: tcp
   - guestIP: "0.0.0.0"
     guestIPMustBeZero: false
     proto: any

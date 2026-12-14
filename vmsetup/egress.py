@@ -12,7 +12,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from native import network_setup as clash
-from . import ActionRequired, network
+from . import ActionRequired, network, guest_assets
 
 
 def public(value):
@@ -25,12 +25,13 @@ def public(value):
 
 
 @contextmanager
-def probe_proxy(proxies):
-    binary = clash.installed_mihomo(Path.home().resolve())
-    if not binary:
-        raise ActionRequired("请先安装带 Mihomo 的 Clash Verge。")
+def probe_proxy(proxies, *, guarded=False):
     with tempfile.TemporaryDirectory(prefix="asvm-exit-") as directory:
         stage = Path(directory).resolve()
+        binary = (guest_assets.probe_core(stage, download_allowed=True) if guarded
+                  else clash.installed_mihomo(Path.home().resolve()))
+        if not binary:
+            raise ActionRequired("请先安装带 Mihomo 的 Clash Verge。")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -42,7 +43,12 @@ def probe_proxy(proxies):
             json.dump(config, handle)
         clash.offline_validate(stage / "empty", stage, (), binary)
         env = clash.private_environment(stage)
-        with subprocess.Popen([binary, "-d", str(stage), "-f", str(stage / "candidate.yaml")],
+        command = []
+        if guarded:
+            policy = ('(version 1) (allow default) (deny network-outbound (remote ip "*:*")) '
+                      f'(allow network-outbound (remote ip "localhost:{proxies[0]["port"]}"))')
+            command = [clash.SANDBOX, "-p", policy]
+        with subprocess.Popen([*command, binary, "-d", str(stage), "-f", str(stage / "candidate.yaml")],
                               cwd=stage, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as proc:
             try:
@@ -69,8 +75,8 @@ def probe_proxy(proxies):
                         proc.wait()
 
 
-def fetch(proxies, url):
-    with probe_proxy(proxies) as (port, auth):
+def fetch(proxies, url, *, guarded=False):
+    with probe_proxy(proxies, guarded=guarded) as (port, auth):
         result = subprocess.run(["/usr/bin/curl", "-q", "--config", "-", "-fsS", "-4", "--noproxy", "",
                                  "--proxy", f"http://127.0.0.1:{port}", "--proto", "=https", "--max-time", "18",
                                  "--max-filesize", "32768", url], timeout=20, check=True, capture_output=True,
@@ -114,7 +120,37 @@ def location(report):
     return meta
 
 
+def observation(report):
+    ip = public(report["ip"])
+    zone = report["timezone"]
+    if not isinstance(zone, str) or not re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)+", zone):
+        raise ValueError
+    ZoneInfo(zone)
+    return {"egress_ip": ip, "timezone": zone, "meta": location(report)}
+
+
+def measure_client(request):
+    route = network.client_route(request, measure=True)
+    landing = request["landing"]
+    binding = (route.key, route.ip, route.target, route.binding, route.listener)
+    try:
+        with network.panel.landing_relay(binding) as relay:
+            first = {"name": "asvm-source", "type": "http", "server": "127.0.0.1", "port": relay.server_address[1]}
+            outbound = dict(landing, name="asvm-exit", **{"dialer-proxy": first["name"], "ip-version": "ipv4",
+                                                        "udp": False})
+            exit_info = observation(fetch([first, outbound], "https://ipinfo.io/json", guarded=True))
+            if not relay.verified.is_set():
+                raise ValueError
+    except guest_assets.GuestError:
+        raise
+    except network.panel.CLIENT_ERRORS + (ZoneInfoNotFoundError, clash.SetupError):
+        raise ActionRequired("未能经本机客户端、指定首跳和落地测得出口，请检查连接及检测工具。") from None
+    return {**request, **exit_info, "source_digest": route.binding}
+
+
 def measure(request):
+    if "client" in request:
+        return measure_client(request)
     _, proxy, _ = network.selection(request)
     landing = network.validate_landing(request["landing"], allow_domain=True)
     udp = landing["type"] in network.UDP_TYPES
@@ -134,15 +170,10 @@ def measure(request):
         if "first_hop" in request:
             network.check_endpoints(proxy, landing)
         outbound = dict(landing, name="asvm-exit", **{"dialer-proxy": first["name"], "ip-version": "ipv4"})
-        report = fetch([first, outbound], "https://ipinfo.io/json")
-        ip = public(report["ip"])
-        zone = report["timezone"]
-        if not isinstance(zone, str) or not re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)+", zone):
-            raise ValueError
-        ZoneInfo(zone)
+        exit_info = observation(fetch([first, outbound], "https://ipinfo.io/json"))
     except ActionRequired:
         raise
     except (clash.SetupError, OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError, ZoneInfoNotFoundError):
         raise ActionRequired("未能通过所选首跳和 VPS 测得公网 IPv4 与时区。请检查节点、协议或连通性。") from None
-    return {**request, "landing": landing, "egress_ip": ip, "timezone": zone, "meta": location(report),
+    return {**request, "landing": landing, **exit_info,
             "source_digest": network.node_digest(proxy)}

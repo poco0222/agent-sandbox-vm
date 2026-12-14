@@ -64,7 +64,6 @@ pull_file() {
 
 printf 'Pulling non-secret guest assets from %s...\n' "$LIMA_INSTANCE"
 pull_file "/home/$GUEST_USER/.local/bin/claude-browser-session.sh" "claude-browser-session.sh" "$GUEST_USER"
-pull_file "/home/$GUEST_USER/.config/systemd/user/orca-serve.service" "orca-serve.service" "$GUEST_USER"
 pull_file "/usr/local/sbin/mount-agentspeed-claude-projects.sh" "mount-agentspeed-claude-projects.sh" root
 pull_file "/etc/systemd/system/agentspeed-claude-projects.service" "agentspeed-claude-projects.service" root
 pull_file "/usr/local/bin/agentspeed-nnp-exec" "agentspeed-nnp-exec" root
@@ -95,9 +94,10 @@ for p in sorted(stage.iterdir()):
 PY
 
 mkdir -p "$out_dir"
-for name in claude-browser-session.sh orca-serve.service mount-agentspeed-claude-projects.sh agentspeed-claude-projects.service agentspeed-nnp-exec 90-agentspeed.conf; do
+set -- claude-browser-session.sh mount-agentspeed-claude-projects.sh agentspeed-claude-projects.service agentspeed-nnp-exec 90-agentspeed.conf
+for name do
   mv -f "$tmpdir/$name" "$out_dir/$name"
 done
 chmod 0755 "$out_dir/claude-browser-session.sh" "$out_dir/mount-agentspeed-claude-projects.sh" "$out_dir/agentspeed-nnp-exec"
-chmod 0644 "$out_dir/orca-serve.service" "$out_dir/agentspeed-claude-projects.service" "$out_dir/90-agentspeed.conf"
-printf 'Synced 6 guest files into %s. Review `git diff` and run `python3 tests/test_suite.py`.\n' "$out_dir"
+chmod 0644 "$out_dir/agentspeed-claude-projects.service" "$out_dir/90-agentspeed.conf"
+printf 'Synced %s guest files into %s. Review `git diff` and run `python3 tests/test_suite.py`.\n' "$#" "$out_dir"

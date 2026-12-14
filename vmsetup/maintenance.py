@@ -4,7 +4,6 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 
 from native import environments, install, runtime
@@ -211,16 +210,3 @@ def apply(kind, name, remove, plan):
             retire(ctx['state_dir'], files)
         else:
             guest.sync_controls(ctx, owner)
-
-
-def pair(name):
-    ctx, owner = vm_context(name)
-    target = instances.discover()[0].get(name)
-    path = ctx['state_dir'] / 'pair-orca'
-    if (not target or not target.can_pair(name) or target.directory != ctx['state_dir']
-            or digest(release.regular(path).read_bytes()) != owner.get('pair') or target.vm_state() != 'Running'):
-        raise Problem(UNOWNED)
-    # Pairing secrets stay in Terminal, outside HTTP responses and web storage.
-    subprocess.run(['/usr/bin/osascript', '-e', 'on run argv', '-e',
-                    'tell application "Terminal" to do script (quoted form of (item 1 of argv))',
-                    '-e', 'end run', str(path)], check=True, timeout=10, capture_output=True)

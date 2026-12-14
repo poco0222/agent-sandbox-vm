@@ -17,10 +17,6 @@ class Target(NamedTuple):
     lima_home: Path
     instance: str
 
-    def can_pair(self, env):
-        # The terminal instructions use the installer’s fixed launcher path.
-        return self.directory.name == env + "-vm" and trusted(self.directory / "pair-orca", executable=True)
-
     def vm_state(self):
         home = self.directory.parents[2]
         try:

@@ -125,7 +125,10 @@ def _spec(request, host_port, home):
     if (not isinstance(env, str) or len(env) > 40 or env == "example"
             or not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", env)):
         raise GuestError("实例名最多 40 位，须以小写字母开头，只用小写字母、数字和短横线。")
-    if "first_hop" in request:
+    if "client" in request:
+        if not re.fullmatch(r"[a-f0-9]{64}", request.get("source_digest", "")):
+            raise GuestError("请先核实本机代理和出口。")
+    elif "first_hop" in request:
         if not request.get("source_digest"):
             raise GuestError("请先检测首跳 VPS 和落地出口。")
         selection(request)
@@ -135,7 +138,7 @@ def _spec(request, host_port, home):
             if not isinstance(value, str) or not value.strip() or len(value) > 1024 or not value.isprintable():
                 raise GuestError("请选择已有订阅中的具体首跳节点。")
     if not _port(host_port):
-        raise GuestError("宿主 Clash 首跳端口无效。")
+        raise GuestError("宿主首跳端口无效。")
     timezone = request.get("timezone", "America/Los_Angeles")
     try:
         if not isinstance(timezone, str) or not re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", timezone):
@@ -145,11 +148,15 @@ def _spec(request, host_port, home):
         raise GuestError("时区须为有效的 IANA 时区名称，例如 America/Los_Angeles。") from None
     if type(request.get("maintenance", False)) is not bool:
         raise GuestError("维护许可须明确选择。")
+    if "rebind" in request and (request["rebind"] is not True or not request.get("source_digest") or request.get("mounts")):
+        raise GuestError("重新选择首跳须沿用原实例的挂载并重新测量出口。")
     return {
         "name": env, "timezone": timezone, "mounts": _mounts(request.get("mounts", []), home),
         "host_port": host_port, "landing": _landing(request.get("landing")),
         "egress_ip": _ipv4(request.get("egress_ip"), "预期公网出口需要有效的 IPv4 地址。"),
         "maintenance": request.get("maintenance", False),
+        "rebind": request.get("rebind", False),
+        **({"client": request["client"], "first_hop_sha256": request["source_digest"]} if "client" in request else {}),
     }
 
 
@@ -182,7 +189,12 @@ def _yaml(ctx):
         for path in ctx["mounts"]
     )
     script = _render("guest/managed/firewall-boot.sh.tmpl", {"FIREWALL_RULES": _firewall()})
+    # Regenerate old receipts byte-for-byte without adding a forward to new VMs.
+    port = ctx["ports"].get("ORCA_PORT")
+    legacy = (f'  - guestIP: "127.0.0.1"\n    guestPort: {port}\n'
+              f'    hostIP: "127.0.0.1"\n    hostPort: {port}\n    proto: tcp\n') if port else ""
     return _render("lima/managed.yaml.tmpl", {
+        "LEGACY_FORWARD": legacy,
         **ctx["ports"], "GUEST_UID": ctx["guest_uid"], "TIMEZONE": ctx["timezone"],
         "IMAGE_PATH": json.dumps(str(ctx["image"][0]), ensure_ascii=False), "IMAGE_DIGEST": ctx["image"][1],
         "MOUNTS": mounts or " []", "BOOT_FIREWALL": "\n".join("      " + line for line in script.splitlines()),
@@ -215,10 +227,11 @@ def _host_profile(ctx):
     return "".join(f"{key}={shlex.quote(str(val))}\n" for key, val in {
         "ENV_NAME": ctx["name"], "STATE_DIR": ctx["state_dir"], "LIMA_BIN": ctx["wrapper"],
         "LIMA_HOME": ctx["lima_home"], "LIMA_INSTANCE": ctx["name"], "SSH_HOST": f"lima-{ctx['name']}",
-        "ORCA_ENV": ctx["name"], "GUEST_USER": GUEST_USER, "GUEST_UID": ctx["guest_uid"],
+        "GUEST_USER": GUEST_USER, "GUEST_UID": ctx["guest_uid"],
         **ctx["ports"], "VM_TUNNEL_PORT": TUNNEL_PORT, "HOST_PROXY_PORT": ctx["host_port"],
         "EGRESS_IP": ctx["egress_ip"], "EGRESS_TZ": ctx["timezone"], "LANDING_IP": ctx["landing"]["server"],
         "FIRST_HOP_SHA256": ctx["first_hop_sha256"],
+        **({"ASVM_CLIENT": ctx["client"], "LANDING_PORT": ctx["landing"]["port"]} if "client" in ctx else {}),
         **({"ASVM_UDP_GROUP": ctx["udp_group"]} if ctx.get("udp_group") else {}),
         "ASVM_COMMAND_PATH": "", "AGENTSPEED_KEY_FILE": "",
     }.items()).encode()
@@ -269,10 +282,10 @@ def _allocate(ctx):
     first = 20000 + int(assets.digest(ctx["name"].encode())[:8], 16) % 7000 * 3
     for offset in range(7000):
         start = 20000 + (first - 20000 + offset * 3) % 21000
-        triple = list(range(start, start + 3))
-        if not claimed.intersection(triple) and all(_port_free(port) for port in triple):
-            return dict(zip(("SSH_LOCAL_PORT", "ORCA_PORT", "BROWSER_VNC_PORT"), triple))
-    raise GuestError("无法为 SSH、Orca 和浏览器分配互不冲突的宿主端口。")
+        ports = {"SSH_LOCAL_PORT": start, "BROWSER_VNC_PORT": start + 2}
+        if not claimed.intersection(ports.values()) and all(map(_port_free, ports.values())):
+            return ports
+    raise GuestError("无法为 SSH 和浏览器分配互不冲突的宿主端口。")
 
 
 @contextmanager
@@ -348,11 +361,23 @@ def _guest_active(ctx):
         return False
 
 
+def _tunnel_changed(ctx, current):
+    values = dict(line.split(b"=", 1) for line in current.splitlines() if b"=" in line)
+    if values.get(b"HOST_PROXY_PORT") != str(ctx["host_port"]).encode():
+        return True
+    if "client" in ctx or b"ASVM_CLIENT" in values:
+        return (values.get(b"ASVM_CLIENT") != ctx.get("client", "").encode()
+                or values.get(b"FIRST_HOP_SHA256") != ctx.get("first_hop_sha256", "").encode())
+    return False
+
+
 def _selection(ctx, *, formal=False):
     _layout(ctx)
     owner = None
     maintenance = False
     exists = os.path.lexists(ctx["instance"])
+    if ctx.get("rebind") and not (exists and os.path.lexists(ctx["marker"])):
+        raise GuestError("未找到原 VM 磁盘或归属记录，无法维护首跳。")
     if os.path.lexists(ctx["marker"]):
         assets.private_dir(ctx["profile_dir"], create=False)
         if os.path.lexists(ctx["state_dir"]):
@@ -360,8 +385,9 @@ def _selection(ctx, *, formal=False):
         owner = json.loads(_read_file(ctx["marker"]))
         check_owned(ctx, owner, probe_launchd=True)
         ctx["ports"] = owner["ports"]
-        if (owner["version"] != 1 or set(ctx["ports"]) != {"SSH_LOCAL_PORT", "ORCA_PORT", "BROWSER_VNC_PORT"}
-                or len(set(ctx["ports"].values())) != 3 or not all(map(_port, ctx["ports"].values()))):
+        if (owner["version"] != 1 or set(ctx["ports"]) not in (
+                {"SSH_LOCAL_PORT", "BROWSER_VNC_PORT"}, {"SSH_LOCAL_PORT", "ORCA_PORT", "BROWSER_VNC_PORT"})
+                or len(set(ctx["ports"].values())) != len(ctx["ports"]) or not all(map(_port, ctx["ports"].values()))):
             raise GuestError("实例归属记录无效。")
         if ctx.get("reuse_mounts") and os.path.lexists(ctx["source"]):
             # Never adopt paths from an edited file. Regeneration below also verifies every mount option.
@@ -383,11 +409,11 @@ def _selection(ctx, *, formal=False):
             if owner.get("live_yaml_sha256", live_sha) != live_sha:
                 raise GuestError("实例磁盘中的 Lima 配置与源配置有差异，请先核对实例配置。")
         if not _guest_active(ctx) and not all(map(_port_free, ctx["ports"].values())):
-            raise GuestError("实例预留的 SSH、Orca 或浏览器端口已被占用。")
+            raise GuestError("实例预留的本机端口已被占用。")
         old = ctx["state_dir"] / "env.sh"
         if os.path.lexists(old):
             current = _read_file(old)
-            maintenance = f"HOST_PROXY_PORT={ctx['host_port']}".encode() not in current.splitlines()
+            maintenance = _tunnel_changed(ctx, current)
         if "proxy_fingerprint" in owner:
             maintenance = maintenance or not hmac.compare_digest(owner["proxy_fingerprint"], _proxy_fingerprint(ctx))
     else:
@@ -397,8 +423,8 @@ def _selection(ctx, *, formal=False):
     if ctx["host_port"] in ctx["ports"].values():
         raise GuestError("宿主首跳端口与实例端口重叠。")
     return {
-        "ports": dict(ctx["ports"]), "instance": "existing" if exists else "new",
-        "requires_maintenance": maintenance,
+        "ports": {k: v for k, v in ctx["ports"].items() if k != "ORCA_PORT"}, "instance": "existing" if exists else "new",
+        "requires_maintenance": maintenance or ctx.get("rebind", False),
     }, owner
 
 
@@ -470,7 +496,8 @@ def offline_landing(ctx):
         with tempfile.TemporaryDirectory(prefix="asvm-landing-") as directory:
             stage = Path(directory).resolve()
             assets.atomic_write(stage / "candidate.yaml", _proxy_config(ctx))
-            clash.offline_validate(stage / "empty", stage, (), clash.installed_mihomo(ctx["home"]))
+            core = assets.probe_core(stage) if "client" in ctx else clash.installed_mihomo(ctx["home"])
+            clash.offline_validate(stage / "empty", stage, (), core)
     except (OSError, clash.SetupError):
         raise ActionRequired("落地配置未通过离线校验，请核对协议、认证参数和本机 Mihomo。") from None
 
@@ -494,6 +521,20 @@ def _match_preview(plan, expected):
         raise ActionRequired("实例归属、端口或维护影响有变化，请重新预览。")
 
 
+def _progress(report):
+    # Keep the original single-message ledger. Only milestones survive the next update.
+    completed = []
+
+    def update(message, *, done=False):
+        if done and message in completed:
+            return
+        if report:
+            report("\n".join([*completed, message]))
+        if done:
+            completed.append(message)
+    return update
+
+
 def prepare(request, host_port, *, expected_preview=None, report=None):
     """Validate and reserve inputs after the caller has observed the selected host first hop."""
     try:
@@ -512,13 +553,27 @@ def prepare(request, host_port, *, expected_preview=None, report=None):
         for path in (lima_home, cache):
             assets.private_dir(path)
         ctx["assets"] = assets.local_assets(request.get("assets", {}))
-        ctx["image"] = assets.cached_asset(cache, "image", ctx["assets"], report)
-        ctx["mihomo"] = assets.cached_asset(cache, "mihomo", ctx["assets"], report)
+        update = _progress(report)
+
+        def downloading(message):
+            nonlocal downloaded
+            downloaded = True
+            update(message.replace(name, label, 1))
+
+        for name, label in (("image", "Ubuntu 镜像"), ("mihomo", "Mihomo")):
+            downloaded = False
+            update(f"{label} · 正在核对本地材料")
+            ctx[name] = assets.cached_asset(cache, name, ctx["assets"], downloading)
+            result = "已下载" if downloaded else "使用本地材料" if name in ctx["assets"] else "复用缓存"
+            update(f"{label} · {result}，SHA-256 匹配", done=True)
         with gzip.open(ctx["mihomo"][0], "rb") as core:
             header = core.read(20)
         if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
             raise GuestError("离线 Mihomo 需要 Linux ARM64 的 gzip 发布包。")
-        ctx["lima_binary"] = assets.lima_binary(home, cache, ctx["assets"], report)
+        update("Lima · 正在核对本机版本和安装材料")
+        ctx["lima_binary"] = assets.lima_binary(home, cache, ctx["assets"], update)
+        update("Lima · 版本核对通过", done=True)
+        update("正在核对实例归属和启动配置")
         ctx["env"] = {"HOME": str(home), "LIMA_HOME": str(lima_home), "PATH": assets.SAFE_PATH, "LC_ALL": "C"}
         with _lock(ctx):
             plan, owner = _selection(ctx, formal=True)
@@ -526,6 +581,7 @@ def prepare(request, host_port, *, expected_preview=None, report=None):
             if plan["requires_maintenance"] and not ctx["maintenance"]:
                 raise ActionRequired("现有实例的反向隧道或落地配置有变更，请确认维护后继续。")
             _prepare_profile(ctx, owner)
+        update("实例启动配置已准备")
         return ctx
     except SetupError:
         raise
@@ -631,8 +687,9 @@ def sync_controls(ctx, owner):
     _save_owner(ctx, owner)
 
 
-def create(ctx):
+def create(ctx, report=None):
     """Create a reserved instance, sync host controls and start the managed tunnel."""
+    update = _progress(report)
     try:
         with _lock(ctx):
             _layout(ctx)
@@ -644,12 +701,16 @@ def create(ctx):
             if _mounts(ctx["mounts"], ctx["home"]) != ctx["mounts"]:
                 raise ActionRequired("只读挂载目录发生变化，请重新预览。")
             existing = os.path.lexists(ctx["instance"])
+            if ctx.get("rebind") and (not existing or not ctx["maintenance"]):
+                raise GuestError("原 VM 或维护许可已失效，请重新预览。")
             if (not existing or _state(ctx) == "Stopped") and not all(map(_port_free, ctx["ports"].values())):
-                raise GuestError("实例预留的 SSH、Orca 或浏览器端口已被占用。")
+                raise GuestError("实例预留的本机端口已被占用。")
             if not existing:
+                update("正在创建 Lima 实例和磁盘")
                 _lima(ctx, "create", "--tty=false", "--name", ctx["name"], str(ctx["source"]),
                       message="Lima 创建实例失败，可重试并保留已准备的材料。", timeout=180)
             _expanded_matches(ctx)
+            update("已复用原 VM 和磁盘" if existing else "已创建 VM 和磁盘", done=True)
             owner = json.loads(_read_file(ctx["marker"]))
             owner["live_yaml_sha256"] = assets.digest(_read_file(ctx["instance"] / "lima.yaml"))
             _save_owner(ctx, owner)
@@ -657,14 +718,11 @@ def create(ctx):
                 raise GuestError("Lima 实例未处于可继续的启动状态，请核对实例状态。")
             check_owned(ctx, owner, probe_launchd=True)
             live_profile = ctx["state_dir"] / "env.sh"
-            change_port = False
-            if os.path.lexists(live_profile):
-                old_port = next((line for line in _read_file(live_profile).splitlines()
-                                 if line.startswith(b"HOST_PROXY_PORT=")), b"")
-                change_port = old_port != f"HOST_PROXY_PORT={ctx['host_port']}".encode()
-            if change_port and not ctx["maintenance"]:
-                raise GuestError("反向隧道的宿主端口有变更，请确认维护后继续。")
-            if change_port:
+            changed = os.path.lexists(live_profile) and _tunnel_changed(ctx, _read_file(live_profile))
+            if changed and not ctx["maintenance"]:
+                raise GuestError("反向隧道的宿主端口或首跳有变更，请确认维护后继续。")
+            update("正在核对宿主控制入口和反向隧道配置")
+            if changed:
                 _ctl(ctx, ["tunnel-stop"], "无法停止当前实例的反向隧道。")
             assets.atomic_write(ctx["profile_path"], ctx["profile"])
             if _deploy(ctx, diff=True):
@@ -674,7 +732,9 @@ def create(ctx):
                 owner["controls"] = {p.name: control_digest(ctx, p) for p in control_paths(ctx)}
                 _save_owner(ctx, owner)
             message = "VM 或反向隧道尚未就绪，检查首启材料与宿主监听后可继续部署。"
+            update("正在启动 VM 和反向隧道")
             _ctl(ctx, ["vm-start"], message, timeout=120)
+            update("VM 和反向隧道启动检查通过")
     except OSError:
         raise GuestError("无法创建或读取专用 Lima 实例的部署文件。") from None
 
@@ -740,9 +800,13 @@ def _firewall_gate(ctx):
         raise GuestError("客机挂载与申请的只读项目目录不一致。") from None
 
 
-def network(ctx):
+def network(ctx, report=None):
     """Load and prove the firewall before transferring the offline core and private proxy."""
+    update = _progress(report)
+    update("正在检查客机防火墙")
     _firewall_gate(ctx)
+    update("防火墙检查通过", done=True)
+    update("正在配置并校验 Mihomo 网络服务")
     archive, expected = ctx["mihomo"]
     _put(ctx, "core.gz", archive)
     _put(ctx, "proxy.json", _proxy_config(ctx))
@@ -757,6 +821,7 @@ def network(ctx):
             _save_owner(ctx, owner)
     except (OSError, ValueError, TypeError):
         raise GuestError("无法保存客机网络配置的恢复记录。") from None
+    update("客机网络已配置")
 
 
 def verify_egress(ctx):
@@ -793,35 +858,61 @@ def verify_egress(ctx):
 
 def _apps_script(ctx):
     values = {"INCOMING": INCOMING, "MOZILLA_SHA": assets.MOZILLA_APT_KEY, "GUEST_UID": ctx["guest_uid"]}
-    for name in ("claude", "orca"):
-        url, sha = assets.RELEASES[name]
-        if name in ctx["assets"]:
-            sha = ctx["assets"][name][1]
-            url = ""
-        values.update({name.upper() + "_URL": url, name.upper() + "_SHA": sha})
+    values.update(CLAUDE_VERSION=assets.CLAUDE_VERSION, CLAUDE_SHA256=assets.CLAUDE_SHA256,
+                  CLAUDE_OFFLINE="1" if "claude" in ctx["assets"] else "")
     return _render("guest/managed/apps-install.sh.tmpl", values)
 
 
 def _install_app(ctx, name, report):
-    label = {"browser":"Firefox 和 noVNC", "claude":"Claude Code", "orca":"Orca"}[name]
-    stages = {b"verify":"正在校验 SHA-256", b"install":"正在安装", b"service":"正在配置和启动服务"}
+    label = {"browser":"Firefox 和 noVNC", "claude":"Claude Code"}[name]
+    browser = name == "browser"
+    packages = "Firefox、noVNC、Git" + ("" if "claude" in ctx["assets"] else "、GPG")
+    artifact = "Mozilla 软件源密钥" if browser else "Claude Code"
+    stages = {
+        b"packages": f"正在核对 {packages} 和依赖",
+        b"mozilla": "正在准备 Mozilla 软件源密钥",
+        b"sources": "正在更新 Ubuntu 和 Mozilla 软件源索引",
+        b"dependencies": f"正在通过 APT 安装或更新 {packages} 和依赖",
+        b"service": "正在检查 Firefox 架构并配置图形会话服务",
+    } if browser else {
+        b"manifest": "正在获取 Claude Code 2.1.332 官方发布清单、签名和公钥",
+        b"signature": "正在用 GPG 核验官方发布清单签名",
+        b"existing": "正在检查已安装的 Claude Code",
+        b"install": "正在校验 SHA-256 和 ARM64 格式并安装 Claude Code",
+    }
+    stages[b"verify"] = f"{artifact} · 正在校验 SHA-256"
+    completed = {
+        b"configured": f"软件源与依赖 · 索引已更新，{packages} 已就绪",
+        b"present": f"软件源与依赖 · 复用 {packages}，跳过软件源更新",
+    } if browser else {
+        b"signed": "官方发布清单 · GPG 签名通过",
+        b"cached": "Claude Code · 复用缓存，SHA-256 匹配",
+        b"offline": "Claude Code · 使用离线包，SHA-256 匹配",
+        b"downloaded": "Claude Code · 下载完成，SHA-256 匹配",
+        b"reused": "Claude Code · 摘要和 ARM64 格式匹配，复用原程序",
+        b"installed": "Claude Code · ARM64 格式通过，已首次安装",
+        b"replaced": "Claude Code · ARM64 格式通过，已替换原程序",
+    }
     stage = b"install"
 
     def notify(line):
         nonlocal stage
-        match = re.fullmatch(rb"download ([1-3]) ([0-9]{1,12})", line)
+        match = re.fullmatch(rb"(download|resume) ([1-3]) ([0-9]{1,12})", line)
         if match:
             stage = b"download"
-            report(f"{label} · 第 {int(match[1])} 次下载，已接收 {int(match[2]):,} 字节")
+            action = "续传" if match[1] == b"resume" else "下载"
+            report(f"{artifact} · 第 {int(match[2])} 次{action}，已接收 {int(match[3]):,} 字节")
         elif line in stages:
             stage = line
-            report(f"{label} · {stages[line]}")
+            report(stages[line])
+        elif line in completed:
+            report(completed[line], done=True)
 
     report(f"{label} · 正在准备安装材料")
     if name in ctx["assets"]:
         path, expected = ctx["assets"][name]
         assets.check_file(path, expected, name)
-        _put(ctx, "orca.tar.gz" if name == "orca" else name, path)
+        _put(ctx, name, path)
     args = _ssh_args(ctx, f"sudo -n -- /bin/sh -s -- {name}")
     code = assets.run_install(args, _apps_script(ctx).encode(), ctx["env"], notify)
     if code:
@@ -830,32 +921,15 @@ def _install_app(ctx, name, report):
             81: "SHA-256 校验失败，未安装。请核对安装材料。",
             82: "下载停滞或超时，请检查客机出口后重试。",
             83: "无法安全使用续传文件。请检查客机缓存归属、权限和占用情况。",
+            84: "无法核验 Claude Code 2.1.332 发布清单，请核对官方发布信息和客机出口。",
+            85: "发布清单签名未通过，未覆盖原程序。请核对官方签名密钥和客机时间。",
+            86: "系统安装路径、文件类型或权限不安全，未覆盖原文件。",
+            87: "已有版本与指定的离线包不一致，未覆盖原文件。",
+            88: "安装包不是 Linux ARM64 可执行文件，未安装。",
             255: "安装通道中断，请检查客机 SSH。",
         }.get(code, "服务启动失败，请检查客机服务。" if stage == b"service" else
               "安装失败，请检查客机安装材料、软件源和磁盘空间。")
         raise GuestError(label + " " + reason)
-
-
-def _pair_launcher(ctx, orca_sha):
-    command = (
-        "sudo -n -u reviewer -H -- env ORCA_USER_DATA_PATH=/home/reviewer/.config/orca "
-        f"XDG_RUNTIME_DIR=/run/user/{ctx['guest_uid']} "
-        f"/opt/asvm-orca/{orca_sha}/bin/orca-ide pair --address 127.0.0.1"
-    )
-    wrapper = ctx["state_dir"] / "pair-orca"
-    script = (
-        "#!/bin/sh\n"
-        f"exec /usr/bin/ssh -nT -F {shlex.quote(str(ctx['instance'] / 'ssh.config'))} "
-        f"-S none -o ControlMaster=no -o BatchMode=yes lima-{ctx['name']} {shlex.quote(command)}\n"
-    )
-    owner = json.loads(_read_file(ctx["marker"]))
-    check_owned(ctx, owner)
-    owner["pending_pair"] = assets.digest(script.encode())
-    _save_owner(ctx, owner)
-    assets.atomic_write(wrapper, script.encode())
-    wrapper.chmod(0o700)
-    owner["pair"] = owner.pop("pending_pair")
-    _save_owner(ctx, owner)
 
 
 def _browser_script(ctx):
@@ -865,23 +939,17 @@ def _browser_script(ctx):
             .replace("16080", str(ctx["ports"]["BROWSER_VNC_PORT"])))
 
 
-def apps(ctx, report=lambda message: None):
+def apps(ctx, report=None):
     """Recheck egress before guest downloads or installation."""
+    update = _progress(report)
+    update("正在复查客机出口和时区")
     verify_egress(ctx)
     try:
-        template = TEMPLATES / "guest/claude-review"
+        update("正在准备 Firefox 图形会话脚本")
         _put(ctx, "browser.sh", _browser_script(ctx).encode())
-        _install_app(ctx, "browser", report)
-        _install_app(ctx, "claude", report)
-        orca_sha = ctx["assets"].get("orca", assets.RELEASES["orca"])[1]
-        unit = (template / "orca-serve.service").read_text().replace(
-            "/home/reviewer/.local/opt/orca-server-current", f"/opt/asvm-orca/{orca_sha}"
-        ).replace("16768", str(ctx["ports"]["ORCA_PORT"])).replace(
-            "Restart=on-failure", "StandardOutput=null\nStandardError=null\nRestart=on-failure"
-        )
-        _put(ctx, "orca.service", unit.encode())
-        _install_app(ctx, "orca", report)
-        _pair_launcher(ctx, orca_sha)
+        _install_app(ctx, "browser", update)
+        update("Firefox 与 noVNC · 会话服务已配置", done=True)
+        _install_app(ctx, "claude", update)
     except OSError:
         raise GuestError("无法读取受管的客机安装文件。") from None
 
@@ -904,7 +972,7 @@ def _browser_session(ctx):
 
 REQUIRED_STATUS = (
     "vm", "vm_agent", "host_proxy", "tunnel_agent", "clash_rules", "tunnel_listener", "nftables.service",
-    "systemd-networkd.service", "mihomo.service", "orca-serve.service", "orca_usage", "firewall", "guest_tz",
+    "systemd-networkd.service", "mihomo.service", "firewall", "guest_tz",
     "guest_locale", "dns_isolation", "ipv6_isolation", "systemd_hardening", "claude_env_hygiene", "mount_boundary",
 )
 
@@ -929,7 +997,7 @@ def readiness_result(report, returncode):
     if (type(report.get("schema_version")) is not int or report["schema_version"] != 1
             or not isinstance(checks, dict) or not isinstance(egress, dict)):
         return "failed"
-    required = (*REQUIRED_STATUS, "orca", "claude_binary", "clash_connections")
+    required = (*REQUIRED_STATUS, "claude_binary", "clash_connections")
     if not all(key in checks for key in required):
         return "failed"
     if (returncode == 0 and report.get("ready") is True and report.get("blockers") == []
@@ -937,15 +1005,6 @@ def readiness_result(report, returncode):
             and egress.get("checked") is True and egress.get("expected_matched") is True
             and egress.get("status") == "pass" and egress.get("reason") == "matched"):
         return "ready"
-    # The host collector stops at Orca. Installation checks later prerequisites separately via status.
-    before_orca = ("vm", "vm_agent", "host_proxy", "tunnel_agent")
-    if (returncode == 1 and report.get("ready") is False and report.get("blockers") == ["orca_unpaired"]
-            and checks["orca"] == "fail"
-            and all(checks[k] == "pass" for k in before_orca)
-            and all(v == "skipped" for k, v in checks.items() if k not in (*before_orca, "orca"))
-            and egress.get("checked") is False and egress.get("expected_matched", False) is None
-            and egress.get("status") == "skipped" and egress.get("reason") == "preflight_blocked"):
-        return "pending"
     return "failed"
 
 
@@ -955,55 +1014,49 @@ def diagnostics(name, status, ready):
         checks = snapshot["checks"]
         if snapshot["environment"] != name or not isinstance(checks, dict):
             raise ValueError
-        for key in REQUIRED_STATUS:
+        for key in (*REQUIRED_STATUS, "claude_binary"):
             if checks.get(key, {}).get("status") != "pass":
                 raise GuestError(f"部署必检项 {key} 未通过或缺少证据，请检查实例诊断。")
         if status_state(checks, "clash_connections") != "pass":
             raise GuestError("首跳连接诊断未通过或缺少证据。")
-        orca = checks.get("orca", {})
-        result = readiness_result(report, ready.returncode)
-        if result == "pending" and orca.get("status") == "fail" and orca.get("value") == "unpaired":
-            return "pending"
-        if result == "ready" and orca.get("status") == "pass":
+        if readiness_result(report, ready.returncode) == "ready":
             return "ready"
     except GuestError:
         raise
     except (ValueError, KeyError, TypeError, AttributeError):
         pass
-    raise GuestError("Orca 就绪检查未通过或诊断记录不完整，请检查实例服务和出口后重试。")
+    raise GuestError("环境就绪检查未通过或诊断记录不完整，请检查实例服务和出口后重试。")
 
 
-def verify(ctx):
-    """Verify installed services; leave user login and pairing to the user."""
+def verify(ctx, report=None):
+    """Verify installed services; leave user login to the user."""
+    update = _progress(report)
+    update("正在检查宿主控制入口")
     if _deploy(ctx, diff=True):
         raise GuestError("宿主控制面仍有部署差异。")
+    update("正在核对客机出口和时区")
     verify_egress(ctx)
-    guest_uid = ctx["guest_uid"]
-    orca_port = ctx["ports"]["ORCA_PORT"]
+    update("客机出口 · 地址和时区匹配", done=True)
+    update("正在试运行 Claude Code 版本命令")
     command = (
         "set -eu; tmp=$(sudo -n -u reviewer -H -- mktemp -d); "
         "trap 'sudo -n -u reviewer -- rm -rf \"$tmp\"' EXIT; "
         "sudo -n -u reviewer -H -- env -i HOME=\"$tmp\" PATH=/usr/local/bin:/usr/bin:/bin "
-        "timeout 12 /usr/local/bin/claude --version >/dev/null"
+        "DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 timeout 12 /usr/local/bin/claude --version"
     )
-    _ssh(ctx, command, "客机 Claude Code 启动路径未通过检查。", timeout=18)
-    command = (
-        "set -eu; "
-        f"sudo -n -u reviewer -H -- env XDG_RUNTIME_DIR=/run/user/{guest_uid} "
-        "systemctl --user is-active --quiet orca-serve.service; "
-        f"test -n \"$(ss -H -ltn 'src 127.0.0.1 and sport = :{orca_port}')\""
-    )
-    message = "客机 Orca 服务或宿主回环转发未就绪。"
-    deadline = time.monotonic() + 30
-    while True:
-        state = _ssh(ctx, command, message, allowed=(0, 1, 3, 4))
-        if state.returncode == 0 and not _port_free(orca_port):
-            break
-        if time.monotonic() >= deadline:
-            raise GuestError(message)
-        time.sleep(1)
+    output = _ssh(ctx, command, "客机 Claude Code 启动路径未通过检查。", timeout=18).stdout
+    if not re.fullmatch(re.escape(assets.CLAUDE_VERSION.encode()) + rb"(?: \(Claude Code\))?\r?\n?", output):
+        raise GuestError(f"客机必须使用 Claude Code {assets.CLAUDE_VERSION}，请重新部署。")
+    update("Claude Code · 命令试运行通过", done=True)
+    update("正在检查 Firefox 与 noVNC 图形会话")
     _browser_session(ctx)
+    update("Firefox 与 noVNC · 会话检查通过", done=True)
+    update("正在检查网络隔离、系统服务和挂载边界")
     status = _ctl(ctx, ["status", "--json"], "无法读取现有控制面状态。", timeout=65, allowed=(0, 1))
-    ready = _ctl(ctx, ["ready", "--json"], "无法检查 Orca 派单就绪状态。", timeout=105, allowed=(0, 1))
-    return {"deployed": True, "pairing": diagnostics(ctx["name"], status, ready), "login": "unverified",
+    update("正在复核环境就绪状态和公网出口")
+    ready = _ctl(ctx, ["ready", "--json"], "无法检查环境就绪状态。", timeout=105, allowed=(0, 1))
+    readiness = diagnostics(ctx["name"], status, ready)
+    update("隔离、系统服务和出口 · 检查通过")
+    return {"deployed": True, "readiness": readiness, "login": "unverified",
+            "deployed_version": assets.CLAUDE_VERSION,
             "state_dir": str(ctx["state_dir"])}

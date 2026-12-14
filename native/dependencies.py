@@ -19,19 +19,35 @@ APP_EXECUTABLES = {
     CHROME: "Google Chrome.app/Contents/MacOS/Google Chrome",
     CLASH: "Clash Verge.app/Contents/MacOS/verge-mihomo",
 }
-# First-install versions. Existing installations use their own update mechanism.
+CLI_VERSION = "2.1.332"
 DOWNLOADS = {
     CHROME: ("https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg", None),
     CLASH: ("https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v2.5.10/"
             "Clash.Verge_2.5.10_aarch64.dmg",
             "40d4a7da4543d75f573a5cfcc31543b0b4bf7e02caa122a9ca50654859585839"),
-    CLI: ("https://downloads.claude.ai/claude-code-releases/2.1.332/darwin-arm64/claude",
+    CLI: (f"https://downloads.claude.ai/claude-code-releases/{CLI_VERSION}/darwin-arm64/claude",
           "5b8214f8f082f3187420b27b4063b9b4f4d9412cd66ea436d6d1966ad582700f"),
 }
 
 
 def cli_destination():
-    return Path.home() / "DevTools/cli/claude-code/bin/claude"
+    return Path.home() / "DevTools/cli/claude-code" / CLI_VERSION / "bin/claude"
+
+
+def resolve_cli():
+    override = os.environ.get("CLAUDE_BIN")
+    candidates = (shutil.which(override),) if override else (
+        cli_destination(), Path.home() / "DevTools/cli/claude-code/bin/claude",
+        shutil.which("claude"), Path.home() / ".local/bin/claude")
+    for candidate in candidates:
+        if candidate and executable(Path(candidate)):
+            try:
+                path = Path(candidate).resolve(strict=True)
+                verify_digest(path, DOWNLOADS[CLI][1])
+                return str(path)
+            except (ValueError, OSError, RuntimeError):
+                continue
+    return None
 
 
 def executable(path):
@@ -43,10 +59,7 @@ def installed(name):
         roots = (Path.home() / "Applications",
                  Path(os.environ.get("ASVM_APPLICATIONS_DIR", "/Applications")))
         return any(executable(root / APP_EXECUTABLES[name]) for root in roots)
-    if os.environ.get("CLAUDE_BIN"):
-        return shutil.which(os.environ["CLAUDE_BIN"]) is not None
-    return (shutil.which("claude") is not None
-            or executable(Path.home() / ".local/bin/claude") or executable(cli_destination()))
+    return resolve_cli() is not None
 
 
 def verify_digest(path, expected):
@@ -85,7 +98,7 @@ def install(name):
     if name == CLI:
         dest = cli_destination()
         if os.environ.get("CLAUDE_BIN"):
-            raise ValueError("CLAUDE_BIN 指向的程序不可执行，请修正路径")
+            raise ValueError(f"CLAUDE_BIN 必须指向官方 Claude Code {CLI_VERSION}，请修正路径")
         if os.path.lexists(dest):
             raise ValueError(f"目标路径已被占用：{dest}")
         directory = Path.home()

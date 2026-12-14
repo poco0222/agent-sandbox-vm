@@ -1,4 +1,4 @@
-import { summaryPairing, api, forgetToken, instances, mode, panelRequest, writeToken } from "./api.ts";
+import { evidenceChannel, summaryReadiness, api, forgetToken, instances, mode, panelRequest, simulation, writeToken } from "./api.ts";
 
 const badgeText = {
   pass: "通过", fail: "未通过", unknown: "未知", not_run: "未检测",
@@ -7,7 +7,7 @@ const badgeText = {
 const text = {
   isolation_unverified: "网络隔离未通过或无法确认，已暂停自动出口检测和 Firefox 公网探测。请核对隔离规则后重测。",
   Running: "运行中", Stopped: "已停止", Broken: "异常", running: "运行中", unloaded: "未加载", "not running": "未运行",
-  unpaired: "未配对", unavailable: "数据不可用", reachable: "端口可达", unreachable: "端口不可达",
+  unavailable: "数据不可用", reachable: "端口可达", unreachable: "端口不可达",
   listening: "正在监听", not_listening: "未监听", active: "运行中", inactive: "未启动",
   failed: "服务失败", activating: "启动中", deactivating: "停止中", reloading: "重新加载中",
   disabled: "已关闭", masked: "已屏蔽", static: "静态", loaded: "已加载", "not-found": "未安装", not_found: "未安装",
@@ -82,19 +82,16 @@ const text = {
 const labels = {
   vm: ["Lima 虚拟机", "Lima", "VM 处于 Running"],
   vm_agent: ["VM LaunchAgent", "macOS launchd", "VM 管理进程运行"],
-  orca: ["Orca 配对", "Orca 本机运行态", "ready / connected"],
-  "orca-serve.service": ["客机 Orca 服务", "客机 systemd", "服务运行"],
-  orca_usage: ["Orca OAuth 用量查询", "客机 Orca 设置", "关闭"],
   browser: ["Firefox 会话", "客机会话状态", "按需启动（系统观察）"],
-  host_proxy: ["宿主 Clash 端口", "宿主机回环端口", "端口可达"],
+  host_proxy: ["宿主代理端口", "宿主机回环端口", "端口可达"],
   tunnel_agent: ["反向隧道进程", "macOS launchd", "隧道管理进程运行"],
   tunnel_listener: ["客机隧道端口", "客机回环端口", "端口正在监听"],
   firewall: ["nftables 内核规则", "客机内核与 /etc/nftables.conf", "所需规则存在且与配置一致"],
   "nftables.service": ["nftables 服务", "客机 systemd", "服务运行"],
   "systemd-networkd.service": ["客机网络服务", "客机 systemd", "服务运行"],
   "mihomo.service": ["客机 Mihomo", "客机 systemd", "服务运行"],
-  clash_rules: ["Clash 首跳规则", "宿主 Clash 运行态", "规则模式，目标出口命中专用规则"],
-  clash_connections: ["Clash 活跃链路", "宿主 Clash 已建立的 VDS 连接", "实际链路走预期代理组"],
+  clash_rules: ["首跳规则", "宿主代理运行状态", "规则模式，目标出口命中专用规则"],
+  clash_connections: ["首跳活动连接", "宿主代理已建立的落地连接", "实际链路走指定首跳"],
   guest_tz: ["客机时区对齐", "客机系统 /etc/localtime 与会话脚本", "系统、reviewer 与浏览器脚本时区及 UTC 偏移一致"],
   guest_locale: ["客机 Locale", "客机 /etc/default/locale 与 locale -a", "en_US.UTF-8 已生成且可加载"],
   dns_isolation: ["DNS 隔离", "客机 /etc/resolv.conf 与 systemd-resolved", "仅走内部隧道 DNS，不直接请求公网 DNS"],
@@ -102,6 +99,7 @@ const labels = {
   systemd_hardening: ["systemd 启动顺序加固", "客机 systemd drop-in", "nftables 持久化且 networkd 依赖 nftables"],
   claude_env_hygiene: ["环境变量卫生", "客机默认 shell 与进程环境", "未设置 ANTHROPIC_BASE_URL 与代理环境变量"],
   mount_boundary: ["共享目录挂载边界", "Lima 配置与客机 virtiofs 挂载", "挂载集合与只读边界完全一致"],
+  claude_binary: ["Claude Code 命令", "客机 reviewer 命令环境", "官方 Claude Code 2.1.332，不代表已登录"],
   guest_fonts: ["客机字体观察", "客机 fc-list 字体枚举", "系统级观察，不参与隔离通过判定"]
 };
 const signalLabels = {
@@ -160,7 +158,7 @@ const envCheckMeta = [
   ["chrome-object", "window.chrome 对象"],
   ["notification-permission", "通知权限一致性"]
 ];
-const runtimeIds = ["vm", "vm_agent", "orca", "orca-serve.service", "orca_usage", "browser"];
+const runtimeIds = ["vm", "vm_agent", "browser"];
 const networkIds = [
   "host_proxy", "tunnel_agent", "tunnel_listener", "firewall",
   "nftables.service", "systemd-networkd.service", "mihomo.service",
@@ -176,7 +174,7 @@ const isolationIds = [
   "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
   "systemd_hardening", "claude_env_hygiene", "mount_boundary"
 ];
-const gatedRuntimeIds = ["vm", "vm_agent", "orca", "orca-serve.service", "orca_usage"];
+const gatedRuntimeIds = ["vm", "vm_agent"];
 const gatedGuestIds = [
   "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
   "systemd_hardening", "claude_env_hygiene", "mount_boundary"
@@ -352,6 +350,10 @@ function buildCheckDetails(id, local) {
   let glance = check.status === "not_run" ? "" : evidence;
   let extra = check.pid ? [["进程 PID", String(check.pid), "mono"]] : [];
 
+  if (id === "claude_binary") {
+    evidence = glance = check.status === "pass" ? "2.1.332 已核验" : check.status === "fail" ? "未找到合规程序" :
+      local?.checks?.claude_binary ? "无法确认版本" : "当前采集器未提供这项结果";
+  }
   if (id === "browser" && check.invocation_id) {
     extra.push(["会话 Invocation", String(check.invocation_id), "mono"]);
   }
@@ -482,6 +484,61 @@ function routeContext(snapshot) {
     blocker, known: !blocker
   };
 }
+function fresh(stamp, ttl) {
+  const age = Date.now() - Date.parse(stamp);
+  return typeof stamp === "string" && age >= 0 && age < ttl;
+}
+export function exitMatches(sample, local) {
+  const ip = sample?.actual?.ip;
+  if (sample?.status !== "pass" || sample.stale || !fresh(sample.checked_at, 300000) || typeof ip !== "string" ||
+      ip !== sample.expected?.ip || typeof sample.actual.timezone !== "string" ||
+      !sample.actual.timezone.trim() || timezoneState(sample, local) !== "matched") return false;
+  if (!ip.includes(":")) return ip.split(".").length === 4 &&
+    ip.split(".").every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) < 256);
+  return /^[a-fA-F0-9:.]+$/.test(ip) && URL.canParse("https://[" + ip + "]/");
+}
+
+export function showVMCommand(state) {
+  const checks = state.local?.checks;
+  const item = state.readiness.item;
+  return checks?.vm?.status === "pass" && !state.opRunning && !state.opSubmitting && !state.isolationWarning &&
+    !state.localError && !state.recordError && checks.claude_binary?.status === "pass" &&
+    item?.managed && item.deployed && !item.control_blocked && !item.record_error &&
+    !["running","failed","action_required"].includes(item.state) && item.readiness !== "failed" &&
+    !Object.values(checks).some(check=>check?.status === "fail");
+}
+
+export function canChangeHostHandler(row) {
+  if (row.kind !== "managed" || row.default == null) return false;
+  if (row.default) return row.restore === true && (row.ready || row.checks.cli === false);
+  return row.ready;
+}
+
+export function hostCommandChecked(items) {
+  return items.some(i=>i.title==="命令环境隔离" && i.state==="pass") &&
+    !items.some(i=>i.state==="fail" || i.state==="missing");
+}
+
+// A tab can revisit a completed deployment. Keep only public observations, never plans or credentials.
+const observations = new Map();
+/** @param {Partial<import("./useExitProbe").Exit>} sample */
+export function rememberExit(key, sample, source, locationMismatch = false) {
+  if (simulation) return;
+  const {egress_ip, timezone, meta} = sample;
+  if (!egress_ip) return;
+  observations.set(key, {egress_ip, timezone, meta:{country:meta?.country, city:meta?.city},
+                         checked_at:new Date().toISOString(), source, locationMismatch});
+}
+export function previousExit(key) {
+  return observations.get(key);
+}
+
+export function exitRegion(meta) {
+  const country = meta?.country && /^[A-Z]{2}$/.test(meta.country)
+    ? new Intl.DisplayNames(["zh-CN"], {type:"region"}).of(meta.country) : meta?.country;
+  return formatEgressRegion({...meta, country});
+}
+
 function formatEgressRegion(meta) {
   if (!meta || typeof meta !== "object") return "";
   return [meta.country, meta.region, meta.city].filter(v => typeof v === "string" && v.trim()).join(" · ");
@@ -614,17 +671,28 @@ export function createPanel(env, probeOnOpen = true) {
   const controller = new AbortController();
   const { signal } = controller;
   async function request(path, write = false) {
-    const data = await panelRequest(path, env, signal, write);
+    const data = await panelRequest(path, env, signal, write, channel);
     signal.throwIfAborted();
     return data;
   }
 
-  let pairingRequest;
-  let pairingTimer;
-  let pairingLoaded = false;
+  let inspection;
+  let inspectionTimer;
+  // Only invalidations cross tabs. No samples or session data are sent.
+  const channel = env && mode === "console" ? evidenceChannel({env}) : null;
+  if (channel) channel.onmessage = ({data}) => {
+    if (inspection) inspection.stale = true;
+    if (data === "firefox") {
+      if (firefoxAudit) firefoxAudit.stale = true;
+      render();
+    } else markPreviousSamples();
+  };
+  let readinessRequest;
+  let readinessTimer;
+  let readinessLoaded = false;
   let instance;
   let checking = false;
-  let pairingError = "";
+  let readinessError = "";
   let local = null;
   let recordError = false;
   let controlBlocked = false;
@@ -649,14 +717,14 @@ export function createPanel(env, probeOnOpen = true) {
   let pendingRefreshAfterOp = false;
   let pendingPreserveProbeError = false;
   function isServerWritable() {
-    if (mode !== "console" && mode !== "control") return false;
+    if (!simulation && mode !== "console" && mode !== "control") return false;
     if (local?.panel && typeof local.panel.writable === "boolean") {
       return local.panel.writable;
     }
     return true;
   }
   function canControlVm() {
-    return !controlBlocked && isServerWritable() && Boolean(writeToken);
+    return !controlBlocked && isServerWritable() && Boolean(simulation || writeToken);
   }
   function isOpRunning() {
     return Boolean(activeOperation?.state === "running" || externalLock);
@@ -679,9 +747,15 @@ export function createPanel(env, probeOnOpen = true) {
   let snapshot;
   function render() {
     if (signal.aborted) return;
-    const pairing = {item: instance, checking, error: pairingError, canVerify: canVerifyPairing(), verify: verifyPairing};
+    const readiness = {item: instance, checking, error: readinessError, canVerify: canVerifyReadiness(), verify: verifyReadiness};
     const blocker = !recordError && local?.checks?.vm?.status === "pass" && routeContext(local).blocker;
-    snapshot = {pairing, markPreviousSamples, probe, setAutoEgress, runFirefoxAudit, startVmOperation, dismissOperationError,
+    if (inspection && !inspection.running && (inspection.exit?.stale || inspection.audit?.stale ||
+        localError || recordError || isOpRunning() || opSubmitting ||
+        (inspection.ready && (readinessError || !fresh(inspection.ready, 180000) ||
+          (readinessLoaded && (instance?.readiness !== "ready" || instance.checked_at !== inspection.ready)))))) {
+      inspection.stale = true;
+    }
+    snapshot = {inspection, inspect, cancelInspection, readiness, markPreviousSamples, probe, setAutoEgress, runFirefoxAudit, startVmOperation, dismissOperationError,
       local, recordError, lastSample, firefoxAudit, busy, localError, probeError, opError,
       isolationWarning: Boolean(blocker), isolationReason: blocker ? labels[blocker][0] : "",
       activeOperation, externalLock, opSubmitting, confirmingStop, elapsed: currentOpElapsed(),
@@ -690,7 +764,6 @@ export function createPanel(env, probeOnOpen = true) {
   }
   render();
 
-  // The combined test samples both channels separately from the detailed panel.
   function markPreviousSamples() {
     if (lastSample) lastSample.stale = true;
     if (firefoxAudit) firefoxAudit.stale = true;
@@ -703,20 +776,20 @@ export function createPanel(env, probeOnOpen = true) {
   }
   function getSnapshot() { return snapshot; }
 
-  function canVerifyPairing() {
-    return Boolean(!recordError && pairingLoaded && instance?.deployed && instance.state !== "running" && !confirmingStop &&
+  function canVerifyReadiness() {
+    return Boolean(!recordError && readinessLoaded && instance?.deployed && instance.state !== "running" && !confirmingStop &&
       !opSubmitting && !isOpRunning() && !localError && local?.checks?.vm?.status === "pass" &&
       (panelGeneration === null || local.panel?.generation === panelGeneration));
   }
 
-  function invalidatePairing() {
-    pairingRequest?.abort();
-    pairingRequest = undefined;
-    pairingLoaded = false;
-    clearTimeout(pairingTimer);
+  function invalidateReadiness() {
+    readinessRequest?.abort();
+    readinessRequest = undefined;
+    readinessLoaded = false;
+    clearTimeout(readinessTimer);
     checking = false;
-    pairingError = "";
-    if (instance) instance = {...instance, pairing: "unverified", checked_at:undefined, expired:false};
+    readinessError = "";
+    if (instance) instance = {...instance, readiness: "unverified", checked_at:undefined, expired:false};
   }
 
   // The operation endpoint checks the local lifecycle lock and generation without SSH or egress.
@@ -731,9 +804,11 @@ export function createPanel(env, probeOnOpen = true) {
       render();
       return false;
     }
+    if (inspection?.running && !Number.isFinite(data.generation)) inspection.stale = true;
     if (typeof data.generation === "number" && typeof local?.panel?.generation === "number" &&
         data.generation !== local.panel.generation) {
-      invalidatePairing();
+      updateGeneration(data.generation);
+      invalidateReadiness();
       render();
       refresh({forceAfterOp: true});
       return false;
@@ -741,9 +816,9 @@ export function createPanel(env, probeOnOpen = true) {
     return true;
   }
 
-  async function syncPairing() {
-    pairingRequest = new AbortController();
-    const scope = pairingRequest.signal;
+  async function syncReadiness() {
+    readinessRequest = new AbortController();
+    const scope = readinessRequest.signal;
     async function watch() {
       try {
         if (!await sameLifecycle(scope)) return;
@@ -752,51 +827,61 @@ export function createPanel(env, probeOnOpen = true) {
           const summary = await api("panel/summary", {env}, scope);
           if (scope.aborted) return;
           if (!checking && previous === instance) {
-            instance = {...instance, pairing:summaryPairing(summary, false),
+            if (["Running","Stopped"].includes(summary.vm) &&
+                (summary.vm === "Running") !== (local.checks?.vm?.status === "pass")) {
+              if (inspection) inspection.stale = true;
+              markPreviousSamples();
+              refresh({forceAfterOp:true});
+              return;
+            }
+            instance = {...instance, readiness:summaryReadiness(summary, false),
               checked_at:summary.checked_at, expired:summary.expired};
             render();
           }
         }
       } catch {
         if (scope.aborted) return;
-        if (instance) instance = {...instance, pairing: "unverified", checked_at:undefined, expired:false};
+        if (inspection) inspection.stale = true;
+        if (instance) instance = {...instance, readiness: "unverified", checked_at:undefined, expired:false};
         render();
       }
-      if (!scope.aborted) pairingTimer = setTimeout(watch, 5000);
+      if (!scope.aborted) readinessTimer = setTimeout(watch, 5000);
     }
-    if (local && !localError) pairingTimer = setTimeout(watch, 5000);
+    if (local && !localError) readinessTimer = setTimeout(watch, 5000);
     try {
       const items = await instances(scope);
       if (scope.aborted) return;
       const item = items.find(item => item.env === env);
-      if (item?.pairing === "ready" && local && !localError && !await sameLifecycle(scope)) return;
+      if (item?.readiness === "ready" && local && !localError && !await sameLifecycle(scope)) return;
       if (scope.aborted) return;
       instance = item;
-      pairingLoaded = true;
-      if (!instance) pairingError = "未找到此实例的部署信息。";
+      readinessLoaded = true;
+      if (!instance) readinessError = "未找到此实例的部署信息。";
     } catch (error) {
       if (scope.aborted) return;
-      pairingError = error.message;
+      readinessError = error.message;
     }
     render();
   }
 
-  async function verifyPairing() {
-    if (!canVerifyPairing() || checking) return;
-    const scope = pairingRequest.signal;
+  async function verifyReadiness() {
+    if (!canVerifyReadiness() || checking) return;
+    const scope = readinessRequest.signal;
     checking = true;
-    pairingError = "";
+    readinessError = "";
     render();
     try {
-      const result = await api("ready", {env}, scope);
+      const result = await api("ready", {env}, scope, channel);
       scope.throwIfAborted();
       if (!await sameLifecycle(scope) || scope.aborted) return;
-      if (result.pairing === "ready" && lastSample?.status === "fail") lastSample.stale = true;
-      instance = {...instance, pairing: result.pairing, checked_at:result.checked_at, expired:false};
+      if (result.readiness === "ready" && lastSample?.status === "fail") lastSample.stale = true;
+      if (result.readiness === "failed") markPreviousSamples();
+      instance = {...instance, readiness: result.readiness, checked_at:result.checked_at, expired:false};
+      return result;
     } catch (error) {
       if (scope.aborted) return;
-      instance = {...instance, pairing: "unverified", checked_at:undefined, expired:false};
-      pairingError = error.message;
+      instance = {...instance, readiness: "unverified", checked_at:undefined, expired:false};
+      readinessError = error.message;
     } finally {
       if (!scope.aborted) {
         checking = false;
@@ -822,6 +907,7 @@ export function createPanel(env, probeOnOpen = true) {
     panelGeneration = nextGen;
     if (lastSample) lastSample.stale = true;
     if (firefoxAudit) firefoxAudit.stale = true;
+    if (inspection) inspection.stale = true;
     return true;
   }
 
@@ -861,7 +947,8 @@ export function createPanel(env, probeOnOpen = true) {
 
   function startOpMonitoring() {
     if (signal.aborted) return;
-    invalidatePairing();
+    if (inspection) inspection.stale = true;
+    invalidateReadiness();
     if (!opTickTimer) {
       opTickTimer = setInterval(() => {
         if (isOpRunning()) render();
@@ -933,7 +1020,7 @@ export function createPanel(env, probeOnOpen = true) {
     confirmingStop = false;
     opError = null;
     probeError = "";
-    invalidatePairing();
+    invalidateReadiness();
     opSubmitting = true;
     render();
 
@@ -990,8 +1077,9 @@ export function createPanel(env, probeOnOpen = true) {
     }
   }
 
-  async function refresh({forceAfterOp = false, staleRetries = 0, preserveProbeError = false} = {}) {
+  async function refresh({duringCheck = false, forceAfterOp = false, staleRetries = 0, preserveProbeError = false} = {}) {
     if (signal.aborted) return;
+    if (inspection?.running && !duringCheck && !forceAfterOp) return;
     if (busy) {
       if (forceAfterOp) {
         pendingRefreshAfterOp = true;
@@ -999,7 +1087,7 @@ export function createPanel(env, probeOnOpen = true) {
       }
       return;
     }
-    invalidatePairing();
+    invalidateReadiness();
     const prevGen = panelGeneration;
     let retryStaleCount = null;
     busy = "refresh";
@@ -1008,6 +1096,7 @@ export function createPanel(env, probeOnOpen = true) {
     render();
     try {
       const next = await request("/api/status");
+      if (env && next.environment && next.environment !== env) throw new Error("collector_unavailable");
       controlBlocked = false;
       recordError = next.record_error === true;
       const sampleGen = next.panel?.generation;
@@ -1031,7 +1120,7 @@ export function createPanel(env, probeOnOpen = true) {
         if (lastSample) lastSample.stale = true;
         if (firefoxAudit) firefoxAudit.stale = true;
         if (!isOpRunning()) {
-          if (staleRetries < 2) {
+          if (staleRetries < 2 && !(duringCheck && inspection?.cancelled)) {
             retryStaleCount = staleRetries + 1;
           } else {
             localError = "stale_snapshot";
@@ -1042,7 +1131,7 @@ export function createPanel(env, probeOnOpen = true) {
         if (!lastSample && next.last_egress) {
           lastSample = {...next.last_egress, context: current, stale: true};
         }
-        for (const sample of [lastSample, firefoxAudit]) {
+        for (const sample of new Set([lastSample, firefoxAudit, inspection?.exit])) {
           const previous = sample?.context;
           if (!previous) continue;
           if (!current.known || current.basis !== previous.basis ||
@@ -1080,7 +1169,11 @@ export function createPanel(env, probeOnOpen = true) {
       if (firefoxAudit) firefoxAudit.stale = true;
     } finally {
       busy = "";
-      if (env && !recordError && !isOpRunning() && !pendingRefreshAfterOp && retryStaleCount === null) syncPairing();
+      if (signal.aborted) return;
+      if (env && !recordError && !isOpRunning() && !pendingRefreshAfterOp && retryStaleCount === null) {
+        const sync = syncReadiness();
+        if (duringCheck) await sync;
+      }
       render();
       if (pendingRefreshAfterOp) {
         pendingRefreshAfterOp = false;
@@ -1088,7 +1181,7 @@ export function createPanel(env, probeOnOpen = true) {
         pendingPreserveProbeError = false;
         refresh({forceAfterOp: true, preserveProbeError: preserve});
       } else if (retryStaleCount !== null) {
-        refresh({staleRetries: retryStaleCount, preserveProbeError});
+        await refresh({duringCheck, staleRetries: retryStaleCount, preserveProbeError});
       } else if (openingEgress && !localError && local && !isOpRunning()) {
         openingEgress = false;
         if (canControlVm() && local.panel?.auto_egress && routeContext(local).known) probe(true);
@@ -1096,7 +1189,8 @@ export function createPanel(env, probeOnOpen = true) {
     }
   }
 
-  async function probe(automatic = false) {
+  async function probe(automatic = false, duringCheck = false) {
+    if (inspection?.running && !duringCheck) return;
     if (recordError || busy || opSubmitting || isOpRunning() || localError || local?.checks?.vm?.status !== "pass") return;
     const startGen = panelGeneration;
     busy = "probe";
@@ -1106,6 +1200,7 @@ export function createPanel(env, probeOnOpen = true) {
       const result = await request(automatic ? "/api/egress/auto" : "/api/egress", canControlVm());
       if (typeof result.generation === "number" && startGen !== null && result.generation !== startGen) {
         updateGeneration(result.generation);
+        pendingRefreshAfterOp = true;
         return;
       }
       if (startGen !== null && panelGeneration !== startGen) return;
@@ -1114,12 +1209,14 @@ export function createPanel(env, probeOnOpen = true) {
       lastSample.context = routeContext(local);
       if (!lastSample.context.known) lastSample.stale = true;
       if (env && result.status === "fail") {
-        invalidatePairing();
-        syncPairing();
+        invalidateReadiness();
+        syncReadiness();
       }
       clearTimeout(sampleExpiryTimer);
-      sampleExpiryTimer = setTimeout(render, 300001);
+      sampleExpiryTimer = setTimeout(render, Math.max(0, Date.parse(result.checked_at) + 300001 - Date.now()));
       if (result.history_saved === false) probeError = "检测完成，上次检测结果未能保存";
+      if (!duringCheck && inspection && !exitMatches(result, local)) inspection.stale = true;
+      return lastSample;
     } catch (error) {
       if (error.status === 409 && error.payload?.error === "operation_in_progress") {
         handleOperationInProgress(error.payload);
@@ -1128,11 +1225,12 @@ export function createPanel(env, probeOnOpen = true) {
       } else if (error.message === "isolation_unverified") {
         probeError = error.message;
         if (lastSample) lastSample.stale = true;
-        invalidatePairing();
+        invalidateReadiness();
         pendingRefreshAfterOp = pendingPreserveProbeError = true;
       } else if (error.message === "busy") {
         probeError = "busy";
       } else {
+        if (inspection && !duringCheck) inspection.stale = true;
         lastSample = {
           status: "unknown",
           checked_at: new Date().toISOString(),
@@ -1152,7 +1250,8 @@ export function createPanel(env, probeOnOpen = true) {
     }
   }
 
-  async function runFirefoxAudit(mode) {
+  async function runFirefoxAudit(mode, duringCheck = false) {
+    if (inspection?.running && !duringCheck) return;
     if (recordError || busy || opSubmitting || isOpRunning() || localError || local?.checks?.vm?.status !== "pass") return;
     if (mode === "stun" && !routeContext(local).known) return;
     const startGen = panelGeneration;
@@ -1166,6 +1265,7 @@ export function createPanel(env, probeOnOpen = true) {
       if (result.reason === "isolation_unverified") throw new Error(result.reason);
       if (typeof result.generation === "number" && startGen !== null && result.generation !== startGen) {
         updateGeneration(result.generation);
+        pendingRefreshAfterOp = true;
         return;
       }
       if (startGen !== null && panelGeneration !== startGen) return;
@@ -1189,10 +1289,11 @@ export function createPanel(env, probeOnOpen = true) {
         mode,
         context: routeContext(local),
         webrtc: result.mode === mode ? result.webrtc : null,
-        checked_at: result.checked_at || new Date().toISOString(),
+        checked_at: result.checked_at || (duringCheck ? undefined : new Date().toISOString()),
         invocation_id: result.invocation_id || startInv,
-        stale: false
+        stale: Boolean(result.stale)
       };
+      return firefoxAudit;
     } catch (error) {
       if (error.status === 409 && error.payload?.error === "operation_in_progress") {
         handleOperationInProgress(error.payload);
@@ -1226,6 +1327,93 @@ export function createPanel(env, probeOnOpen = true) {
   }
 
 
+  function cancelInspection() {
+    if (!inspection?.running) return;
+    inspection.cancelled = true;
+    render();
+  }
+
+  async function inspect() {
+    if (!env || signal.aborted || !canControlVm() || !canVerifyReadiness() || busy || checking ||
+        inspection?.running || !["idle", "complete"].includes(instance.state)) return;
+    clearTimeout(inspectionTimer);
+    const job = inspection = {running:true, stage:0, tone:"unknown", results:[]};
+    const generation = panelGeneration;
+    function current() {
+      return !signal.aborted && !job.cancelled && !job.stale && canControlVm() && canVerifyReadiness() &&
+        local.environment === env && generation !== null && panelGeneration === generation &&
+        ["idle","complete"].includes(instance.state) && !instance.record_error && !instance.control_blocked;
+    }
+    function ready() {
+      return current() && instance.readiness === "ready" && instance.checked_at === job.ready &&
+        !instance.expired && fresh(job.ready, 180000);
+    }
+    function step(result) {
+      job.results.push(result);
+      job.stage++;
+      render();
+    }
+    function stop(note, tone = "unknown") {
+      job.note = note;
+      job.tone = tone;
+    }
+    render();
+    try {
+      await refresh({duringCheck:true});
+      if (!current()) return;
+      const checks = local.checks;
+      if (!routeContext(local).known || gatedGuestIds.some(id => checks[id]?.status !== "pass") ||
+          ("claude_binary" in checks && checks.claude_binary?.status !== "pass")) {
+        return stop("本地启动条件未满足，请先处理环境状态中的异常。");
+      }
+      const result = await verifyReadiness();
+      if (!current()) return;
+      if (result?.readiness !== "ready") return stop(readinessError ||
+        (result?.readiness === "failed" ? "启动核验未通过，请核对本地状态与预期出口。" : "启动条件无法确认，请重试。"),
+        result?.readiness === "failed" ? "fail" : "unknown");
+      job.ready = result.checked_at;
+      if (!ready()) return;
+      inspectionTimer = setTimeout(() => { job.stale = true; render(); }, Date.parse(job.ready) + 180001 - Date.now());
+      step("启动条件与隔离检查通过");
+      job.exit = await probe(false, true);
+      if (job.exit?.status === "fail") {
+        // The failed sample revokes the server's ready stamp. Keep its own expiry and route guards.
+        job.ready = undefined;
+        job.results[0] = "启动核验已失效";
+        return stop("出口检查未通过，已跳过 Firefox。请核对出口明细。", "fail");
+      }
+      if (!job.exit || !exitMatches(job.exit, local) || job.exit.generation !== generation) {
+        return stop("出口未确认匹配，已跳过 Firefox。请核对出口明细。");
+      }
+      if (!ready()) return;
+      // Revalidate the route and the server's original readiness stamp around Firefox.
+      await refresh({duringCheck:true});
+      if (!ready() || job.exit.stale) return;
+      step("公网 IP 和时区匹配");
+      job.audit = await runFirefoxAudit("stun", true);
+      const audit = job.audit;
+      if (!audit || audit.generation !== generation || audit.stale || audit.status !== "ok" ||
+          !audit.webrtc || !fresh(audit.checked_at, 180000)) {
+        return stop(label(audit?.reason || probeError || "audit_failed"));
+      }
+      const rtc = audit.webrtc;
+      if (rtc.state === "fail") return stop("Firefox 发现 IP 候选，请核对 WebRTC 明细。", "fail");
+      if (!ready()) return;
+      await refresh({duringCheck:true});
+      if (!ready() || job.exit.stale || audit.stale) return;
+      if (rtc.state === "pass") stop("启动与出口通过，Firefox 本次隔离生效", "pass");
+      else if (rtc.state === "observed") stop("启动与出口通过，Firefox 未见 IP 暴露，无法确认 UDP 阻断", "observed");
+      else stop("Firefox WebRTC 无法确认，请查看采样明细。");
+    } finally {
+      job.running = false;
+      job.at = new Date().toISOString();
+      if (job.tone !== "fail" && (job.cancelled || job.stale || !job.note)) {
+        stop(job.cancelled ? "已中止，未形成完整结论。" : "环境已变化或结果失效，请刷新后重试。");
+      }
+      render();
+    }
+  }
+
   async function setAutoEgress(enabled) {
     if (recordError || !local || !canControlVm() || busy || opSubmitting || isOpRunning()) return;
     busy = "preference";
@@ -1244,7 +1432,9 @@ export function createPanel(env, probeOnOpen = true) {
 
   function dispose() {
     controller.abort();
-    invalidatePairing();
+    channel?.close();
+    clearTimeout(inspectionTimer);
+    invalidateReadiness();
     stopOpTimers();
     clearTimeout(sampleExpiryTimer);
     listeners.clear();

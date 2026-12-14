@@ -476,7 +476,20 @@ def isolated_env(port, source=None):
     for key, value in [('http_proxy', proxy_url(port)), ('https_proxy', proxy_url(port)),
                        ('no_proxy', 'localhost,127.0.0.1,::1')]:
         env[key] = env[key.upper()] = value
+    env.update(DISABLE_UPDATES='1', DISABLE_AUTOUPDATER='1')
     return env
+
+
+def check_cli(tools):
+    path = Path(tools['claude'])
+    if path.is_absolute() and path.is_file() and os.access(path, os.X_OK):
+        digest = sha256()
+        with path.open('rb') as binary:
+            for block in iter(lambda: binary.read(1024 * 1024), b''):
+                digest.update(block)
+        if digest.hexdigest() == tools.get('claude_sha256'):
+            return
+    raise SetupError('需要官方 Claude Code 2.1.332，请继续部署或更新主机入口')
 
 
 def isolated_main(settings, args):
@@ -504,12 +517,15 @@ def isolated_main(settings, args):
             if not own_path(helper, False) or not os.access(helper, os.X_OK) or helper.stat().st_mode & 0o077:
                 raise SetupError('终端入口不完整，已拒绝打开专用链接')
         env['PATH'] = str(helpers) + ':/usr/bin:/bin:/usr/sbin:/sbin'
+    if args[:1] == ['cc'] and args[1:2] in (['update'], ['upgrade'], ['install']):
+        raise SetupError('受管环境固定使用 Claude Code 2.1.332，不能更新或重新安装')
     if args == ['cc', 'env']:
+        check_cli(tools)
         remove = sorted(k for k in os.environ.keys() - env.keys() if re.fullmatch('[a-zA-Z_][a-zA-Z_0-9]*', k))
         if remove:
             print('unset ' + ' '.join(remove))
         print('export ' + ' '.join(k + '=' + shlex.quote(v) for k, v in env.items()
-                                   if k == 'CLAUDE_CONFIG_DIR' or k.upper().endswith('_PROXY')))
+                                   if k in ('CLAUDE_CONFIG_DIR', 'DISABLE_UPDATES', 'DISABLE_AUTOUPDATER') or k.upper().endswith('_PROXY')))
         return
     checks = check_listener(home, port, tools['ruby'], group)
     if not checks['reject']:
@@ -519,8 +535,7 @@ def isolated_main(settings, args):
     else:
         check_proxy(port, expected, tools)
     if status:
-        if not os.access(tools['claude'], os.X_OK):
-            raise SetupError('Claude Code 已不可用')
+        check_cli(tools)
         if not offline:
             evidence = ipv6_probe(port, tools)
             if evidence not in IPV6_SIGNALS:
@@ -543,6 +558,7 @@ def isolated_main(settings, args):
     account.mkdir(mode=0o700, exist_ok=True)
     if account.stat().st_mode & 0o077:
         raise SetupError('账号目录权限过宽，请检查权限（0700）')
+    check_cli(tools)
     os.execve(tools['claude'], [tools['claude'], *args[1:]], env)
 
 

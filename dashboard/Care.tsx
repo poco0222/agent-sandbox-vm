@@ -3,11 +3,12 @@ import {GlassDialog, GlassDialogContent, GlassDialogTitle, GlassDialogDescriptio
 import {GlassPopover, GlassPopoverTrigger, GlassPopoverContent, GlassPopoverTitle, GlassPopoverClose} from "./liquid-glass/glass-popover";
 import {useEffect, useRef, useState, type ReactNode} from "react";
 import {Link} from "react-router";
-import {ArchiveRestore, ArrowRight, Brush, Copy, Info, RefreshCw, ShieldCheck} from "lucide-react";
-import {api, watchAcceptance} from "./api";
+import {ArchiveRestore, ArrowRight, Brush, ChevronRight, Copy, Info, RefreshCw, ShieldCheck, Terminal} from "lucide-react";
+import {hostCommandChecked} from "./panel.js";
+import {api, simulation, watchAcceptance} from "./api";
 import css from "./Console.module.css";
 
-export const exitNotice = "通过专用代理访问 api.ipify.org 和 api6.ipify.org，对方可见来源。若 IPv6 握手提前中断且本机条件符合，会向同一代理额外请求两次 IPv6 隧道和一次 IPv4 对照，均不发送 TLS 数据。";
+const exitNotice = "通过专用代理访问 api.ipify.org 和 api6.ipify.org，对方可见来源。单独检测出口时，IPv4 匹配后还会经同一代理访问 IPinfo 查询地区和时区。若 IPv6 握手提前中断且本机条件符合，会向同一代理额外请求两次 IPv6 隧道和一次 IPv4 对照，均不发送 TLS 数据。";
 export function Help({title, children}:{title:string; children:ReactNode}) {
   return <GlassPopover>
     <GlassPopoverTrigger className={css.help} type="button"><Info aria-hidden="true"/>{title}</GlassPopoverTrigger>
@@ -19,24 +20,56 @@ export function Help({title, children}:{title:string; children:ReactNode}) {
   </GlassPopover>;
 }
 
-export function Command({value}:{value:string}) {
+export function Command({value, compact=false}:{value:string; compact?:boolean}) {
   const [note, setNote] = useState("");
   useEffect(()=>setNote(""),[value]);
   useEffect(()=>{
-    if (!note) return;
+    if (note!=="已复制") return;
     const timer = setTimeout(()=>setNote(""), 2200);
     return ()=>clearTimeout(timer);
   },[note]);
-  return <div className={css.command}><code>{value}</code>
+  const show = !compact || note==="请选中复制";
+  return <div className={show ? css.command : undefined}>{show && <code>{value}</code>}
     <GlassButton size="sm" tint={.9} onClick={async()=>{
       try {await navigator.clipboard.writeText(value); setNote("已复制");}
       catch {setNote("请选中复制");}
-    }} aria-live="polite"><Copy />{note || "复制"}</GlassButton></div>;
+    }} aria-live="polite"><Copy />{note || (compact ? "复制命令" : "复制")}</GlassButton></div>;
+}
+
+export function StartClaude({kind, name, command, disabled, children, onBusy}:{
+  onBusy?:(active:boolean)=>void;
+  kind:"vm"|"host"; name:string; command:string; disabled:boolean; children:ReactNode;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState("");
+  const [error, setError] = useState("");
+  async function start(){
+    if (busy || disabled) return;
+    setBusy(true); onBusy?.(true); setError(""); setResult("");
+    try {
+      const response = await api<{opened:boolean;preview?:boolean}>("terminal", {kind,name,confirmed:true});
+      if (!response.opened) throw new Error("终端未打开，请复制命令手动运行。");
+      setResult(response.preview ? "模拟预览，不会打开真实终端。" : "已打开终端，请在新窗口查看启动结果。");
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); onBusy?.(false); }
+  }
+  return <div className={css.launch} data-kind={kind}>
+    <div className={css.line}>
+      <GlassButton material="tinted" className={css.primary} disabled={busy || disabled} aria-busy={busy} onClick={start}>
+        <Terminal aria-hidden="true"/>{busy ? "正在打开终端…" : "在终端启动 Claude Code"}
+      </GlassButton>
+      {kind==="host" && <Command value={command} compact/>}
+      {!simulation && <Help title="首次登录">{children}</Help>}
+      {!simulation && kind==="vm" && <Help title="查看命令"><Command value={command}/></Help>}
+    </div>
+    {error ? <p role="alert" className={css.error}>{error}</p> :
+      <p role="status">{result || (simulation ? "只展示模拟回执，不会打开终端。" : kind==="vm" ? "启动前会核验隔离规则和公网出口。" : "启动时会联网核对出口。")}</p>}
+  </div>;
 }
 
 const labels = {active:"运行中", inactive:"未运行", pass:"通过", fail:"未通过", found:"已发现", absent:"未发现", review:"需注意", manual:"无法自动验证",
   unknown:"无法确认", missing:"未找到", untested:"未测", na:"不适用", observed:"已采样"};
-interface Item {title:string; state:keyof typeof labels; detail:string}
+interface Item {title:string; state:keyof typeof labels; detail?:string}
 interface Scan {
   scan:string; items:Item[]; managed:string[];
   caches:{id:string; title:string}[];
@@ -49,6 +82,22 @@ function Rows({items}:{items:Item[]}) {
     <dt>{item.title}<span data-state={item.state}>{labels[item.state]}</span></dt>
     <dd>{item.detail}</dd>
   </div>)}</dl>;
+}
+
+function HostResults({items, compact}:{items:Item[]; compact:boolean}) {
+  const essential: Record<string,string> = {"专用资料与账号目录":"账号目录","专用监听与拒绝规则":"代理与防直连"};
+  const issue = (i:Item)=>["fail","missing","unknown","review"].includes(i.state);
+  const shown = items.filter(i=>issue(i) || !compact || essential[i.title])
+    .sort((a,b)=>Number(issue(b))-Number(issue(a)));
+  if (!items.length) return <p className={css.gate}>未取得检查结果</p>;
+  return <div className="status-list">
+    {shown.map(i=>compact ?
+      <div key={i.title}><span>{essential[i.title] || i.title}</span><span data-state={i.state}>{labels[i.state]}</span></div> :
+      <details key={i.title} open={issue(i)}>
+        <summary>{i.title}<span data-state={i.state}>{labels[i.state]}<ChevronRight aria-hidden="true"/></span></summary>
+        <p>{i.detail}</p>
+      </details>)}
+  </div>;
 }
 
 function Results({items,online=false}:{items:Item[];online?:boolean}) {
@@ -169,9 +218,43 @@ export function Checkup(){
   </main>;
 }
 
+export function HostChecks({name, children}:{name:string; children:(stale:boolean)=>ReactNode}) {
+  const [items,setItems] = useState<Item[]>();
+  const [error,setError] = useState("");
+  useEffect(()=>{
+    const controller = new AbortController();
+    const {signal} = controller;
+    let last = 0, loading = false;
+    async function refresh(){
+      if (loading || Date.now()-last < 15000) return;
+      loading = true;
+      try {
+        const result = await api<{items:Item[]}>("local/checks",{name},signal);
+        if (signal.aborted) return;
+        setItems(result.items);
+        setError("");
+        last = Date.now();
+      } catch(e) {
+        if (!signal.aborted) setError((e as Error).message);
+      } finally { loading = false; }
+    }
+    refresh();
+    const timer = window.setInterval(refresh,180000);
+    window.addEventListener("focus",refresh);
+    return ()=>{controller.abort(); window.clearInterval(timer); window.removeEventListener("focus",refresh);};
+  },[name]);
+  return <>
+    {items && hostCommandChecked(items) && children(!!error)}
+    <div className={css.inspection}>
+      {error ? <p role="alert" className={css.error}>{error} 请刷新状态。</p> :
+        items ? <HostResults items={items} compact/> : <p role="status">正在检查环境…</p>}
+    </div>
+  </>;
+}
+
 interface Report {ticket:string;items:Item[];online:boolean;expires:number}
-export function Acceptance({kind,name,disabled=false,login,inlineVM=false,onTest}:{
-  kind:string; name:string; disabled?:boolean; login?:string; inlineVM?:boolean; onTest?:()=>void;
+export function Acceptance({kind,name,disabled=false,login}:{
+  kind:"host"; name:string; disabled?:boolean; login?:string;
 }) {
   // The API binds tickets to a phase. Both phases run the same checks.
   const phase = login==="ready" ? "after" : "before";
@@ -182,8 +265,7 @@ export function Acceptance({kind,name,disabled=false,login,inlineVM=false,onTest
   const [guide,setGuide]=useState("");
   const measurement=useRef<AbortController | null>(null);
   const stopWatching=useRef<(() => void) | null>(null);
-  const vm=kind==="vm";
-  const ny=!vm && name==="ny";
+  const ny=name==="ny";
   async function measure(online=false){
     stopWatching.current?.();
     measurement.current?.abort();
@@ -196,7 +278,6 @@ export function Acceptance({kind,name,disabled=false,login,inlineVM=false,onTest
       if(signal.aborted) return;
       if(online) {
         setPending(result.ticket);
-        onTest?.();
         result=await api<Report>("accept/test",{...subject,ticket:result.ticket,confirmed:true},signal);
       }
       if(!signal.aborted)setReport({...result,online,expires:Date.now()+180000});
@@ -204,10 +285,9 @@ export function Acceptance({kind,name,disabled=false,login,inlineVM=false,onTest
     finally{if(!signal.aborted){setBusy(false);setPending("");setGuide("");}}
   }
   useEffect(()=>{
-    // VM details already collect the full passive panel. Avoid a second guest query on open.
-    if(!inlineVM) measure();
+    measure();
     return ()=>measurement.current?.abort();
-  },[kind,name,phase,inlineVM]);
+  },[kind,name,phase]);
   useEffect(()=>{
     if(!ny || !pending || guide)return;
     const controller=new AbortController();
@@ -228,28 +308,29 @@ export function Acceptance({kind,name,disabled=false,login,inlineVM=false,onTest
       });
     return stopWatching.current;
   },[report]);
-  return <div className={css.inspection} data-inline={inlineVM}>
+  return <div className={css.inspection}>
     <div className={css.line}>
       <strong>{busy ? pending ? "正在联网检测…" : "正在检查环境…" :
-        report?.online ? "本次联网结果" : vm ? "出口与 Firefox" : "环境检查"}</strong>
-      {inlineVM && <span>综合检测会检查出口和 WebRTC，可能启动临时 Firefox。下方单项记录需单独复测。</span>}
-      {!vm && <span>账号登录 · 无法验证</span>}
+        report?.online ? "本次联网结果" : "本地环境检查"}</strong>
+      <span>{report && !report.online && new Date(report.expires-180000).toLocaleTimeString()+" · "}账号登录无法验证</span>
       <GlassButton material="tinted" className={css.primary+" "+css.push} aria-busy={busy} disabled={disabled || busy} onClick={()=>measure(true)}>
-        <RefreshCw aria-hidden="true"/>{busy ? "检测中…" : report?.online ? "重新联网检测" : "联网检测"}</GlassButton>
+        <RefreshCw aria-hidden="true"/>{busy ? "检测中…" : report?.online ? "重新联网检测" : "联网检测出口与 Chrome"}</GlassButton>
     </div>
+    {report?.online && <small>检测完成于 {new Date(report.expires-180000).toLocaleTimeString()} · 3 分钟有效</small>}
+    {report && <HostResults items={report.items} compact={false}/>}
+    {error && <p role="alert" className={css.error}>{error}</p>}
     {ny && <p>请先从原入口打开 NY 专用 Chrome。检测时需要在该窗口打开一次性链接。</p>}
-    {!inlineVM && <p>检测会{vm ? "使用客机 Firefox，可能启动临时会话" : ny ? "在原装环境只读采样" : "使用专用 Chrome，可能打开浏览器"}，访问公网并检查 WebRTC。</p>}
+    <div className={css.line}>
+    <p>联网检测会{ny ? "在原装环境只读采样" : "使用专用 Chrome"}，可能打开浏览器并访问公网检查 WebRTC。</p>
     <Help title="检测范围与隐私">
-      <p>{vm ? "客机访问 ipinfo.io，必要时访问 1.1.1.1，启用信誉检查时还会访问 fuck-claude.vercel.app。实例保留最近一次出口样本。" : exitNotice}</p>
-      <p>WebRTC 会尝试访问 stun.l.google.com{vm && " 和备用主机 stun1.l.google.com"}。服务方可见连接来源。不会调用模型或提交账号信息。</p>
+      <p>{exitNotice}</p>
+      <p>WebRTC 会尝试访问 stun.l.google.com。服务方可见连接来源。不会调用模型或提交账号信息。</p>
       <p>在专用入口用 /status 查看登录身份和计费方式。联网结果最多保留三分钟，未测项目不计为通过。</p>
     </Help>
+    </div>
     {guide && <div aria-live="polite"><h3>在 NY 专用 Chrome 中打开</h3>
       <p>复制到该窗口的地址栏，链接约一分钟内有效，请勿分享。</p><Command value={guide}/></div>}
-    {error && <p role="alert" className={css.error}>{error}</p>}
-    {report?.online && <small>检测完成于 {new Date(report.expires-180000).toLocaleTimeString()} · 3 分钟有效</small>}
-    {report && <Results items={report.items} online={report.online}/>}
-    {!inlineVM && (error || report?.online) && <button className={css.link} disabled={busy || disabled}
+    {(error || report?.online) && <button className={css.link} disabled={busy || disabled}
       onClick={()=>measure()}>重新检查环境</button>}
   </div>;
 }
