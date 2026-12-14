@@ -20,6 +20,8 @@ import {GlassSelect} from "./liquid-glass/glass-select";
 import Globe from "./Globe.jsx";
 import css from "./Console.module.css";
 import vm from "./Deployment.module.css";
+import {processed, vmPhases, vmProgress, type Step} from "./vmProgress";
+import VMAssembly from "./VMAssembly";
 
 type Choice = {value:string; label:string};
 export interface Subscription { id: string; label: string; nodes: string[] }
@@ -496,15 +498,11 @@ export function TaskProgress({state, steps=[], step, message, stale=false}: {
   </div>;
 }
 
-const vmPhases = [
-  {name:"准备环境", ids:["catalog","preview","first_hop","prepare"]},
-  {name:"创建与联网", ids:["create","network","egress"]},
-  {name:"安装应用", ids:["apps"]},
-  {name:"完成验收", ids:["verify"]},
-];
 type VMProgress = Progress & {readAt:string};
-type Step = Progress["steps"][number];
-const processed = (step:Step) => step.state==="complete" || step.state==="skipped";
+
+function revealStop(element:HTMLDetailsElement | null) {
+  if (element) element.open = true;
+}
 
 function StepDetails({step, stale}: {step:Step; stale:boolean}) {
   const {message, state} = step;
@@ -526,28 +524,24 @@ function StepDetails({step, stale}: {step:Step; stale:boolean}) {
 
 function DeploymentProgress({status, stale, children}: {status:VMProgress; stale:boolean; children:ReactNode}) {
   const {state, steps} = status;
-  const running = state==="running";
-  const stopped = state==="failed" || state==="action_required";
-  const active = (running || stopped) ? steps.find(step=>step.state===state) : undefined;
-  // The job can start before the previous ledger is replaced, or fail before its first write.
-  if (!steps.length || ((running || stopped) && !active)) return <div className={css.card}>
-    <strong role="status">{stale ? "进度更新中断" : running ? "等待读取本次部署进度" : stages[state]}</strong>
+  const progress = vmProgress(status, stale);
+  if (!progress) return <div className={css.card}>
+    <strong role="status">{stale ? "进度更新中断" : state==="running" ? "等待读取本次部署进度" : stages[state]}</strong>
     {children}
   </div>;
-  const current = vmPhases.findIndex(phase=>active && phase.ids.includes(active.id));
-  const count = steps.filter(processed).length;
-  const detail = active?.message.split("\n").at(-1) || active?.label;
+  const {running,stopped,active,current,count,playing,detail} = progress;
   return <div className={vm.progress}>
-    <section className={css.card+" "+vm.live}>
+    <section className={css.card+" "+vm.live} data-playing={playing}>
       <div role="status" aria-atomic="true">
         <small>{stale ? "进度更新中断 · 上次进度" : current>=0 ? `第 ${current+1} / 4 阶段 · ${stages[state]}` : stages[state]}</small>
         <h2>{current>=0 ? vmPhases[current].name : state==="complete" ? "部署完成" : "等待部署"}</h2>
-        {detail && <p data-state={stale ? undefined : state}>{detail}</p>}
+        {detail && <p key={active?.id} data-state={stale ? undefined : state}>{detail}</p>}
       </div>
-      <div className={vm.counter}><b>{count}</b> / {steps.length} 项已处理</div>
+      {(current>=0 || state==="complete") && <VMAssembly phase={current>=0 ? current : 3} playing={playing}/>}
+      <div className={vm.counter}><b><GlassCounter value={count} locales="zh-CN" follow/></b> / {steps.length} 项已处理</div>
       <div className={vm.meter} role="progressbar" aria-label="本次部署进度" aria-valuenow={count}
         aria-valuemin={0} aria-valuemax={steps.length}>
-        {steps.map(step=><span key={step.id} data-done={processed(step)}/>)}
+        {steps.map(step=><span key={step.id} data-phase={step.state}/>)}
       </div>
       {running && <p>最近读取于 {status.readAt}。{stale ? "正在重新连接。" : "按处理项计数，不估算剩余时间。"}</p>}
       {stopped && !stale && <p>{count>=2 && "前面的网络改动可能已经生效。"}继续部署会重新预检，验收通过后才能启动 Claude Code。</p>}
@@ -560,13 +554,14 @@ function DeploymentProgress({status, stale, children}: {status:VMProgress; stale
         const done = rows.length===ids.length && rows.every(processed);
         const selected = index===current;
         const phase = done ? "complete" : selected ? state : "pending";
-        return <details key={name} open={selected || (state==="complete" && index===3)}
+        return <details key={name} ref={selected && stopped ? revealStop : undefined}
+          open={selected || (state==="complete" && index===3)}
           aria-current={selected ? "step" : undefined}>
           <summary>
             <span className={vm.number} data-state={phase} aria-hidden="true">{done ? <Check/> : index+1}</span>
             <strong>{name}</strong>
             <small data-state={stale && selected ? undefined : phase}>
-              {selected && running && !stale && <LoaderCircle className={css.spinner}/>}
+              {selected && playing && <LoaderCircle className={css.spinner}/>}
               {stale && selected ? "上次进度" : stages[phase]}
             </small>
             <ChevronRight aria-hidden="true"/>

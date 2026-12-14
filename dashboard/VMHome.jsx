@@ -3,7 +3,7 @@ import {Link} from "react-router";
 import {canRebind} from "./request";
 import {simulation} from "./api";
 import {Activity, ArrowRight, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Globe2, LoaderCircle,
-  MapPin, RefreshCw, Route, Server, ShieldCheck, Terminal} from "lucide-react";
+  MapPin, RefreshCw, Route, Server, ShieldCheck, Terminal, X} from "lucide-react";
 import {GlassButton} from "./liquid-glass/glass-button";
 import {GlassDialog, GlassDialogContent, GlassDialogTitle, GlassDialogDescription, GlassDialogFooter,
   GlassDialogTrigger, GlassDialogClose} from "./liquid-glass/glass-dialog";
@@ -30,14 +30,14 @@ function issues(ids, checks) {
   });
 }
 
-function Confirm({title, trigger, action, disabled, children, onConfirm}) {
+function Confirm({title, trigger, action, disabled, children, onConfirm, footerClassName}) {
   const [open, setOpen] = useState(false);
   return <GlassDialog open={open} onOpenChange={setOpen}>
     <GlassDialogTrigger asChild><button className="quiet" disabled={disabled}>{trigger}</button></GlassDialogTrigger>
     <GlassDialogContent className="panel-dialog" tint={.92}>
       <GlassDialogTitle>{title}</GlassDialogTitle>
       <GlassDialogDescription>{children}</GlassDialogDescription>
-      <GlassDialogFooter>
+      <GlassDialogFooter className={footerClassName}>
         <GlassDialogClose>取消</GlassDialogClose>
         <GlassButton material="tinted" className={css.primary} disabled={disabled}
           onClick={()=>{setOpen(false); onConfirm();}}>{action}</GlassButton>
@@ -70,18 +70,22 @@ function Exit({state, disabled, verified}) {
         <RefreshCw/>{testing ? "检测中…" : "检测出口"}
       </GlassButton>
       {sample?.checked_at && <small><Clock value={sample.checked_at}/> 采样 · </small>}<small>{simulation ? "模拟检测" : "联网检测"}</small>
-      {sample && <ExitDetails title="公网出口明细"><ExitReport state={state}/></ExitDetails>}
+      {sample && <DetailDialog title="公网出口明细" trigger={<button className="vm-view">查看明细<ChevronRight/></button>}>
+        <ExitReport state={state}/>
+      </DetailDialog>}
     </div>
   </section>;
 }
 
-function ExitDetails({title, children}) {
+function DetailDialog({title, trigger, children}) {
   return <GlassDialog>
-    <GlassDialogTrigger asChild><button>查看明细<ChevronRight/></button></GlassDialogTrigger>
-    <GlassDialogContent className="panel-dialog vm-dialog" tint={.96}>
-      <GlassDialogTitle>{title}</GlassDialogTitle>
-      <div className={css.dialogBody}>{children}</div>
-      <GlassDialogFooter><GlassDialogClose>关闭</GlassDialogClose></GlassDialogFooter>
+    <GlassDialogTrigger asChild>{trigger}</GlassDialogTrigger>
+    <GlassDialogContent className="panel-dialog vm-dialog" tint={.96} initialFocus=".vm-close">
+      <div className="vm-dialog-head">
+        <GlassDialogTitle>{title}</GlassDialogTitle>
+        <GlassDialogClose className="vm-close" aria-label="关闭"><X aria-hidden="true"/></GlassDialogClose>
+      </div>
+      <div className={css.dialogBody+" vm-dialog-body"} tabIndex={0} role="region" aria-label={title+"内容"}>{children}</div>
     </GlassDialogContent>
   </GlassDialog>;
 }
@@ -99,20 +103,28 @@ function LocalGroup({group:[Icon, name, description, ids], state, busy, refresh,
   const tone = failed ? "fail" : id ? "unknown" : "pass";
   const Status = failed ? CircleAlert : id ? CircleHelp : CircleCheck;
   return <div className="vm-local">
-    <details>
-      <summary>
+    <DetailDialog title={name} trigger={
+      <button className="vm-group">
         <i><Icon/></i><strong>{name}</strong>
         <span>{reason ? reason.name + " · " + (reason.glance || reason.badge) : idle ? "首跳空闲 · 隧道已连接" : description}</span>
         <b data-tone={tone}><Status/>{failed ? "异常" : id ? "待确认" : binary ? "2.1.332 已核验" : "正常"}</b>
-      </summary>
+        <ChevronRight aria-hidden="true"/>
+      </button>}>
+      <p className="report-summary">{description} · 本地采集于 {time(state.local.checked_at)}</p>
       {Array.from(new Set([...problems,...ids])).map(key=>{
         const detail = buildCheckDetails(key, state.local);
-        return <details key={key} className="vm-evidence">
-          <summary>{detail.name}<span>{detail.glance || detail.badge}</span><ChevronRight/></summary>
-          <Rows items={detail.rows}/>
-        </details>;
+        const problem = problems.includes(key);
+        return <section key={key} className="vm-evidence" data-problem={problem}>
+          <div>
+            <h3>{detail.name}</h3>
+            <span data-tone={problem && detail.status!=="fail" ? "unknown" : detail.status}>
+              {detail.status==="info" ? "观察项" : detail.badge}
+            </span>
+          </div>
+          <Rows items={detail.rows.filter(([label])=>label!=="采样时间")}/>
+        </section>;
       })}
-    </details>
+    </DetailDialog>
     {id && <div className="vm-advice">
       <p>{unavailable ? "旧版未提供命令状态，请停止 VM 并在「维护」中更新控制脚本。" :
         tunnel ? "反向隧道断开，无法使用预期出口。请确认宿主代理运行，再恢复连接。" :
@@ -121,7 +133,7 @@ function LocalGroup({group:[Icon, name, description, ids], state, busy, refresh,
         id==="claude_binary" && checks.claude_binary?.outdated ? "请停止 VM 并在「维护」中更新控制脚本，再启动 VM 核验版本。" :
         id==="claude_binary" ? "需要官方 Claude Code 2.1.332。可通过「重新选择首跳」沿用原节点，重新填写落地并确认网络维护后部署。" :
         binary ? "启动条件未满足。请检查客机命令环境。" :
-        "启动条件未确认。请展开这项状态，对照预期修复后重新检查。"}</p>
+        "启动条件未确认。请查看这项状态的明细，对照预期修复后重新检查。"}</p>
       {tunnel && canRepair && <Confirm title="恢复反向隧道" trigger="恢复连接" action="确认恢复"
         disabled={busy} onConfirm={()=>state.startVmOperation("vm_start")}>
         将重新建立反向隧道。如果 VM 已停止，也会启动 VM。完成后会刷新本地状态。
@@ -143,20 +155,33 @@ function Inspection({state}) {
   </div>;
   const tone = job.stale ? "history" : job.tone;
   const Icon = tone==="pass" ? CircleCheck : tone==="fail" ? CircleAlert : CircleHelp;
+  const outcome = job.tone==="fail" ? "未通过" : job.cancelled ? "已中止" :
+    job.tone==="pass" ? "通过" : "未确认";
   const report = {...state, lastSample:job.exit, firefoxAudit:job.audit, busy:"", opRunning:job.stale};
-  return <details className="vm-result">
-    <summary>
+  return <DetailDialog title="全面检查详情" trigger={
+    <button className="vm-result">
       <Icon data-tone={tone}/><strong>最近一次全面检查</strong><Clock value={job.at}/>
       <span role="status" data-tone={tone}>{job.stale && "历史结果 · "}{job.note}</span>
       <span>检查详情<ChevronRight/></span>
-    </summary>
-    <div className="vm-history">
-      {phases.map((name,i)=><p key={name}><b>{name}</b>{job.results[i] || (i===job.stage ? job.note : "未执行")}</p>)}
+    </button>}>
+    <div className="vm-history" data-tone={tone}>
+      <div className="vm-verdict">
+        <Icon aria-hidden="true"/>
+        <strong>{job.stale ? "历史结果 · 请重新检查" : outcome==="未确认" ? "结果未确认" : "检查"+outcome}</strong>
+        <time dateTime={job.at}>{time(job.at)}</time>
+      </div>
+      <p>{job.note}</p>
+      <ol>{phases.map((name,i)=><li key={name}>
+        <b>{name}</b>
+        <span data-tone={i===job.stage ? tone : i===0 && job.results[0] && !job.ready ? "unknown" : undefined}>
+          {job.results[i] || (i===job.stage ? outcome : "未执行")}
+        </span>
+      </li>)}</ol>
       {job.ready && <small>启动核验于 {time(job.ready)} · 有效期最多 3 分钟，启动时会重新核验。</small>}
-      {job.exit && <details><summary>本次出口明细</summary><ExitReport state={report}/></details>}
-      {job.audit && <details><summary>Firefox 检测明细</summary><FirefoxReport state={report}/></details>}
     </div>
-  </details>;
+    {job.exit && <section className="vm-report"><h3>本次出口明细</h3><ExitReport state={report}/></section>}
+    {job.audit && <section className="vm-report vm-firefox"><h3>Firefox 检测明细</h3><FirefoxReport state={report}/></section>}
+  </DetailDialog>;
 }
 
 export default function VMHome({env, initial, state, refresh, busy, setLaunching, change, refreshInstances}) {
@@ -202,7 +227,7 @@ export default function VMHome({env, initial, state, refresh, busy, setLaunching
         {state.local?.checked_at && <small><Clock value={state.local.checked_at}/> {state.localError ? "上次采集" : "本地采集"}</small>}
         {job?.running ? <button className="quiet" disabled={job.cancelled} onClick={state.cancelInspection}>
           {job.cancelled ? "正在中止…" : "中止后续检查"}</button> :
-          !incomplete && <Confirm title="全面检查" trigger={<><Activity/>全面检查</>} action="开始检查"
+          !incomplete && <Confirm title="全面检查" footerClassName="vm-confirm-actions" trigger={<><Activity/>全面检查</>} action="开始检查"
             disabled={disabled} onConfirm={state.inspect}>
             {simulation ? "依次模拟启动条件、出口和 Firefox 隔离检查，每步约 1.5 秒。不会联网或打开真实浏览器。" :
               "先核验启动条件和隔离，再联网核对出口。匹配后使用客机 Firefox 检查 WebRTC，必要时临时启动并关闭浏览器。IPinfo、备用检测服务和 Google STUN 可见连接来源。实例保留最近一次出口样本，已启用的信誉检查也会联网。中止只会停止后续检查。"}

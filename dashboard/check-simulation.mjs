@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {mock} from "node:test";
 import {demoEnv as env, firstExample, landingExample} from "./simulation.js";
 import {deploymentRequest, vmAction} from "./request.ts";
+import {vmProgress} from "./vmProgress.ts";
 
 globalThis.document = {
   querySelector(selector) {
@@ -36,6 +37,27 @@ assert.deepEqual(await api.instances(),[]);
 const clients=(await call("clients")).clients;
 assert.deepEqual(clients.map(c=>c.value),["party","flclash"]);
 const [verge]=(await call("catalog")).subscriptions;
+
+const ledger = {state:"running",steps:[
+  {id:"catalog",state:"complete"}, {id:"preview",state:"skipped"},
+  {id:"apps",state:"running",message:"第一行\n正在安装\n"}, {id:"verify",state:"pending"}
+]};
+const reading = vmProgress(ledger,false);
+assert.equal(reading.detail,"正在安装");
+assert.equal(reading.count,2);
+assert.equal(reading.current,2);
+assert.equal(reading.playing,true);
+assert.deepEqual(vmProgress(ledger,true),{...reading,playing:false});
+assert.equal(vmProgress({...ledger,record_error:true},false).playing,false);
+assert.equal(vmProgress({...ledger,steps:ledger.steps.slice(0,2)},false),null);
+for (const state of ["failed","action_required"]) {
+  assert.equal(vmProgress({...ledger,state},false),null);
+  const stopped=vmProgress({state,steps:[{id:"apps",state,message:"停止原因"}]},false);
+  assert.equal(stopped.playing,false);
+  assert.equal(stopped.stopped,true);
+  assert.equal(stopped.current,2);
+}
+
 async function setup(source,rebind=false) {
   const fields=new FormData();
   fields.set("env",env);
@@ -62,10 +84,16 @@ async function deploy(source,rebind=false) {
   for (let t=0;t<20000;t+=1000) {
     const status=await call("status",{env});
     assert.equal(status.state,"running");
+    const progress=vmProgress(status,false);
+    assert.equal(progress.current,[0,0,0,0,1,1,1,2,3][progress.count]);
+    assert.equal(progress.playing,true);
     seen.add(status.steps.find(s=>s.state==="running").id);
     await tick(1000);
   }
   assert.deepEqual([...seen],["catalog","preview","first_hop","prepare","create","network","egress","apps","verify"]);
+  const complete=vmProgress(await call("status",{env}),false);
+  assert.equal(complete.playing,false);
+  assert.equal(complete.count,9);
   const [vm]=await api.instances();
   assert.equal(vm.env,env);
   assert.equal(vm.state,"complete");
@@ -87,7 +115,12 @@ for (const [scenario,tone] of [["","pass"],["tunnel","unknown"],["exit","fail"],
   await checking;
   const result=panel.getSnapshot().inspection;
   assert.equal(result.tone,tone,result.note);
-  if (scenario==="exit") assert.ok(result.exit.status==="fail" && !result.audit);
+  if (scenario==="exit") {
+    assert.ok(result.exit.status==="fail" && !result.audit);
+    assert.equal(result.stage,1);
+    assert.equal(result.ready,undefined);
+    assert.deepEqual(result.results,["启动核验已失效"]);
+  }
   if (scenario==="firefox") {
     assert.equal(result.audit.webrtc.state,"fail");
     await tick(5000);
