@@ -1,0 +1,50 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 310" width="1120" height="310" role="img" aria-labelledby="title desc">
+  <title id="title">ASVM · Agent Sandbox VM</title>
+  <desc id="desc">一台 Apple Silicon Mac 上的两层运行环境，青色终端悬浮在蓝色虚拟机上方。</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".28"><stop stop-color="#101b2b"/><stop offset=".65" stop-color="#142c44"/><stop offset="1" stop-color="#112139"/></linearGradient>
+    <radialGradient id="haze"><stop stop-color="#168cc0" stop-opacity=".42"/><stop offset="1" stop-color="#168cc0" stop-opacity="0"/></radialGradient>
+    <linearGradient id="glass" x2="1" y2=".7"><stop stop-color="#79fcdf"/><stop offset=".55" stop-color="#30b4c9"/><stop offset="1" stop-color="#196eb3"/></linearGradient>
+    <linearGradient id="edge"><stop stop-color="#277aa4"/><stop offset=".49" stop-color="#48c5dc"/><stop offset=".51" stop-color="#14669d"/><stop offset="1" stop-color="#113b6e"/></linearGradient>
+    <linearGradient id="base" x2=".85" y2="1"><stop stop-color="#3ea0ff"/><stop offset=".65" stop-color="#205898"/><stop offset="1" stop-color="#102e56"/></linearGradient>
+    <pattern id="grid" width="72" height="36" patternUnits="userSpaceOnUse"><path d="M0 18 36 0 72 18 36 36Z" fill="none" stroke="#97e0fc" stroke-opacity=".12"/></pattern>
+    <linearGradient id="fade"><stop stop-color="white" stop-opacity="0"/><stop offset=".6" stop-color="white"/></linearGradient>
+    <mask id="right"><rect x="370" width="750" height="310" fill="url(#fade)"/></mask>
+    <path id="tile" d="M-146 -7 -14 -73Q0 -80 14 -73L146 -7Q160 0 146 7L14 73Q0 80 -14 73L-146 7Q-160 0 -146 -7Z"/>
+    <path id="rim" d="M-153 0Q-153 4 -146 7L-14 73Q0 80 14 73L146 7Q153 4 153 0V15Q153 19 146 22L14 88Q0 95 -14 88L-146 22Q-153 19 -153 15Z"/>
+    <clipPath id="frame"><rect width="1120" height="310" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1120" height="310" fill="url(#bg)"/>
+    <ellipse cx="841" cy="167" rx="334" ry="234" fill="url(#haze)"/>
+    <rect width="1120" height="310" fill="url(#grid)" mask="url(#right)"/>
+    <g fill="none" stroke-width="2" stroke-linecap="round">
+      <path d="M472 310 662 215V169L778 111M934 122 1040 69 1040 4" stroke="#5be7d2" opacity=".62"/>
+      <path d="M570 0 720 75V126M942 202 1026 244 1126 194" stroke="#75b6ff" opacity=".76"/>
+      <path d="M545 158 841 10 1107 143 811 291Z" stroke="#b4ecff" opacity=".35" stroke-dasharray="2 8"/>
+    </g>
+    <g fill="#92ffeb"><circle cx="662" cy="215" r="5"/><circle cx="1040" cy="69" r="5"/></g>
+    <g fill="#82bfff"><circle cx="720" cy="75" r="5"/><circle cx="1026" cy="244" r="5"/></g>
+    <g transform="translate(842 193)">
+      <use xlink:href="#tile" y="26" fill="#061830" opacity=".65"/>
+      <use xlink:href="#rim" fill="#113462" stroke="#4488d7"/>
+      <use xlink:href="#tile" fill="url(#base)" stroke="#85c7ff" stroke-width="2"/>
+      <use xlink:href="#tile" transform="scale(.84)" fill="none" stroke="#70b5ff"/>
+      <g fill="#a3cfff"><circle cx="-123" cy="26" r="2.5"/><circle cx="-114" cy="30.5" r="2.5"/><circle cx="-105" cy="35" r="2.5"/></g>
+      <path d="M-153 0V-91M153 0V-91M0 76V-15" stroke="#aff3ff" stroke-dasharray="3 5" opacity=".6"/>
+      <use xlink:href="#tile" y="-39" fill="#5bc7fe" fill-opacity=".2" stroke="#90e6ff" stroke-width="1.5"/>
+    </g>
+    <g transform="translate(842 102)">
+      <use xlink:href="#rim" fill="url(#edge)" stroke="#7ee7f5"/>
+      <use xlink:href="#tile" fill="url(#glass)" stroke="#c6fff9" stroke-width="2"/>
+      <use xlink:href="#tile" transform="scale(.88)" fill="#102e49" stroke="#82f3ed" stroke-width="1.5"/>
+      <g transform="matrix(1 .5 -1 .5 0 0)" stroke="#9dfde9" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M-32 -23 -9 0 -32 23M6 23H38"/></g>
+      <path d="M91 39 131 19" stroke="#a0fff1" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <g font-family="-apple-system,BlinkMacSystemFont,Arial,sans-serif">
+      <g fill="#74e2d7"><rect x="61" y="61" width="23" height="3" rx="1.5"/><text x="98" y="68" font-size="16" letter-spacing="4" font-weight="600">AGENT SANDBOX VM</text></g>
+      <text x="54" y="191" font-size="126" font-weight="750" letter-spacing="-6" fill="#f4faff">ASVM</text>
+      <text x="62" y="246" fill="#d1e6f8" font-size="25" font-weight="500" letter-spacing=".5">Claude Code on Apple Silicon</text>
+    </g>
+  </g>
+</svg>

@@ -102,7 +102,7 @@ flowchart TD
 
 ## 当前实现依据
 
-VM 的部署与冷恢复、宿主安装范围和客机首启顺序可从现有实现核对。[项目说明](../../README.md#已有-vm-更新与重建) · [部署脚本](../../bin/deploy.sh) · [Lima 模板](../../templates/lima/sandbox.yaml.tmpl) · [客机模板说明](../../templates/guest/README.md)
+VM 的部署与冷恢复、宿主安装范围和客机首启顺序可从现有实现核对。[旧版实例维护](../legacy.md#已有-vm-更新与重建) · [部署脚本](../../bin/deploy.sh) · [Lima 模板](../../templates/lima/sandbox.yaml.tmpl) · [客机模板说明](../../templates/guest/README.md)
 
 本机能力参考了相邻 Claude-env-kit 工作区的 `bin/claude-env` 和 `lib/`，包括尚未提交的 Chrome 启动器兼容调整。独立的本机入口位于 [setup](../../setup)，安装、运行和隔离回归位于 [native](../../native/)。私有配置、Chrome 用户数据及 Clash 实例文件均留在原处。
 

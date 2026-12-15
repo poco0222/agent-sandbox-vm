@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 482" width="1040" height="482" role="img" aria-labelledby="title desc">
+  <title id="title">一个本机控制台，两种运行环境</title>
+  <desc id="desc">asvm 打开本地控制台。主机在 macOS 上运行 Claude Code 和专用 Chrome，沿用当前用户权限。虚拟机通过 Lima 运行 Ubuntu、Claude Code 和 Firefox，默认不挂载 Mac 目录。</desc>
+  <defs>
+    <linearGradient id="nav" x2="1" y2=".6"><stop stop-color="#1d3852"/><stop offset="1" stop-color="#122338"/></linearGradient>
+    <linearGradient id="host" x2="0" y2="1"><stop stop-color="#e1f7f3"/><stop offset="1" stop-color="#f4fcfa"/></linearGradient>
+    <linearGradient id="vm" x2="0" y2="1"><stop stop-color="#e1edff"/><stop offset="1" stop-color="#f5f9ff"/></linearGradient>
+  </defs>
+  <rect width="1040" height="482" rx="22" fill="#f2f5f9"/>
+  <g font-family="-apple-system,BlinkMacSystemFont,Arial,'PingFang SC','Microsoft YaHei',sans-serif">
+    <rect x="318" y="28" width="404" height="78" rx="18" fill="url(#nav)"/>
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="3">
+      <path d="M360 56 371 67 360 78M379 78H394" stroke="#89f4df"/>
+      <path d="M520 106V135H266V171" stroke="#218876"/>
+      <path d="M520 106V135H774V171" stroke="#4474bb"/>
+    </g>
+    <circle cx="520" cy="135" r="6" fill="#253f59"/>
+    <text x="423" y="77" font-size="29" font-weight="600" fill="#f8fbff">asvm · 本机控制台</text>
+    <g id="mac">
+      <rect x="28" y="171" width="476" height="283" rx="18" fill="url(#host)" stroke="#9ed8cd"/>
+      <rect x="56" y="202" width="56" height="56" rx="16" fill="#117966"/>
+      <path d="M68 218H100V239H68ZM84 239V245M76 245H92" stroke="#fff" fill="none" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+      <text x="131" y="240" fill="#0e534a" font-size="30" font-weight="650">主机环境</text>
+      <text x="474" y="238" text-anchor="end" fill="#196859" font-size="22">macOS</text>
+      <path d="M56 282H476" stroke="#b0dcd4"/>
+      <g fill="#193d3c" font-size="24"><text x="58" y="327" font-weight="600">Claude Code + 专用 Chrome</text><text x="58" y="374">独立账号目录和浏览器资料</text><text x="58" y="419">沿用 Mac 当前用户的文件权限</text></g>
+    </g>
+    <g id="vm">
+      <rect x="536" y="171" width="476" height="283" rx="18" fill="url(#vm)" stroke="#acc9ef"/>
+      <rect x="564" y="202" width="56" height="56" rx="16" fill="#3469ad"/>
+      <path d="M592 212 608 221V239L592 248 576 239V221ZM576 221 592 230 608 221M592 230V248" stroke="#fff" fill="none" stroke-linejoin="round" stroke-width="2.5"/>
+      <text x="639" y="240" fill="#224c81" font-size="30" font-weight="650">虚拟机</text>
+      <text x="982" y="238" text-anchor="end" fill="#345f94" font-size="22">Lima / Ubuntu</text>
+      <path d="M564 282H984" stroke="#bdd4f1"/>
+      <g fill="#1d3854" font-size="24"><text x="566" y="327" font-weight="600">Claude Code + Firefox</text><text x="566" y="374">每台 VM 有自己的系统和磁盘</text><text x="566" y="419">默认不挂载 Mac 目录</text></g>
+    </g>
+  </g>
+</svg>

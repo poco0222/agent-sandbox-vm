@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 470" width="420" height="470" role="img" aria-labelledby="title">
+  <title id="title">ASVM 在同一台 Mac 上管理主机环境和虚拟机</title>
+  <rect width="420" height="470" rx="18" fill="#f2f5f9"/>
+  <g font-family="-apple-system,BlinkMacSystemFont,Arial,'PingFang SC','Microsoft YaHei',sans-serif">
+    <rect x="16" y="16" width="388" height="60" rx="12" fill="#142c44"/>
+    <path d="M38 37 47 46 38 55M54 55H66" fill="none" stroke="#89f4df" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <text x="84" y="53" font-size="21" font-weight="600" fill="#f4faff">asvm · 本机控制台</text>
+    <path d="M31 76V365H57M31 182H57" stroke="#7d94ab" stroke-width="2" fill="none"/>
+    <circle cx="31" cy="182" r="4" fill="#117966"/><circle cx="31" cy="365" r="4" fill="#3469ad"/>
+    <rect x="51" y="98" width="353" height="167" rx="14" fill="#e1f7f3" stroke="#9ed8cd"/>
+    <g fill="#0e534a">
+      <text x="70" y="134" font-size="22" font-weight="650">主机环境</text><text x="384" y="133" font-size="17" text-anchor="end">macOS</text>
+      <path d="M70 149H384" stroke="#abd8cf"/>
+      <g font-size="17"><text x="70" y="179" font-weight="600">Claude Code + 专用 Chrome</text><text x="70" y="210">独立账号目录和浏览器资料</text><text x="70" y="240">沿用 Mac 当前用户的文件权限</text></g>
+    </g>
+    <rect x="51" y="285" width="353" height="168" rx="14" fill="#e1edff" stroke="#acc9ef"/>
+    <g fill="#224c81">
+      <text x="70" y="321" font-size="22" font-weight="650">虚拟机</text><text x="384" y="320" font-size="17" text-anchor="end">Lima / Ubuntu</text>
+      <path d="M70 336H384" stroke="#b7cfef"/>
+      <g font-size="17"><text x="70" y="366" font-weight="600">Claude Code + Firefox</text><text x="70" y="397">每台 VM 有自己的系统和磁盘</text><text x="70" y="427">默认不挂载 Mac 目录</text></g>
+    </g>
+  </g>
+</svg>
