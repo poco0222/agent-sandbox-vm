@@ -86,9 +86,15 @@ def inventory(flags):
     home = Path.home().resolve()
     items = []
     for name in local.deps.DOWNLOADS:
-        present = local.deps.installed(name)
-        items.append(row(name, 'found' if present else 'missing',
-                         '已找到可执行文件，未启动或验证账号。' if present else '可在主机隔离向导中准备应用。'))
+        if name == local.deps.CLI:
+            cli = local.deps.resolve_cli()
+            detail = hosts.cli_source(cli) if cli else local.deps.cli_conflict() or (
+                f'可在主机部署中确认安装官方 Claude Code {local.deps.CLI_VERSION}。原装 NY 不受管。')
+            items.append(row(name, 'found' if cli else 'missing', detail))
+        else:
+            present = local.deps.installed(name)
+            items.append(row(name, 'found' if present else 'missing',
+                             '已找到可执行文件，未启动或验证账号。' if present else '可在主机隔离向导中准备应用。'))
     for title, names, detail in (
         ('历史 Claude Code 配置', ['.claude', '.claude.json'], '旧账号或设置可能仍有效。建议保留，使用新入口。'),
         ('Claude Desktop', ['Applications/Claude.app', 'Library/Application Support/Claude', 'Library/Caches/com.anthropic.claudefordesktop'],

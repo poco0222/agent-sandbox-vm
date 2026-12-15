@@ -2,15 +2,18 @@
 
 import http.client
 import importlib.util
-from ipaddress import ip_address, ip_network
-import json
-import os
+from ipaddress import IPv4Address, ip_address, ip_network
 from pathlib import Path
 import re
 import socket
-import stat
+import ssl
+import threading
 import subprocess
 import time
+
+from native import runtime
+from native.runtime import (DEFAULT_CONTROLLER, GETCONF, PROXY_TYPES, api_get, controller_headers,
+                            controller_path, runtime_checks, selected_chain)
 
 from . import ActionRequired
 from .network_catalog import LocalFiles, document
@@ -21,55 +24,8 @@ _spec = importlib.util.spec_from_file_location("status_panel", Path(__file__).re
 panel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(panel)
 
-API_LIMIT = 8 * 1024 * 1024
 DOMAIN_RULES = {'DOMAIN', 'DOMAINSUFFIX', 'DOMAINKEYWORD', 'DOMAINREGEX', 'DOMAINWILDCARD', 'GEOSITE'}
-PROXY_TYPES = {'ss': 'shadowsocks', 'ssr': 'shadowsocksr', 'http': 'http', 'socks5': 'socks5'}
 VERIFY_SECONDS = 7
-DEFAULT_CONTROLLER = f'/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock'
-GETCONF = '/usr/bin/getconf'
-
-
-def service_placeholder(path):
-    # Verge service mode leaves only this exact macOS per-user placeholder absent. Ignore TMPDIR.
-    if path.name != 'verge-mihomo.sock':
-        return False
-    temp = Path(subprocess.check_output([GETCONF, 'DARWIN_USER_TEMP_DIR'], text=True, timeout=2,
-                                       stderr=subprocess.DEVNULL, env={'PATH': '/usr/bin:/bin'}).strip())
-    if not temp.is_absolute() or path.parent not in (temp, temp.resolve()):
-        return False
-    info = temp.lstat()
-    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
-
-
-def controller_socket(path):
-    info = path.lstat()
-    if not stat.S_ISSOCK(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_nlink != 1:
-        raise OSError
-    for parent in path.parents:
-        entry = parent.lstat()
-        # macOS has root-owned aliases such as /var and /tmp.
-        if entry.st_uid not in (0, os.getuid()) or (stat.S_ISLNK(entry.st_mode) and entry.st_uid != 0):
-            raise OSError
-    return info
-
-
-class UnixHTTP(http.client.HTTPConnection):
-    def __init__(self, path, timeout):
-        super().__init__('localhost', timeout=timeout)
-        self.path = path
-
-    def connect(self):
-        connection = socket.socket(socket.AF_UNIX)
-        try:
-            connection.settimeout(self.timeout)
-            before = controller_socket(self.path)
-            connection.connect(os.fspath(self.path))
-            if not os.path.samestat(before, self.path.lstat()):
-                raise OSError
-        except OSError:
-            connection.close()
-            raise
-        self.sock = connection
 
 
 def controller_endpoint(root, proxy, route=None):
@@ -85,40 +41,15 @@ def controller_endpoint(root, proxy, route=None):
             raise ActionRequired('Clash 专用监听或双跳配置发生变化，请重新加载当前订阅。')
     configured = config.get('external-controller-unix', DEFAULT_CONTROLLER)
     secret = config.get('secret') or ''
-    if not isinstance(secret, str) or len(secret) > 4096 or not secret.isascii() or (secret and not secret.isprintable()):
-        raise ActionRequired('Clash 控制器认证配置无效，请检查客户端。')
     try:
-        if not isinstance(configured, str) or re.search(r'[\x00-\x1f\x7f]', configured):
-            raise ValueError
-        path = Path(configured)
-        if not path.is_absolute() or '..' in path.parts:
-            raise ValueError
-        try:
-            controller_socket(path)
-        except FileNotFoundError:
-            if configured == DEFAULT_CONTROLLER or not service_placeholder(path):
-                raise
-            path = Path(DEFAULT_CONTROLLER)
-            controller_socket(path)
+        headers = controller_headers(secret)
+    except ValueError:
+        raise ActionRequired('Clash 控制器认证配置无效，请检查客户端。') from None
+    try:
+        path = controller_path(configured, DEFAULT_CONTROLLER, GETCONF)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         raise ActionRequired('无法确认 Clash 本机控制接口，请检查当前配置和控制器状态。') from None
-    return path, {'Authorization': f'Bearer {secret}'} if secret else {}
-
-
-def api_get(path, headers, endpoint, timeout=2):
-    connection = UnixHTTP(path, timeout)
-    try:
-        connection.request('GET', endpoint, headers=headers)
-        response = connection.getresponse()
-        data = response.read(API_LIMIT + 1)
-        if response.status != 200 or len(data) > API_LIMIT:
-            raise ValueError
-        result = json.loads(data)
-        if not isinstance(result, dict):
-            raise ValueError
-        return result
-    finally:
-        connection.close()
+    return path, headers
 
 
 def precise_rule(rules, ip, proxy):
@@ -183,29 +114,169 @@ def dedicated_matches(record, rows, route):
             or record.get('chains') != [outbound['name'], listener['proxy']]):
         return False
     # Mihomo reports the underlying dialer as a separate Inner connection.
-    for row in rows:
-        meta = row['metadata']
-        if (meta.get('type') == 'Inner' and meta.get('destinationIP') == outbound['server']
-                and str(meta.get('destinationPort')) == str(outbound['port'])
-                and meta.get('network') == ('udp' if outbound['type'] in ('wireguard', 'hysteria2') else 'tcp')
-                and row.get('chains') == [outbound['dialer-proxy']]):
+    return any(dialer_matches(row, outbound, [outbound['dialer-proxy']]) for row in rows)
+
+
+def legacy_destination(meta, server):
+    if not isinstance(server, str) or not server.isascii():
+        return False
+    address = meta.get('destinationIP')
+    if address not in ('', None):
+        try:
+            ip_address(str(address))
+        except ValueError:
+            return False
+        if address == server:
             return True
-    return False
+    # Only a matching Inner host can attest a domain. Never resolve or substitute an IP locally.
+    name = server.removesuffix('.').lower()
+    host = meta.get('host')
+    return (isinstance(host, str) and host.isascii() and host.removesuffix('.').lower() == name
+            and len(name) <= 253 and re.search('[a-z]', name) is not None
+            and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', part) for part in name.split('.')))
 
 
-def verify_connection(root, port, target, target_port, chain, proxy, *, route=None):
+def dialer_matches(row, outbound, expected, *, legacy=False):
+    meta = row['metadata']
+    if (meta.get('type') != 'Inner' or row.get('chains') != expected
+            or str(meta.get('destinationPort')) != str(outbound['port'])):
+        return False
+    if legacy:
+        udp = outbound['type'].lower() in ('wireguard', 'hysteria2', 'hysteria', 'tuic')
+        return meta.get('network') == ('udp' if udp else 'tcp') and legacy_destination(meta, outbound['server'])
+    return (meta.get('destinationIP') == outbound['server']
+            and meta.get('network') == ('udp' if outbound['type'] in ('wireguard', 'hysteria2') else 'tcp'))
+
+
+IPV4_HOST = 'api.ipify.org'
+GROUP_TYPES = ('selector', 'urltest', 'fallback', 'loadbalance')
+
+
+def host_connection(rows, source, port, listener, chain, leaf, outbound, *, legacy=False):
+    # Correlate by the socket we still own, never by a matching hostname or public IP alone.
+    matches = []
+    for record in rows:
+        meta = record.get('metadata', {})
+        if (meta.get('network') == 'tcp' and meta.get('sourceIP') == meta.get('inboundIP') == '127.0.0.1'
+                and str(meta.get('sourcePort')) == str(source) and str(meta.get('inboundPort')) == str(port)):
+            matches.append(record)
+    if len(matches) != 1:
+        return 'unknown'
+    record, = matches
+    meta = record['metadata']
+    checks = [(meta.get('type'), 'HTTPS'), (meta.get('host'), IPV4_HOST),
+              (str(meta.get('destinationPort') or ''), '443'),
+              (meta.get('specialProxy'), listener['proxy']), (record.get('chains'), chain[:leaf + 1][::-1])]
+    if listener.get('name'):
+        checks.append((meta.get('inboundName'), listener['name']))
+    if any(value and value != wanted for value, wanted in checks):
+        return 'fail'
+    if not listener.get('name') or any(not value for value, _ in checks):
+        return 'unknown'
+    # Inner records corroborate the selected dialer but have no parent connection ID.
+    if leaf + 1 < len(chain):
+        if not outbound or outbound.get('dialer-proxy') != chain[leaf + 1]:
+            return 'unknown'
+        if not any(dialer_matches(row, outbound, chain[leaf + 1:][::-1], legacy=legacy) for row in rows):
+            return 'unknown'
+    return 'pass'
+
+
+def read_ipv4(tls):
+    tls.sendall(b'GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n')
+    with http.client.HTTPResponse(tls) as response:
+        response.begin()
+        if response.status != 200:
+            raise ValueError
+        data = response.read(129)
+        if len(data) > 128 or response.length:
+            raise ValueError
+        return IPv4Address(data.decode('ascii').strip())
+
+
+def host_ipv4(home, port, group, pid, expected, *, external=None):
+    """Hold one verified TLS stream open across correlation and measurement."""
+    path, warning = 'unknown', False
+    try:
+        keys = {}
+        if external:
+            *_, route, configured, secret, dialers, listener = runtime.read_listener(
+                home, port, '/usr/bin/ruby', group, keys, external=external)
+        else:
+            *_, route, configured, secret, dialers, listener = runtime.read_listener(home, port, '/usr/bin/ruby', group)
+        endpoint = controller_path(configured)
+        headers = controller_headers(secret if secret is not None else '')
+        proxies = api_get(endpoint, headers, '/proxies', pid=pid)['proxies']
+        selected = selected_chain(proxies, group, route, dialers, keys[None] if external else None)
+        if not selected:
+            return 'fail', None, False
+        chain = [name for name, _ in selected]
+        leaf = next(i for i, (_, (kind, _)) in enumerate(selected) if kind not in GROUP_TYPES)
+        wireguard = selected[leaf][1][0] == 'wireguard'
+        outbound = route[1] if route else {}
+        if not route and (wireguard or leaf + 1 < len(chain)):
+            try:
+                config = document(LocalFiles(home / runtime.CLASH_DIR).read(Path('clash-verge.yaml')))
+                nodes = [node for node in config.get('proxies', []) if node.get('name') == chain[leaf]]
+                if len(nodes) == 1:
+                    outbound = nodes[0]
+            except runtime.NETWORK_ERRORS:
+                pass  # Missing legacy details cannot attest a dialer or remote DNS.
+        resolvers = outbound.get('dns')
+        warning = wireguard and not (outbound.get('remote-dns-resolve') is True and isinstance(resolvers, list)
+                                     and resolvers and all(isinstance(v, str) and v.strip() for v in resolvers))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile='/etc/ssl/cert.pem')
+        if runtime.listener_owner(home, port)[0] != pid:
+            return 'fail', None, warning
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw, raw.dup() as guard:
+            raw.settimeout(4)
+            raw.connect(('127.0.0.1', port))
+            source = raw.getsockname()[1]
+            def expire():
+                try:
+                    guard.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            timer = threading.Timer(10, expire)
+            timer.start()
+            try:
+                raw.sendall(b'CONNECT api.ipify.org:443 HTTP/1.1\r\nHost: api.ipify.org:443\r\n\r\n')
+                if not read_connect_header(raw):
+                    return path, None, warning
+                with context.wrap_socket(raw, server_hostname=IPV4_HOST) as tls:
+                    rows = api_get(endpoint, headers, '/connections', pid=pid)['connections']
+                    path = host_connection(rows or [], source, port, listener, chain, leaf, outbound, legacy=route is None)
+                    if path == 'fail':
+                        return path, None, warning
+                    measured = read_ipv4(tls)
+                    return path, measured if expected is None else measured == expected, warning
+            finally:
+                timer.cancel()
+    except runtime.ListenerConflict:
+        return 'fail', None, warning
+    except runtime.NETWORK_ERRORS + (runtime.SetupError,):
+        return path, None, warning
+
+
+def verify_connection(root, port, target, target_port, chain, proxy, *, route=None, host_pid=None):
     endpoint, headers = controller_endpoint(root, proxy, route)
     route_error = 'Clash 生效的监听或首跳规则与预览不符，请重新加载当前订阅并保持规则模式。'
     try:
-        config = api_get(endpoint, headers, '/configs')
-        rules = api_get(endpoint, headers, '/rules')['rules']
-        proxies = api_get(endpoint, headers, '/proxies')['proxies']
-        if config.get('mode') != 'rule' or not active_chain(proxies, chain, proxy['type']):
+        config = api_get(endpoint, headers, '/configs', pid=host_pid)
+        rules = api_get(endpoint, headers, '/rules', pid=host_pid)['rules']
+        proxies = api_get(endpoint, headers, '/proxies', pid=host_pid)['proxies']
+        if host_pid is not None:
+            if not route or not all(runtime_checks(config, port).values()):
+                raise ActionRequired(route_error)
+            if not selected_chain(proxies, route['proxy-groups']['name'], [proxy, route['proxies']]):
+                raise ActionRequired('专用代理组或中转已变化，请重新检查当前选择。')
+        elif config.get('mode') != 'rule' or not active_chain(proxies, chain, proxy['type']):
             raise ActionRequired(route_error)
         if route:
             outbound = route['proxies']
             group = route['proxy-groups']['name']
-            if not active_chain(proxies, [group, outbound['name']], outbound['type']):
+            if host_pid is None and not active_chain(proxies, [group, outbound['name']], outbound['type']):
                 raise ActionRequired(route_error)
         elif port not in (config.get('mixed-port'), config.get('port')):
             raise ActionRequired(route_error)
@@ -228,7 +299,7 @@ def verify_connection(root, port, target, target_port, chain, proxy, *, route=No
                 raise ActionRequired('Clash 的本机 HTTP 监听未接受探测，请检查监听和本机代理认证。')
             deadline = time.monotonic() + VERIFY_SECONDS
             while (remaining := deadline - time.monotonic()) > 0:
-                rows = api_get(endpoint, headers, '/connections', timeout=min(remaining, 2))['connections']
+                rows = api_get(endpoint, headers, '/connections', timeout=min(remaining, 2), pid=host_pid)['connections']
                 if rows is None:
                     rows = []
                 if not isinstance(rows, list):

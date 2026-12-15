@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -258,6 +259,139 @@ class WebTests(ConsoleTestCase):
         self.assertEqual(conn.getresponse().status, 403)
         self.assertEqual(self.engine.calls, [])
 
+    def test_rebind_early_failure_keeps_installed_vm_and_retry_after_switch(self):
+        env = "review-test"
+        self.deploy(env)
+        self.engine.records[env] = dict(state="complete", steps=[], deployed=True)
+        req = dict(request_body(), create=False, rebind=True)
+        self.engine.release.set()
+        for failure in ("drift", "exception"):
+            with self.subTest(failure=failure):
+                ticket = self.server.prepare(req)["ticket"]
+                if failure == "drift":
+                    self.engine.fingerprint = "b"*64
+                with patch.object(self.engine, "run", wraps=self.engine.run,
+                                  side_effect=SetupError("请重新预览。") if failure == "exception" else None):
+                    self.post("run", dict(ticket=ticket, maintenance=True), expected=202)
+                    self.server.thread.join(2)
+                other = self.post("preview", dict(request_body(), env="other"))
+                self.post("run", dict(ticket=other["ticket"], maintenance=True), expected=202)
+                self.server.thread.join(2)
+                status = self.post("status", {"env":env})
+                self.assertIn(status["state"], ("action_required", "failed"))
+                self.assertTrue(status["deployed"])
+                self.assertIn("重新预览", status["rebind_error"])
+                item = next(v for v in self.post("instances")["instances"] if v["env"] == env)
+                self.assertEqual(item["state"], "complete")
+                self.assertEqual(item["rebind_error"], status["rebind_error"])
+                self.post("panel/status", {"env":env})
+                ordinary = self.server.prepare(dict(req, rebind=False))["ticket"]
+                self.post("run", dict(ticket=ordinary, maintenance=True), expected=409)
+                retry = self.server.prepare(req)["ticket"]
+                self.post("run", dict(ticket=retry, maintenance=True), expected=202)
+                self.server.thread.join(2)
+                done = self.post("status", {"env":env})
+                self.assertEqual(done["state"], "complete")
+                self.assertNotIn("rebind_error", done)
+
+    def test_run_after_ticket_refuses_other_vm_operation_then_releases(self):
+        self.deploy("other")
+        self.post("panel/status", {"env":"other"})
+        controller = next(iter(self.server.panels.values()))
+        ticket = self.post("preview", request_body())["ticket"]
+        payload = dict(ticket=ticket, maintenance=True)
+        with patch.object(controller, "running", return_value=True):
+            self.post("run", payload, expected=409)
+        self.assertFalse(self.engine.entered.is_set())
+        self.post("run", payload, expected=202)
+        self.assertTrue(self.engine.entered.wait(2))
+        self.post("panel/status", {"env":"other"})
+        self.post("ready", {"env":"other"}, expected=409)
+        self.post("run", payload, expected=202)
+        self.engine.release.set()
+        self.server.thread.join(2)
+        self.post("ready", {"env":"other"})
+
+    def test_run_after_ticket_refuses_other_vm_check_and_allows_passive_view(self):
+        self.deploy("other")
+        ticket = self.post("preview", request_body())["ticket"]
+        payload = dict(ticket=ticket, maintenance=True)
+        for path, expected in (("ready", 409), ("panel/status", 202)):
+            entered, release = threading.Event(), threading.Event()
+            def wait_for_run(*args, **kwargs):
+                entered.set()
+                release.wait(3)
+                return {"readiness":"unverified"} if path == "ready" else (200, {"checks":{}})
+            if path == "ready":
+                blocked = patch.object(self.server, "ready", side_effect=wait_for_run)
+            else:
+                blocked = patch.object(next(iter(self.server.panels.values())), "dispatch", side_effect=wait_for_run)
+            with blocked, ThreadPoolExecutor(max_workers=1) as pool:
+                response = pool.submit(self.post, path, {"env":"other"})
+                try:
+                    self.assertTrue(entered.wait(2))
+                    self.post("run", payload, expected=expected)
+                finally:
+                    release.set()
+                response.result()
+        self.engine.release.set()
+        self.server.thread.join(2)
+
+    def test_run_after_ticket_detects_residual_directory_and_ledger_as_conflict(self):
+        req = dict(request_body(), create=True)
+        with patch.object(web.guest, "profiles", return_value=self.home / "envs"):
+            for path in (self.home / "envs" / req["env"], self.root / "vm-setup" / req["env"]):
+                ticket = self.server.prepare(req)["ticket"]
+                path.mkdir(mode=0o700, parents=True)
+                path.parent.chmod(0o700)
+                (path / "residual").write_text("unchanged")
+                self.post("run", dict(ticket=ticket, maintenance=True), expected=409)
+                self.assertEqual((path / "residual").read_text(), "unchanged")
+                (path / "residual").unlink()
+                path.rmdir()
+        self.assertFalse(self.engine.entered.is_set())
+
+    def test_early_failure_survives_other_environment(self):
+        req = request_body()
+        preview = self.post("preview", req)
+        self.engine.fingerprint = "b"*64
+        self.post("run", {"ticket":preview["ticket"], "maintenance":True}, expected=202)
+        self.server.thread.join(2)
+        preview = self.post("preview", dict(req, env="second"))
+        self.engine.release.set()
+        self.post("run", {"ticket":preview["ticket"], "maintenance":True}, expected=202)
+        self.server.thread.join(2)
+        self.assertEqual(self.post("status", {"env":req["env"]})["state"], "action_required")
+        self.assertIn(req["env"], {v["env"] for v in self.post("instances")["instances"]})
+
+    def test_create_checks_before_measure_again_at_run_and_allows_early_retry(self):
+        body = {k: v for k, v in request_body().items() if k in ("env", "subscription", "node", "landing")}
+        body.update(mounts=[], create=True)
+        env = body["env"]
+        def measure(request):
+            return dict(request, egress_ip="198.51.100.3", timezone="Europe/Paris", source_digest="a"*64)
+        with patch.object(web.guest, "profiles", return_value=self.home / "envs"), \
+                patch.object(web.egress, "measure", side_effect=measure) as probe:
+            self.post("measure", dict(body, create="false"), expected=400)
+            self.post("measure", dict(body, rebind=True), expected=400)
+            self.post("measure", dict(body, create=False), expected=409)
+            probe.assert_not_called()
+            ticket = self.post("prepare", body)["ticket"]
+            self.assertTrue(self.engine.calls[-1][1]["create"])
+            path = self.root / "vm-setup" / env
+            path.mkdir(parents=True, mode=0o700)
+            path.parent.chmod(0o700)
+            (path / "status.json").write_text("old")
+            self.post("run", {"ticket":ticket, "maintenance":True}, expected=409)
+            self.assertEqual((path / "status.json").read_text(), "old")
+            (path / "status.json").unlink()
+            path.rmdir()
+            self.server.job = {"env":env, "running":False, "ticket":"old", "error":"未完成"}
+            self.post("measure", body, expected=409)
+            self.post("prepare", dict(body, create=False))
+            self.assertFalse(self.engine.calls[-1][1]["create"])
+            self.assertEqual(probe.call_count, 2)
+
     def test_exit_measurement_is_read_only_and_prepare_rechecks_both_targets(self):
         body = {k: v for k, v in request_body().items() if k in ("env", "subscription", "node", "landing")}
         body["mounts"] = []
@@ -265,7 +399,8 @@ class WebTests(ConsoleTestCase):
         seen = {"egress_ip":"198.51.100.3", "timezone":"Europe/Paris"}
         def measure(request):
             return dict(request, **seen, meta=meta, source_digest="a" * 64)
-        with patch.object(web.egress, "measure", side_effect=measure) as probe, patch.object(web.local, "plan") as plan:
+        with patch.object(web.local, "dependencies", return_value=[]), \
+                patch.object(web.egress, "measure", side_effect=measure) as probe, patch.object(web.local, "plan") as plan:
             for prefix, payload in (("", body), ("local/", dict(body, resume=False))):
                 path = prefix + "measure"
                 self.post(path, dict(body, egress_ip="198.51.100.3"), expected=400)
@@ -298,7 +433,8 @@ class WebTests(ConsoleTestCase):
             self.assertEqual(data["egress_ip"], "198.51.100.3")
             self.assertNotIn(LANDING_VALUE, json.dumps(data))
             self.assertEqual(self.engine.calls[-1][1], measured)
-            with patch.object(web.local, "plan", return_value=(web.local.InstallOnly({"action":"publish"}), None)) as plan:
+            with patch.object(web.local, "dependencies", return_value=[]), \
+                    patch.object(web.local, "plan", return_value=(web.local.InstallOnly({"action":"publish"}), None)) as plan:
                 data = self.post("local/prepare", dict(body, resume=False))
                 self.assertEqual(plan.call_args.args[0]["route"], measured)
                 self.assertNotIn(LANDING_VALUE, json.dumps(data))
@@ -434,6 +570,47 @@ echo '{{"status":"pass","source":"{env}"}}'
         path.write_text("#!/bin/sh\nset -eu\n" + body)
         path.chmod(0o700)
 
+    def test_host_deployment_excludes_active_vm_controls_in_both_directions(self):
+        self.deploy("demo")
+        env = {"env": "demo"}
+        self.post("panel/status", env)
+        controller = next(iter(self.server.panels.values()))
+        plan = SimpleNamespace(public={"maintenance": True}, host=None)
+        run = {"ticket": self.server.issue("local", {}, plan), "maintenance": True}
+        entered, release = threading.Event(), threading.Event()
+
+        def hold(*args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {"readiness": "unverified"}
+
+        with patch.object(controller, "running", return_value=True):
+            self.post("local/run", run, expected=409)
+        with ThreadPoolExecutor(1) as pool, patch.object(self.server, "ready", side_effect=hold):
+            task = pool.submit(self.post, "ready", env)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.post("local/run", run, expected=409)
+            finally:
+                release.set()
+            task.result()
+        entered.clear()
+        release.clear()
+        with patch.object(web.local, "run", side_effect=hold) as deploy:
+            self.post("local/run", run, expected=202)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.post("local/run", run, expected=202)
+                for path in ("ready", "panel/vm/start", "panel/vm/stop", "panel/egress", "panel/firefox-audit"):
+                    self.assertEqual(self.post(path, env, expected=409)["error"], "host_deployment_in_progress")
+                for path in ("panel/summary", "panel/operation", "panel/status"):
+                    self.post(path, env)
+            finally:
+                release.set()
+                self.server.thread.join(2)
+            deploy.assert_called_once()
+        self.post("ready", env)
+
     def test_managed_old_controller_cannot_report_cli_ready(self):
         self.deploy("old", ready=True)
         with patch.object(web.maintenance, "managed", return_value=True):
@@ -464,6 +641,12 @@ echo '{{"status":"pass","source":"{env}"}}'
         self.server.job = dict(env="demo", running=True)
         for row in results():
             self.assertFalse(row.keys() & evidence.keys())
+
+    def test_other_vm_can_be_viewed_but_not_changed_during_deployment(self):
+        self.deploy("legacy", "custom folder")
+        self.server.job = dict(env="second", running=True)
+        self.post("panel/status", {"env":"legacy"})
+        self.post("panel/vm/start", {"env":"legacy"}, expected=409)
 
     def test_discover_and_control_legacy_without_wizard_or_pairing(self):
         old = self.deploy("legacy", "custom folder")

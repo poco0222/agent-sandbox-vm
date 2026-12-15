@@ -107,6 +107,49 @@ class GuestTests(unittest.TestCase):
         self.assertEqual(details["rules"], ["MATCH,asvm-landing"])
         self.assertEqual(details["dns"]["nameserver"], ["https://1.1.1.1/dns-query#asvm-landing"])
 
+    def test_two_new_guests_and_early_retry_have_independent_ownership(self):
+        self.fake_assets()
+        self.use(patch.object(guest, "_lima", return_value=b""))
+        cfg = request(create=True, _first_hop_sha256=BINDING)
+        first = guest.prepare(cfg, 7897)
+        saved = {path:path.read_bytes() for path in (first["marker"], first["source"], first["wrapper"])}
+        self.assertFalse(first["instance"].exists())
+        with self.assertRaisesRegex(GuestError, "同名"):
+            guest.preview(cfg, 7897)
+        self.assertEqual(guest.preview(dict(cfg, create=False), 7897)["ports"], first["ports"])
+        other = guest.prepare(dict(cfg, env="other"), 7897)
+        self.assertTrue(set(first["ports"].values()).isdisjoint(other["ports"].values()))
+        first["instance"].mkdir(mode=0o700)
+        with self.assertRaisesRegex(GuestError, "同名磁盘"):
+            guest.create(first)
+        for path, data in saved.items():
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_new_vm_preserves_incomplete_owner_and_legacy_ports(self):
+        plan = guest.preview(request(create=True), 7897)
+        ssh = plan["ports"]["SSH_LOCAL_PORT"]
+        directory = self.home / "DevTools/state/other-directory"
+        directory.mkdir(mode=0o700, parents=True)
+        config = directory / "env.sh"
+        config.write_text(f'ENV_NAME=legacy\nSTATE_DIR={directory}\nLIMA_BIN=/fake/bin/limactl\n'
+                          f'LIMA_HOME=/fake/lima\nLIMA_INSTANCE=legacy\nSSH_LOCAL_PORT={ssh}\n'
+                          'ORCA_PORT=23456\nBROWSER_VNC_PORT=23457\nHOST_PROXY_PORT=7897\n')
+        config.chmod(0o600)
+        (directory / "ctl.sh").touch(mode=0o700)
+        self.assertNotIn(ssh, guest.preview(request(create=True), 7897)["ports"].values())
+        for port in (ssh, 23456, 23457):
+            with self.assertRaises(GuestError):
+                guest.preview(request(create=True), port)
+        with self.assertRaisesRegex(GuestError, "同名"):
+            guest.preview(request(create=True, env="legacy"), 7897)
+        profile = self.root / "envs/demo-vm"
+        profile.mkdir(mode=0o700)
+        marker = profile / ".asvm-owner.json"
+        marker.write_text("{}")
+        with self.assertRaisesRegex(GuestError, "同名"):
+            guest.preview(request(create=True), 7897)
+        self.assertEqual(marker.read_text(), "{}")
+
     def test_ports_are_rechecked_under_the_allocation_lock(self):
         cache = self.fake_assets()
         plan = guest.preview(request(), 7897)
@@ -120,6 +163,23 @@ class GuestTests(unittest.TestCase):
         with self.assertRaisesRegex(ActionRequired, "重新预览"):
             guest.prepare(request(_first_hop_sha256=BINDING), 7897, expected_preview=plan)
         self.assertEqual(list((self.root / "envs").iterdir()), [])
+
+    def test_stopped_host_reference_reserves_vm_ports_even_when_socket_is_free(self):
+        from native import environments
+        plan = guest.preview(request(), 7897)
+        stolen = plan['ports']['SSH_LOCAL_PORT']
+        host = environments.managed(self.home, 'other')
+        host.state.mkdir(mode=0o700, parents=True)
+        claim = dict(name='other', port=stolen, external='2'*64, choice='1'*64, egress='203.0.113.1')
+        host.owner.write_text(json.dumps(claim))
+        host.owner.chmod(0o600)
+        self.assertNotIn(stolen, guest.preview(request(),7897)['ports'].values())
+        with self.assertRaisesRegex(GuestError, '首跳端口'):
+            guest.preview(request(),stolen)
+        del claim['external']
+        host.owner.write_text(json.dumps(claim))
+        with self.assertRaisesRegex(ActionRequired, '端口归属'):
+            guest.preview(request(),7897)
 
     def test_port_check_allows_immediate_reuse_after_close(self):
         with socket.socket() as listener:

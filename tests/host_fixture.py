@@ -31,7 +31,10 @@ if name == 'curl':
     print(os.environ.get('EXIT_IP', '203.0.113.8'))
     sys.exit(0)
 if name == 'lsregister':
-    assert len(args) == 2 and args[0] == '-f'
+    assert len(args) == 2 and args[0] in ('-f', '-u')
+    if args[0] == '-u':
+        assert pathlib.Path(args[1]).is_dir()
+        sys.exit(int(os.environ.get('UNREGISTER_FAIL', '0')))
     sys.exit(int(os.environ.get('REGISTER_FAIL', '0')))
 if name == 'open':
     if args[:2] == ['-n', '-g']:

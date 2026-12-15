@@ -536,8 +536,9 @@ esac""")
                 for subject in current:
                     self.assertTrue(self.post('accept/current', subject)['current'])
                     self.post('accept/test', dict(subject, confirmed=True), expected=409)
-                self.assertEqual(self.post('local/checks', {'name':'work'}),
-                                 {'items':[dict(title='命令环境隔离', state='pass')]})
+                result = self.post('local/checks', {'name':'work'})
+                self.assertEqual(result['items'], [dict(title='命令环境隔离', state='pass')])
+                self.assertNotIn('ticket', result)
                 self.post('local/checks', {'name':'work', 'online':True}, expected=400)
                 self.post('terminal', dict(kind='host', name='work', confirmed=True), expected=409)
             with patch.object(web, 'terminal_command', return_value=['fixture']), patch.object(web, 'open_terminal', side_effect=prompt):

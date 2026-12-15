@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 
 from native import environments, install, runtime
@@ -106,7 +107,52 @@ def vm_plan(name, remove):
     return changes, (ctx, owner, files)
 
 
-def host_plan(name, remove):
+def host_files(name):
+    home, state = local.paths()
+    host = environments.managed(home, name)
+    install.private_dir(host.state, home)
+    if not runtime.own_path(host.owner, False):
+        raise Problem(UNOWNED)
+    profile, account, _ = runtime.isolated_paths(home, name)
+    files = []
+
+    def add(label, path, directory=True):
+        try:
+            if path.parent != home:
+                runtime.home_dir(path.parent, home)
+            if path.name == '.removed-*':
+                found = any(runtime.own_path(item, True) for item in path.parent.glob(path.name))
+            else:
+                found = runtime.own_path(path, directory)
+            status = '已存在' if found else '未发现'
+        except hosts.INVALID:
+            status = '无法确认'
+        files.append(dict(label=label, path='~/' + str(path.relative_to(home)), state=status))
+
+    add('控制台命令', release.root() / 'bin/asvm', False)
+    add('控制台版本目录', release.root() / 'releases')
+    add('指定版本 CLI 安装位置', home / install.deps.CLI_LOCATION, False)
+    add('启动命令', host.launcher, False)
+    add('环境入口', host.entry, False)
+    add('专用 Chrome 应用', host.app)
+    add('系统链接处理器', host.handler)
+    add('环境配置', host.config, False)
+    add('独立账号目录', account)
+    add('Chrome 资料', profile)
+    add('终端工作目录', home / 'DevTools/workspaces' / ('claude-' + name))
+    add('入口版本目录', host.state / 'releases')
+    add('环境状态', host.state)
+    add('移除的入口与登记凭据', host.state / '.removed-*')
+    add('取消的部署预留', state / 'web/.removed-*')
+    add('部署记录', state / 'web' / name)
+    add('安装包', state / 'web/installers')
+    add('主机网络备份', state / 'network-backups')
+    add('VM 与手动网络备份', state / 'clash-backups')
+    add('检查与重置备份', state / 'backups')
+    return dict(version=version(), files=files)
+
+
+def host_plan(name, remove, archived_receipt=None):
     host = environments.managed(Path.home().resolve(), name)
     host.inspect()
     if not host.ownership() or not host.config.is_file():
@@ -120,30 +166,39 @@ def host_plan(name, remove):
         if current is None or current and current[0] == str(host.handler):
             raise Problem('请先恢复默认链接处理器，并确认系统可读取链接归属。')
         if runtime.own_path(host.handler, True):
-            if release.regular(host.state / 'handler.sha256').read_bytes() != environments.handler_digest(host.handler):
-                raise Problem(UNOWNED)
+            environments.verify_handler(host)
             paths.append(host.handler)
-        if host.app.exists() and (not host.registered() or
-                {str(p.relative_to(host.app)) for p in host.app.rglob('*')} != {
-                    'Contents', 'Contents/Info.plist', 'Contents/MacOS', 'Contents/MacOS/launch'}):
-            raise Problem(UNOWNED)
         changes = ['移除 ' + p.name for p in paths if p.exists()]
         tools = None
+        if host.app.exists():
+            receipt, expected = install.app_receipt(host.app, host.state)
+            if archived_receipt and runtime.file_stat(receipt):
+                raise Problem(DRIFT)
+            if release.regular(archived_receipt or receipt).read_bytes() != expected:
+                raise Problem(UNOWNED)
+            tools = (install.executable('lsregister', install.LSREGISTER, 'LSREGISTER_BIN'),
+                     receipt, local.stamp(receipt))
+            changes.insert(0, '撤销专用 Chrome 应用登记')
     else:
-        tools = install.installed_tools(Path.home().resolve())
+        try:
+            tools = install.installed_tools(Path.home().resolve())
+        except runtime.SetupError:
+            raise Problem(hosts.installation(host, False)[3]) from None
         changes = ['补齐 ' + p.name for p in paths if not p.exists()]
         if host.entry.exists() and host.entry.read_bytes() != install.entry_script(
-                install.release_path(host.state, host.entry, host.config, tools, host.name)[0], host.config):
+                install.release_path(host.state, host.entry, host.config, tools, host.name, host.external())[0], host.config):
             changes.append('更新专用运行脚本和工具路径')
         if host.app.exists() and not host.registered():
             changes.append('重新登记 Chrome 入口')
-        if any(p.exists() and not os.access(p, os.X_OK) for p in paths[:2]):
-            changes.append('恢复命令执行权限')
+        if any(p.exists() and (not os.access(p, os.X_OK) or p.stat().st_mode & 0o022) for p in paths[:2]):
+            changes.append('恢复命令权限')
     watched = paths + [host.owner, host.config, host.app / 'Contents/MacOS/launch', host.app / 'Contents/Info.plist']
     return changes, (host, tools, paths, [local.stamp(p) for p in watched])
 
 
 def preview(kind, name, remove):
+    if kind == 'reservation':
+        return local.reservation_plan(environments.managed(Path.home().resolve(), name))
     if kind == 'project':
         current = version()
         if not current:
@@ -154,19 +209,39 @@ def preview(kind, name, remove):
     return (host_plan if kind == 'host' else vm_plan)(name, remove)
 
 
-def retire(state, paths):
-    backup = Path(tempfile.mkdtemp(prefix='.removed-', dir=state))
+def retire(state, paths, *, separate=False, backup=None):
+    backup = backup or Path(tempfile.mkdtemp(prefix='.removed-', dir=state))
     moved = []
     try:
-        for path in paths:
+        for i, path in enumerate(paths):
             if path.exists():
-                path.rename(backup / path.name)
-                moved.append(path)
+                target = backup / (f'{i}-{path.name}' if separate else path.name)
+                path.rename(target)
+                moved.append((path, target))
     except OSError:
-        for path in reversed(moved):
+        for path, target in reversed(moved):
             if not os.path.lexists(path):
-                (backup / path.name).rename(path)
+                target.rename(path)
         raise
+
+
+def remove_host(host, tools, paths, stamps):
+    if not tools:
+        return retire(host.state, paths)
+    lsregister, receipt, _ = tools
+    backup = Path(tempfile.mkdtemp(prefix='.removed-', dir=host.state))
+    # A failed or interrupted unregister cannot leave an apparently valid receipt.
+    receipt.rename(backup / receipt.name)
+    try:
+        subprocess.run([lsregister, '-u', str(host.app)], check=True, capture_output=True, timeout=15)
+        _, (_, _, remaining, checked) = host_plan(host.name, True, backup / receipt.name)
+        if remaining != paths or checked != stamps:
+            raise Problem(DRIFT)
+        retire(host.state, paths, backup=backup)
+    except install.AppMismatch:
+        raise
+    except hosts.INVALID + (Problem, release.Error,):
+        raise Problem('移除入口未完成，应用登记需复核。请检查现存文件并在维护中离线修复。') from None
 
 
 def apply(kind, name, remove, plan):
@@ -180,7 +255,7 @@ def apply(kind, name, remove, plan):
             release.publish(manifest, current)
         return
     with ExitStack() as locks:
-        if kind == 'host':
+        if kind in ('host', 'reservation'):
             host, tools, paths, _ = plan[1]
             home, root = local.paths()
             directory = install.private_dir(root / 'web', home)
@@ -197,11 +272,14 @@ def apply(kind, name, remove, plan):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if preview(kind, name, remove) != plan:
             raise Problem(DRIFT)
+        if kind == 'reservation':
+            retire(directory, paths, separate=True)
+            return
         if kind == 'host':
             if remove:
-                retire(host.state, paths)
+                remove_host(*plan[1])
             else:
-                install.publish_entry(home, host.entry, host.state, host.config, tools, name=name)
+                install.publish_entry(home, host.entry, host.state, host.config, tools, name=name, external=host.external())
                 install.write_file(host.launcher, install.launcher_script(host.entry), 0o700)
                 install.publish_app(host.app, host.entry, host.state, tools, host.app.exists(), host.bundle)
                 if not host.inspect() or not host.registered():

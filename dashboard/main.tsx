@@ -7,20 +7,36 @@ import Maintenance from "./Maintenance";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter, Link, MemoryRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
-import { ArrowRight, Box, Monitor, RefreshCw, Terminal, Ellipsis } from "lucide-react";
+import { ArrowLeft, Plus, Box, Monitor, RefreshCw, Terminal, Ellipsis } from "lucide-react";
 import { instances, mode, stages, writeToken, currentVM, resetSimulation, simulation, type Instance } from "./api";
 import {demoEnv} from "./simulation.js";
 import Dashboard from "./Dashboard.jsx";
 import Deployment from "./Deployment";
-import Local from "./Local";
+import Local, {EnvironmentCards} from "./Local";
 import {NavigationGlass} from "./Glass";
 import {GlassLens} from "./liquid-glass/glass-lens";
 import css from "./Console.module.css";
+
+function vmCard(vm:Instance) {
+  const broken = vm.record_error || vm.control_blocked;
+  const removed = !vm.deployed && vm.state==="complete";
+  const running = vm.state==="running";
+  const incomplete = !running && (vm.state==="failed" || vm.state==="action_required" || (!vm.deployed && !removed));
+  const status = broken ? "记录异常" : removed ? "入口已移除" : running ? "部署中" :
+    vm.rebind_error ? "首跳未更换" : incomplete ? stages[vm.state] : vm.readiness==="failed" ? "核验未通过" : "已配置";
+  const attention = !!(broken || incomplete || vm.rebind_error || vm.readiness==="failed");
+  const tone = broken ? "error" : removed || running ? "retired" : attention ? "attention" : "ready";
+  const summary = broken ? "查看异常说明，保留已有配置和数据" : removed ? "保留磁盘和配置，可从维护恢复入口" :
+    running ? "部署在后台进行，切换环境不会中断任务" : incomplete ? "核对上次进度后继续部署" : "查看本地状态、连接和启动条件";
+  return {host:{name:vm.env,kind:"vm",running},meta:{title:vm.env,kindLabel:vm.managed ? "受管 VM" : "VM",
+    readonly:false,isDefault:false,status,tone,attention,summary,actionLabel:running ? "查看进度" : "查看详情"}} as const;
+}
 
 function Workspace({env,deploy}:{env?:string;deploy:boolean}) {
   const [items,setItems] = useState<Instance[]>();
   const [error,setError] = useState("");
   const [revision,reload] = useState(0);
+  const [locked,lock] = useState(false);
   const {state} = useLocation();
   const target = env || state?.deployed;
   const navigate = useNavigate();
@@ -28,21 +44,33 @@ function Workspace({env,deploy}:{env?:string;deploy:boolean}) {
     if (simulation) return "";
     try { return sessionStorage.getItem("asvm_current_vm") || ""; } catch { return ""; }
   });
-  const refresh = () => { setItems(undefined); setError(""); reload(n=>n+1); };
+  const refresh = () => reload(n=>n+1);
   useEffect(()=>{
-    if (deploy) { setItems(undefined); setError(""); return; }
     const controller = new AbortController();
     const {signal} = controller;
-    instances(signal).then(result=>{
-      if (signal.aborted) return;
-      if (target) {
-        if (!result.some(vm=>vm.env===target)) throw new Error("未找到指定的 VM，请刷新或返回选择其他环境。");
-        remember(target);
+    let timer:number;
+    async function load() {
+      try {
+        const result = await instances(signal);
+        if (signal.aborted) return;
+        if (target && result.some(vm=>vm.env===target)) remember(target);
+        setError("");
+        setItems(result);
+        if (result.some(vm=>vm.state==="running")) timer=window.setTimeout(load,2000);
+      } catch(e) {
+        if (!signal.aborted) {
+          setError((e as Error).message);
+          timer=window.setTimeout(load,4000);
+        }
       }
-      setError("");
-      setItems(result);
-    }).catch(e=>{ if(!signal.aborted) setError(e.message); });
-    return ()=>controller.abort();
+    }
+    load();
+    if (!simulation) window.addEventListener("focus",refresh);
+    return ()=>{
+      controller.abort();
+      clearTimeout(timer);
+      window.removeEventListener("focus",refresh);
+    };
   },[target,deploy,revision,state]);
   function remember(name:string) {
     if (simulation) return;
@@ -50,41 +78,54 @@ function Workspace({env,deploy}:{env?:string;deploy:boolean}) {
     choose(name);
   }
   function select(name:string) {
+    if (locked) return;
     remember(name);
-    navigate("/",{replace:true});
+    navigate("/",{replace:true,state:{deployed:name}});
+    window.scrollTo(0,0);
   }
-  if (deploy) return <Deployment env={env}/>;
-  if (error || !items || (target && !items.some(vm=>vm.env===target))) return <main className={"wrap "+css.center}>
-    {error ? <><p role="alert">{error}</p><GlassButton tint={.82} className="quiet" onClick={refresh}><RefreshCw/>重试</GlassButton> <Link className={css.link} to="/" state={{choose:true}}>返回环境</Link></>
+  if (!items) return <main className={"wrap "+css.center}>
+    {error ? <><p role="alert">{error}</p><GlassButton tint={.82} className="quiet" onClick={refresh}><RefreshCw/>重试</GlassButton></>
       : <p role="status">正在查找本机 VM…</p>}
   </main>;
-  if (!items.length) return <Deployment/>;
-  const item = currentVM(items, target || (state?.choose ? "" : chosen));
-  if (!item) return <main className={"wrap "+css.center}>
-    <h1>打开哪个 VM？</h1><p>本机有多个旧环境。只打开所选环境，其他环境保持原样。</p>
-    <section className={css.card}>{items.map(vm=>
-      <button key={vm.env} className={css.hostRow} onClick={()=>select(vm.env)}>
-        <Box/><strong>{vm.env}</strong><span>{vm.record_error ? "记录异常" : vm.deployed && vm.state==="idle" ? "已配置" : stages[vm.state]}</span><ArrowRight/>
-      </button>)}</section>
-  </main>;
-  const change = items.length > 1 && <Link className={css.link} to="/" state={{choose:true}}>切换已有环境</Link>;
-  if (item.control_blocked || (!item.deployed && (item.record_error || item.state==="complete"))) {
-    return <main className={"wrap "+css.center}>
-      <h1>{item.env} · {item.control_blocked || item.record_error ? "无法读取 VM 状态" : "VM 入口已移除"}</h1>
-      <p>{item.error || (item.control_blocked || item.record_error ? "请检查部署记录与目录权限，现有数据会保留。" : "磁盘和配置仍然保留，可通过维护恢复入口。")}</p>
-      <div className={css.buttons}>{change}
-        <GlassButton tint={.82} className="quiet" onClick={refresh}><RefreshCw/>重新检查</GlassButton>
-        {!simulation && item.managed && !item.record_error && !item.control_blocked && <Maintenance kind="vm" name={item.env} refresh={refresh}/>}
-      </div>
-    </main>;
-  }
-  if (!item.deployed || item.state==="running") return <>
-    <Deployment env={item.env} follow={item.state==="running"}/>
-    <div className={"wrap "+css.footLinks}>{change}
-      {!simulation && item.managed && !item.record_error && item.state!=="running" && <Maintenance kind="vm" name={item.env} refresh={refresh}/>}
-    </div>
+  const item = target ? items.find(vm=>vm.env===target) : currentVM(items, state?.choose ? "" : chosen);
+  const running = items.find(vm=>vm.state==="running");
+  const creating = deploy && !env || !items.length && !target;
+  const blocked = !!error || !!running && (creating || running.env!==item?.env);
+  const options = {names:items.map(vm=>vm.env),blocked,onBusy:lock};
+  const managed = item?.managed && !item.record_error && !item.control_blocked && item.state!=="running";
+  const maintenance = item && managed && !simulation && !blocked &&
+    <Maintenance kind="vm" name={item.env} refresh={refresh}/>;
+  const missing = target && !item && !deploy;
+  return <>
+    {!simulation && (items.length>0 || error || missing) && <div className={"wrap "+css.vmDeck}>
+      {error && <p className="incident" role="alert">{error}<button onClick={refresh}>重试</button></p>}
+      {missing && <p role="alert">未找到指定的 VM，请返回选择其他环境。<Link className={css.link} to="/" state={{choose:true}}>返回环境</Link></p>}
+      {creating ? <button className={css.link} disabled={locked} onClick={()=>navigate("/",{replace:true,
+        state:state?.back ? {deployed:state.back} : {choose:true}})}><ArrowLeft/>返回 {state?.back || "VM 环境"}</button> :
+        <div className={css.vmTools}>
+          <strong>VM 环境</strong>
+          <GlassButton tint={.82} className="quiet" disabled={locked || !!running || !!error}
+            onClick={()=>navigate("/deploy",{state:{back:item?.env}})}><Plus/>另名新建</GlassButton>
+        </div>}
+      {running && <p role="status">{running.env} 正在部署，完成后可新建和操作其他 VM。
+        {blocked && <button className={css.link} disabled={locked} onClick={()=>select(running.env)}>查看部署进度</button>}</p>}
+      {!creating && items.length>1 && <EnvironmentCards label="VM 环境" cards={items.map(vmCard)}
+        current={item?.env} disabled={locked} onSelect={select}/>}
+    </div>}
+    {creating || deploy ? <Deployment {...options} env={env}/> : !item ? null :
+      item.control_blocked || (!item.deployed && (item.record_error || item.state==="complete")) ?
+      <main className={"wrap "+css.center}>
+        <h1>{item.env} · {item.control_blocked || item.record_error ? "无法读取 VM 状态" : "VM 入口已移除"}</h1>
+        <p>{item.error || (item.control_blocked || item.record_error ? "请检查部署记录与目录权限，现有数据会保留。" : "磁盘和配置仍然保留，可通过维护恢复入口。")}</p>
+        <div className={css.buttons}>
+          <GlassButton tint={.82} className="quiet" onClick={refresh}><RefreshCw/>重新检查</GlassButton>
+          {maintenance}
+        </div>
+      </main> : !item.deployed || item.state==="running" ? <>
+        <Deployment {...options} env={item.env} follow={item.state==="running"}/>
+        {maintenance && <div className={"wrap "+css.footLinks}>{maintenance}</div>}
+      </> : <Dashboard key={item.env} env={item.env} item={item} refreshInstances={refresh} onBusy={lock} blocked={blocked}/>}
   </>;
-  return <Dashboard key={item.env} env={item.env} item={item} refreshInstances={refresh} change={change}/>;
 }
 
 function Console() {
@@ -117,7 +158,8 @@ function Console() {
           <GlassPopoverTrigger className={css.more} aria-label="更多工具"><Ellipsis aria-hidden="true"/></GlassPopoverTrigger>
           <GlassPopoverContent over="edge" align="end" className={css.tools}>
             <GlassPopoverTitle className="sr-only">更多工具</GlassPopoverTitle>
-            <a className={css.link} href="/simulation" target="_blank" rel="noopener noreferrer">模拟演练</a>
+            <a className={css.link} href="/simulation" target="_blank" rel="noopener noreferrer">VM 模拟演练</a>
+            <a className={css.link} href="/simulation#host" target="_blank" rel="noopener noreferrer">主机模拟演练</a>
             <Maintenance kind="project"/>
             <Link className={css.link} to="/checkup">缓存与备份</Link>
           </GlassPopoverContent>
@@ -127,7 +169,7 @@ function Console() {
     {!writeToken ? <main className="wrap"><p className="incident" role="alert"><Terminal />请运行 asvm 重新打开此页。</p></main>
       : checkup ? <Checkup />
       : kind && kind!=="vm" && env ? kind==="host" ? <main className="wrap">
-          <div className="page-head"><h1>{env} · 环境检查</h1><Link className={css.link} to="/local">返回环境</Link></div>
+          <div className="page-head"><h1>{env} · 环境检查</h1><Link className={css.link} to="/local" state={{host:env}}>返回环境</Link></div>
           <section className={css.card}><Acceptance key={kind+":"+env} name={env} kind={kind}/></section>
         </main> : <Navigate replace to="/" />
       : local ? <Local />
@@ -135,46 +177,48 @@ function Console() {
   </>;
 }
 
-function Walkthrough({reset}:{reset:()=>void}) {
+function Walkthrough({reset}:{reset:(dependencies?:boolean)=>void}) {
   const {pathname} = useLocation();
+  const host = simulation!.host;
   const [scenario,select] = useState("");
   const home = pathname==="/" && simulation?.done();
   useEffect(()=>{ window.scrollTo(0,0); select(simulation!.fault); },[pathname]);
   return <>
     <header className={css.simulation} data-glass-skip="">
       <div className="wrap">
-        <strong>模拟演练</strong>
+        <strong>{host ? "主机模拟演练" : "VM 模拟演练"}</strong>
         <span>仅用虚构数据，不联网，不改动本机。关闭此标签页返回控制台。</span>
-        {home && <select aria-label="模拟场景" value={scenario} onChange={event=>{
+        {host ? <button type="button" onClick={()=>reset(true)}>从准备依赖开始</button> : home && <select aria-label="模拟场景" value={scenario} onChange={event=>{
           simulation!.setFault(event.target.value);
           select(event.target.value);
         }}>
           <option value="">正常运行</option><option value="tunnel">隧道断开</option>
           <option value="exit">出口不匹配</option><option value="firefox">Firefox 异常</option>
         </select>}
-        <button type="button" onClick={reset}>重新开始</button>
+        <button type="button" onClick={()=>reset()}>重新开始</button>
         <button type="button" onClick={()=>window.close()}>关闭演练</button>
       </div>
     </header>
-    <Routes>
+    {host ? <Local/> : <Routes>
       <Route path="/" element={<Workspace key={scenario} deploy={false}/>}/>
       <Route path={"/deploy/"+demoEnv} element={<Deployment env={demoEnv}/>}/>
       <Route path="*" element={<Navigate replace to="/"/>}/>
-    </Routes>
+    </Routes>}
   </>;
 }
 
 function Simulation() {
   const [round,setRound] = useState(0);
   return <MemoryRouter key={round}>
-    <Walkthrough reset={()=>{resetSimulation(); setRound(n=>n+1); window.scrollTo(0,0);}}/>
+    <Walkthrough reset={dependencies=>{resetSimulation(simulation!.host,dependencies); setRound(n=>n+1); window.scrollTo(0,0);}}/>
   </MemoryRouter>;
 }
 
 setGlassTempo("quick");
 const root = createRoot(document.getElementById("root")!);
 if (simulation) {
-  document.title = "模拟演练 · " + demoEnv;
+  if (window.location.hash==="#host") resetSimulation(true);
+  document.title = (simulation.host ? "主机模拟演练 · " : "VM 模拟演练 · ") + demoEnv;
   window.addEventListener("pagehide",()=>{ simulation?.dispose(); root.unmount(); },{once:true});
 }
 root.render(

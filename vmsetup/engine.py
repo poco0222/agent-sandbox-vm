@@ -44,7 +44,7 @@ GUEST_PORTS = {'SSH_LOCAL_PORT', 'BROWSER_VNC_PORT'}
 DRIFT = '部署预览已发生变化，请重新预览并确认。'
 RESERVED_NODES = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL', 'MATCH'}
 REQUEST_FIELDS = {'client', 'env', 'subscription', 'node', 'first_hop', 'landing', 'egress_ip', 'timezone', 'mounts',
-                  'maintenance', 'subscription_file', 'assets', 'source_digest', 'rebind'}
+                  'maintenance', 'subscription_file', 'assets', 'source_digest', 'rebind', 'create'}
 
 
 def _text(value, limit=512):
@@ -153,7 +153,15 @@ def _guest_plan(request, host_port):
     return {**result, 'ports': ports.copy()}
 
 
+def check_new_ledger(env):
+    directory = _directory(env)
+    if directory and any(entry.name != "run.lock" for entry in directory.iterdir()):
+        raise ActionRequired("已有同名 VM 部署记录，请从原环境继续或换名新建。")
+
+
 def _plan(request):
+    if request.get('create'):
+        check_new_ledger(request['env'])
     result = network.preview(request)
     if not isinstance(result, dict) or type(result.get('requires_maintenance')) is not bool:
         raise SetupError(FAILURES['preview'])
@@ -190,6 +198,8 @@ def _plan(request):
     plan = {'mounts': request['mounts'], 'summary': '\n'.join(summary), 'requires_maintenance': host_maintenance or guest_maintenance,
             'host_port': host_port, 'host_requires_maintenance': host_maintenance, 'guest': guest_plan,
             'first_hop_sha256': first_hop_sha256}
+    if 'create' in request:
+        plan['create'] = request['create']
     fingerprint = result.get('fingerprint')
     if isinstance(fingerprint, str) and re.fullmatch(r'[a-f0-9]{64}', fingerprint):
         plan['fingerprint'] = fingerprint
@@ -432,7 +442,14 @@ def run(request, *, expected_plan=None):
                 active = _read_progress(directory, env)
                 active['state'] = 'running'
                 return active
-            _read_progress(directory, env)
+            if request.get('create'):
+                try:
+                    check_new_ledger(env)
+                except ActionRequired as error:
+                    return _failed(progress, step, error)
+            previous = _read_progress(directory, env)
+            if request.get('create') is False and previous['state'] == 'complete' and not request.get('rebind'):
+                return _failed(progress, step, ActionRequired(DRIFT))
             try:
                 if _guest_plan(request, plan['host_port']) != plan['guest']:
                     raise ActionRequired(DRIFT)
@@ -441,6 +458,8 @@ def run(request, *, expected_plan=None):
                 if isinstance(error, SetupError) and not isinstance(error, ActionRequired):
                     error = ActionRequired(f'{error} {DRIFT}')
                 _failed(progress, step, error)
+                if request.get('create'):
+                    return progress
                 _write_progress(directory, progress)
                 return progress
             step.update(state='complete', message='已通过离线预检。')

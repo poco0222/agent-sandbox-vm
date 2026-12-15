@@ -15,6 +15,7 @@ import errno
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -172,22 +173,84 @@ def _socket_owners(lines, port, peer):
     return listeners, accepted
 
 
+def _nettop_owners(table, port, peer):
+    # One numeric TCP sample. A socket belongs only to its current process block.
+    def endpoint(value, family):
+        address, _, number = value.rpartition(':' if family == 'tcp4' else '.')
+        if not re.fullmatch('[1-9][0-9]{0,4}', number) or int(number) > 65535:
+            raise ValueError
+        if address != '*':
+            host, zone, scope = address.partition('%')
+            if zone and not re.fullmatch('[a-zA-Z0-9_.-]+', scope):
+                raise ValueError
+            (ipaddress.IPv4Address if family == 'tcp4' else ipaddress.IPv6Address)(host)
+        return address, int(number)
+
+    lines = table.split('\n')
+    if lines[0] != ',state,' or lines[-1] != '':
+        raise ValueError
+    pid = None
+    listeners, accepted = [], []
+    for line in lines[1:-1]:
+        fields = line.split(',')
+        if len(fields) != 3 or fields[2] or not line.isprintable():
+            raise ValueError
+        label, state, _ = fields
+        if not state:
+            name, _, number = label.rpartition('.')
+            if (not name.strip() or '<->' in name or name.startswith(('tcp4 ', 'tcp6 ')) or
+                    not re.fullmatch('[1-9][0-9]{0,9}', number) or int(number) > 2147483647):
+                raise ValueError
+            pid = int(number)
+            continue
+        family, _, pair = label.partition(' ')
+        if not pid or family not in ('tcp4', 'tcp6') or pair.count('<->') != 1:
+            raise ValueError
+        local, remote = pair.split('<->')
+        address, number = endpoint(local, family)
+        if state != 'Listen':
+            if state not in ('Established', 'CloseWait', 'FinWait1', 'FinWait2', 'SynSent', 'SynReceived',
+                             'Closing', 'LastAck', 'TimeWait', 'Closed') or endpoint(remote, family)[0] == '*':
+                raise ValueError
+            if (peer and state == 'Established' and family == 'tcp4' and
+                    local == f'127.0.0.1:{port}' and remote == f'127.0.0.1:{peer}'):
+                accepted.append(pid)
+            continue
+        if remote != ('*:*' if family == 'tcp4' else '*.*'):
+            raise ValueError
+        if number == port:
+            if family != 'tcp4' or address != '127.0.0.1':
+                raise ValueError
+            listeners.append(pid)
+    return listeners, accepted
+
+
 def _check_owner(core, port, peer=None):
     # macOS denies cross-UID fd enumeration for setuid cores. Stream the kernel TCP table instead.
     pid, path = core
+    env = {"LC_ALL": "C", "PATH": "/usr/bin:/bin"}
     try:
         for attempt in range(4):
             with subprocess.Popen(["/usr/sbin/netstat", "-anv", "-p", "tcp"], stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, encoding="ascii", errors="replace",
-                                  env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}) as proc:
+                                  env=env) as proc:
                 timer = threading.Timer(3, proc.kill)
                 timer.start()
                 try:
-                    listeners, accepted = _socket_owners(proc.stdout, port, peer)
-                    if proc.wait() or listeners != [pid] or _executable(pid) != path:
+                    lines = iter(proc.stdout)
+                    first = next(lines, None)
+                    if first is not None:
+                        listeners, accepted = _socket_owners(chain((first,), lines), port, peer)
+                    if proc.wait():
                         break
                 finally:
                     timer.cancel()
+            if first is None:
+                table = subprocess.check_output(["/usr/bin/nettop", "-L", "1", "-m", "tcp", "-n", "-J", "state"],
+                                                env=env, stderr=subprocess.DEVNULL, timeout=3)
+                listeners, accepted = _nettop_owners(table.decode(), port, peer)
+            if listeners != [pid] or _executable(pid) != path:
+                break
             if peer is None or accepted == [pid]:
                 return
             # The kernel may not have assigned the accepted socket to its process yet.

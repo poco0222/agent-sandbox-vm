@@ -2,8 +2,10 @@ import {useEffect, useRef, type RefObject} from "react";
 import {GlassLayer} from "./liquid-glass/glass-layer";
 import {getGlassEngine, type GlassView} from "./liquid-glass/engine";
 
+const navigationSlack = {x: 160};
+
 export function NavigationGlass() {
-  return <GlassLayer swell={false} tint={.37} blur={4} optics={{bendMode:"bezel",rimShine:1,refraction:2.6,
+  return <GlassLayer swell={false} slack={navigationSlack} tint={.37} blur={4} optics={{bendMode:"bezel",rimShine:1,refraction:2.6,
     saturation:1.35, borderColor:"#fff",borderAlpha:.62, shadow:1.2}}/>;
 }
 

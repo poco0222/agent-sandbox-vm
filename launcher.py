@@ -18,13 +18,21 @@ IDLE = 15 * 60
 
 
 def status():
-    print('ASVM', ROOT.name, '· 本机状态，未验证公网')
+    print('ASVM', web.maintenance.version() or '源码工作区', '· 本机状态，未验证公网')
     try:
-        rows = [hosts.inspect(host, None) for host in hosts.envs.discover(Path.home().resolve())]
-        print('主机隔离', len(rows))
-        for row in rows:
+        environments = list(hosts.envs.discover(Path.home().resolve()))
+        print('主机隔离', len(environments))
+        for host in environments:
+            row = hosts.inspect(host, None)
+            browser = 'unknown'
+            if row['ready']:
+                profile, _, _, port, *_ = host.data()
+                browser, _ = hosts.browser_state(profile, port)
+            problem = row.get('installHint') or hosts.network_problem(row, browser)
+            if 'cliSource' in row:
+                print(' ', row['name'], row['cliSource'], '· 入口与工具路径', row['entryVersion'])
             print(' ', row['name'], '入口已安装' if row['ready'] else '入口未就绪',
-                  '本地监听正常' if row['checks'].get('listener') else '本地监听未确认')
+                  problem or '本机网络启动检查通过。' + row.get('networkMessage', ''))
         progress = local.status()
         if progress['state'] != 'idle':
             print('  上次主机部署', progress['state'])

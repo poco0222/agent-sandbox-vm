@@ -134,6 +134,29 @@ class EngineTests(unittest.TestCase):
         self.assertIs(self.calls.prepare.call_args.args[0]['maintenance'], True)
         self.assertEqual(self.calls.prepare.call_args.kwargs['expected_preview'], self.guest_plan)
 
+    def test_create_allows_its_own_lock_but_not_a_replayed_plan(self):
+        cfg = request(create=True)
+        plan = engine.preview(cfg)
+        self.assertEqual(engine.run(cfg, expected_plan=plan)["state"], "complete")
+        old = (self.directory / "status.json").read_bytes()
+        self.assertEqual(engine.run(cfg, expected_plan=plan)["state"], "action_required")
+        self.assertEqual((self.directory / "status.json").read_bytes(), old)
+
+    def test_create_does_not_replace_competing_progress(self):
+        cfg = request(create=True)
+        plan = engine.preview(cfg)
+        def competing_preview(*args):
+            engine._directory("unit-vm", create=True)
+            engine._write_progress(self.directory, engine._progress("unit-vm"))
+            return self.guest_plan
+        self.guest_preview.side_effect = competing_preview
+        result = engine.run(cfg, expected_plan=plan)
+        self.assertEqual(result["state"], "action_required")
+        self.assertEqual(engine.status("unit-vm")["state"], "idle")
+        self.calls.first_hop.assert_not_called()
+        self.guest_preview.side_effect = None
+        self.assertEqual(engine.run(request(create=False))["state"], "complete")
+
     def test_guest_changes_after_lock_require_a_new_confirmation(self):
         for changes in ({'instance': 'existing'}, {'ports': {**PORTS, 'BROWSER_VNC_PORT': 22343}},
                         {'requires_maintenance': True}):

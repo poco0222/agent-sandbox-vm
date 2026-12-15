@@ -1,14 +1,43 @@
 import {useEffect, useState} from "react";
+import type {AlertDialogController} from "@ui-sdk/react/alert-dialog";
 import {GlassDialog, GlassDialogContent, GlassDialogTitle, GlassDialogDescription, GlassDialogClose, GlassDialogTrigger, GlassDialogFooter} from "./liquid-glass/glass-dialog";
 import {GlassButton} from "./liquid-glass/glass-button";
 import {RefreshCw} from "lucide-react";
 import {api} from "./api";
 import css from "./Console.module.css";
 
-interface Preview {ticket:string; changes:string[]}
+interface Preview {ticket:string; changes:string[]; preserve?:string[]}
+interface Host {entryVersion?:string; cliSource?:string; retired?:boolean; installHint?:string}
+interface Locations {version:string|null; files:{label:string;path:string;state:string}[]}
+
+function HostFiles({name,host}:{name:string;host:Host}) {
+  const [info,setInfo] = useState<Locations>();
+  const [error,setError] = useState("");
+  useEffect(()=>{
+    const controller = new AbortController();
+    api<Locations>("maintenance/files",{name},controller.signal).then(setInfo)
+      .catch(e=>{if (!controller.signal.aborted) setError(e.message);});
+    return ()=>controller.abort();
+  },[name]);
+  return <div style={{overflowWrap:"anywhere"}}>
+    <p>{host.cliSource || "CLI 未核对"}<br/>入口与工具路径 · {host.entryVersion || "待核对"}
+      {info && <><br/>控制台 · {info.version || "源码工作区"}</>}</p>
+    {host.installHint && <p>{host.installHint}</p>}
+    {info ? <details>
+      <summary>安装与文件位置</summary>
+      <p>仅核对路径类型和归属。未发现的位置可能尚未创建。</p>
+      <dl className={css.hostFiles}>{info.files.map(file=><div key={file.label}>
+        <dt>{file.label} · {file.state}</dt><dd><code>{file.path}</code></dd>
+      </div>)}</dl>
+    </details> : <p role="status">{error || "正在核对本机文件位置…"}</p>}
+  </div>;
+}
+
 type Kind = "project" | "host" | "vm";
-export default function Maintenance({kind, name="", refresh}: {kind:Kind; name?:string; refresh?:()=>void}) {
+export default function Maintenance({kind, name="", host, refresh, controller}: {kind:Kind; controller?:AlertDialogController; name?:string; host?:Host; refresh?:()=>void}) {
+  const [opened,setOpened] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [applied,setApplied] = useState(false);
   const [plan, setPlan] = useState<Preview>();
   const [remove, setRemove] = useState(false);
   const [message, setMessage] = useState("");
@@ -31,37 +60,43 @@ export default function Maintenance({kind, name="", refresh}: {kind:Kind; name?:
     setBusy(true);
     try {
       await api("maintenance/apply",{ticket:plan.ticket,confirmed:true});
-      setMessage(project ? "升级完成。请运行 asvm 重新打开控制台。" : remove ? "已卸载入口。需要时可从此处修复。" : "更新与修复完成。");
-      refresh?.();
+      setMessage(project ? "升级完成。请运行 asvm 重新打开控制台。" : host && remove ? "入口已移除，名称和端口仍保留，可离线恢复。" : remove ? "已卸载入口。需要时可从此处修复。" : "更新与修复完成。");
+      if (host) setApplied(true);
+      else refresh?.();
     } catch(e) { setMessage((e as Error).message); }
     finally {setBusy(false); setPlan(undefined);}
   }
-  return <GlassDialog alert dismissible={!busy} onOpenChange={open=>{
-    if (open) { setMessage(""); setPlan(undefined); }
+  return <GlassDialog alert controller={controller} dismissible={!busy} onOpenChange={open=>{
+    setOpened(open);
+    if (open) { setMessage(""); setPlan(undefined); setApplied(false); }
+    else if (applied) refresh?.();
   }}>
     <GlassDialogTrigger asChild>
-      <button type="button" className={css.link}>{project && <RefreshCw aria-hidden="true"/>}{project ? "项目更新" : "维护"}</button>
+      <button type="button" className={css.link}>{project && <RefreshCw aria-hidden="true"/>}{project ? "项目更新" : host ? "维护与文件位置" : "维护"}</button>
     </GlassDialogTrigger>
-    <GlassDialogContent className="panel-dialog" tint={.92}>
+    <GlassDialogContent className={host ? "panel-dialog vm-dialog" : "panel-dialog"} tint={.92}>
       <GlassDialogTitle>{project ? "项目更新" : name+" · 环境维护"}</GlassDialogTitle>
-      <div className={css.dialogBody}>
+      <div className={css.dialogBody} tabIndex={host ? 0 : undefined}>
         <GlassDialogDescription>{project ? version === null ? "源码工作区由开发者维护。请从正式版 asvm 检查更新。" :
-        "当前版本 "+(version || "读取中")+"。检查时访问 GitHub Releases，升级只替换控制台，不改动已有环境。" :
-        kind === "host" ? "请先退出专用 Chrome。仅维护命令和应用入口，保留账号、浏览器数据、监听与配置、运行版本和备份。" :
+        "当前版本 "+(version || "读取中")+"。检查时访问 GitHub Releases，升级只切换控制台版本，保留 CLI、环境入口和数据。" :
+        kind === "host" ? "离线维护仅处理本环境的入口。请先退出专用 Chrome，移除前还需恢复系统链接。移除后可离线恢复。" :
         "请先停止 VM。仅维护宿主控制脚本、面板与启动服务。保留实例磁盘、账号凭据、配置与部署记录。"}</GlassDialogDescription>
+        {opened && host && !plan && !applied && <HostFiles name={name} host={host}/>}
         <div role="status">{busy ? "正在处理…" : message}</div>
         {plan && <div className={css.maintenance} data-required={remove}>
-          <strong>{remove ? "将卸载以下入口，保留上述数据" : "待应用的变更"}</strong>
+          <strong>{host ? (remove ? "移除入口（保留数据）" : "离线修复入口") : remove ? "将卸载以下入口，保留上述数据" : "待应用的变更"}</strong>
           <ul>{plan.changes.map(line=><li key={line}>{line}</li>)}</ul>
+          {plan.preserve?.map(line=><p key={line}>{line}</p>)}
+          {host && remove && <p>入口将归档，之后可在维护中离线恢复。名称与端口不会分给其他环境，不代表监听仍在运行。</p>}
         </div>}
       </div>
       <GlassDialogFooter>
         <GlassDialogClose disabled={busy}>{plan ? "取消" : "关闭"}</GlassDialogClose>
-        {!plan && !project && <GlassButton size="lg" className="quiet" disabled={busy} onClick={()=>preview(true)}>预览卸载</GlassButton>}
+        {!applied && !plan && !project && !host?.retired && <GlassButton size="lg" className="quiet" disabled={busy} onClick={()=>preview(true)}>{host ? "移除入口（保留数据）" : "预览卸载"}</GlassButton>}
         {plan ? <GlassButton material="tinted" size="lg" pull={false} disabled={busy} className={remove?css.danger:css.primary} onClick={confirm}>
-          {remove ? "确认卸载" : project ? "确认升级" : "确认更新与修复"}</GlassButton> :
-          (!project || version) && <GlassButton material="tinted" size="lg" disabled={busy} className={css.primary} onClick={()=>preview(false)}>
-            {project ? "检查新版本" : "预览更新与修复"}</GlassButton>}
+          {host ? (remove ? "确认移除入口" : "确认离线修复") : remove ? "确认卸载" : project ? "确认升级" : "确认更新与修复"}</GlassButton> :
+          !applied && (!project || version) && <GlassButton material="tinted" size="lg" disabled={busy} className={css.primary} onClick={()=>preview(false)}>
+            {project ? "检查新版本" : host ? (host.retired ? "预览恢复入口" : "预览离线修复") : "预览更新与修复"}</GlassButton>}
       </GlassDialogFooter>
     </GlassDialogContent>
   </GlassDialog>;

@@ -46,6 +46,7 @@ class Document
     end
     require_config(stream.children.size <= 1, 'Clash YAML 包含多个文档')
     @root = stream.children.first&.root
+    @root = nil if @root.is_a?(Psych::Nodes::Scalar) && @root.plain && @root.value.empty?
     @value = mapping(Psych.safe_load(lines.join, permitted_classes: [Date, Time, Symbol], aliases: true))
   end
 
@@ -71,15 +72,34 @@ class Document
     if (old = field(node, name, ignore_case: ignore_case))
       first = offset(old.start_line, old.start_column)
       last = offset(old.end_line, old.end_column)
-      # A block value can end at the start of the following line.
-      replacement = " #{JSON.generate(value)}"
-      if old.end_line > old.start_line
-        first = offset(old.start_line, 0)
-        replacement = (' ' * old.start_column) + JSON.generate(value) + "\n"
-      end
-      return [first, last, replacement]
+      require_config(old.is_a?(Psych::Nodes::Scalar), '无法安全替换 Clash 扩展字段')
+      return [first, last, " #{JSON.generate(value)}"]
     end
     add(node, "#{JSON.generate(name)}: #{JSON.generate(value)}")
+  end
+
+  # Insert between items so comments, indentation and trailing flow commas survive.
+  def insert_items(node, before, after)
+    index = before.each_index.find { |i| before[i] != after[i] } || before.size
+    count = after.size - before.size
+    require_config(count > 0 && after.drop(index + count) == before.drop(index), '无法安全增补 Clash 列表')
+    items = after.slice(index, count).map { |item| JSON.generate(item) }
+    if node.style == Psych::Nodes::Sequence::FLOW
+      if index.zero?
+        pos = offset(node.start_line, node.start_column) + 1
+        text = items.join(', ') + (before.empty? ? '' : ', ')
+      else
+        previous = node.children.fetch(index - 1)
+        pos = offset(previous.end_line, previous.end_column)
+        text = ', ' + items.join(', ')
+      end
+    else
+      line = index.zero? ? node.start_line : (node.children[index]&.start_line || node.end_line)
+      pos = offset(line, 0)
+      text = items.map { |item| "#{' ' * node.start_column}- #{item}\n" }.join
+      text = "\n" + text if line > 0 && !@source[line - 1].end_with?("\n")
+    end
+    [pos, pos, text]
   end
 
   def add(node, yaml)
@@ -142,15 +162,35 @@ def same_filename?(left, right)
   left.is_a?(String) && left.unicode_normalize(:nfd).casecmp?(right.unicode_normalize(:nfd))
 end
 
-def build_plan(root, stage, port, group, vm: nil)
-  snapshots = {}
+SEQUENCES = {'rules' => 'rules', 'proxies' => 'proxies', 'proxy-groups' => 'groups'}.freeze
+
+def update_fields(source, changes)
+  original = normalized(Document.new(source).value)
+  changes.each do |key, value|
+    doc = Document.new(source)
+    old = doc.root && doc.field(doc.root, key, ignore_case: true)
+    next if old && original[key] == value
+    source = if old.is_a?(Psych::Nodes::Sequence)
+      doc.edit(doc.insert_items(old, original[key], value))
+    elsif doc.root
+      doc.edit(doc.put(doc.root, key, value, ignore_case: true))
+    else
+      source.empty? ? "#{key}: #{JSON.generate(value)}\n" : "#{source.chomp}\n#{key}: #{JSON.generate(value)}\n"
+    end
+  end
+  require_config(normalized(Document.new(source).value) == original.merge(changes), '无法安全编辑 Clash 扩展')
+  source
+end
+
+def build_plan(root, stage, port, group, vm: nil, options_only: false, overrides: nil, snapshots: {})
 
   read = lambda do |relative, required = false|
+    next overrides[relative] if overrides && overrides.key?(relative)
     begin
       data = File.open(File.join(root, relative), File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
         info = file.stat
         require_config(info.file? && info.nlink == 1 && info.uid == Process.uid, 'Clash 文件类型或归属异常')
-        data = file.read(16 * 1024 * 1024 + 1)
+        data = file.read(16 * 1024 * 1024 + 1) || ''
         require_config(data.bytesize <= 16 * 1024 * 1024, 'Clash 配置文件过大')
         data.force_encoding(Encoding::UTF_8)
       end
@@ -179,8 +219,17 @@ def build_plan(root, stage, port, group, vm: nil)
     require_config(entry && entry['type'] == type, 'Clash 订阅扩展引用无效')
     read.call(profile_file(entry), true)
   end
-  %w[rules proxies groups].zip(%w[rules proxies proxy-groups]).each do |type, field|
-    ext = Document.new(extension.call(type, option[type] || type.capitalize)).value
+  scripts = ['Script', option['script']].compact.uniq.map { |id| extension.call('script', id) }
+  custom = scripts.any? do |script|
+    identity = script.gsub(/\r\n?|[\u2028\u2029]/, "\n").lines.reject { |line| line.lstrip.start_with?('//') }.join.strip
+    !identity.empty? && !identity.match?(/\Afunction\s+main\s*\(\s*config\s*,\s*profileName\s*\)\s*\{\s*return[ \t]+config\s*;\s*\}\z/)
+  end
+  require_config(!custom || options_only, '当前订阅使用自定义覆写脚本，无法安全自动写入。请手动配置后重载，或切回无脚本的订阅')
+  raw = {}
+  extensions = {}
+  SEQUENCES.each do |field, type|
+    raw[type] = extension.call(type, option[type] || type.capitalize)
+    ext = extensions[type] = Document.new(raw[type]).value
     if type == 'proxies' && !ext.empty?
       deleted = sequence(ext['delete'])
       groups = sequence(base['proxy-groups']).map do |entry|
@@ -194,20 +243,14 @@ def build_plan(root, stage, port, group, vm: nil)
     base[field] = apply_sequence(base[field], ext) unless ext.empty?
   end
 
-  ['Script', option['script']].compact.uniq.each do |id|
-    script = extension.call('script', id)
-    identity = script.lines.reject { |line| line.lstrip.start_with?('//') }.join.gsub(/\s+/, '')
-    require_config(identity.empty? || identity == 'functionmain(config,profileName){returnconfig;}',
-                   '当前订阅使用自定义覆写脚本，请在 Clash Verge 手动添加并确认监听')
-  end
   merge_id = option['merge'] || 'Merge'
   global = normalized(Document.new(extension.call('merge', 'Merge')).value)
-  raw_overlay = extension.call('merge', merge_id)
-  overlay = Document.new(raw_overlay)
+  raw['merge'] = merge_id == 'Merge' ? '' : extension.call('merge', merge_id)
+  overlay = normalized(Document.new(raw['merge']).value)
   settings = Document.new(read.call('config.yaml', true)).value
   verge = Document.new(read.call('verge.yaml') || '').value
   # Clash Verge Rev applies sequences, app settings, global merge, then profile merge.
-  candidate = combine(combine(base.merge(settings), global), normalized(overlay.value))
+  candidate = combine(combine(base.merge(settings), global), overlay)
   ports = %w[mixed-port port socks-port redir-port tproxy-port]
   ports.each { |key| candidate[key] = settings[key] if settings.key?(key) }
   tun = mapping(candidate['tun']).merge(mapping(settings['tun']))
@@ -220,8 +263,23 @@ def build_plan(root, stage, port, group, vm: nil)
     candidate['dns'] = mapping(candidate['dns']).merge(values.reject { |_, value| value.nil? || value == false || (value.respond_to?(:empty?) && value.empty?) })
   end
 
+  shared_extension = lambda do |type, id|
+    id == type.capitalize || items.any? do |other|
+      other['uid'] != uid && other['uid'] != id &&
+        (mapping(other['option'])[type] == id || same_filename?(other['file'], by_uid.fetch(id)['file']))
+    end
+  end
+  inherited = !sequence(candidate['listeners']).empty? &&
+    (!overlay.key?('listeners') || shared_extension.call('merge', merge_id))
+  if options_only
+    keys = %w[rules proxy-groups proxies proxy-providers mixed-port port socks-port redir-port tproxy-port
+              external-controller external-controller-tls dns listeners]
+    return JSON.generate(active: Digest::SHA256.hexdigest(uid), snapshots: snapshots,
+                         custom: custom, inherited: inherited, candidate: bounded_tree(candidate.select { |k, _| keys.include?(k) }))
+  end
   if vm
-    changes, vm_result = vm.call(candidate, uid)
+    rules_masked = [settings, global, overlay].any? { |layer| layer.key?('rules') }
+    changes, vm_result = vm.call(candidate, uid, rules_masked ? nil : sequence(extensions['rules']['prepend']))
   else
     groups = sequence(candidate['proxy-groups']).map { |row| mapping(row)['name'] }
     require_config(groups.count(group) == 1, '找不到唯一的指定代理组，请核对当前订阅中的组名')
@@ -240,61 +298,79 @@ def build_plan(root, stage, port, group, vm: nil)
     changes = matches ? {} : {'listeners' => [listener] + listeners}
   end
 
+  if overrides
+    require_config(changes.empty?, '扩展没有按预期生效，请检查当前订阅和覆写顺序')
+    return [candidate, vm_result]
+  end
+
   files = []
-  inherited = false
   cloned = false
+  new_list = false
   unless changes.empty?
-    entry = by_uid[merge_id]
-    shared = merge_id == 'Merge' || items.any? do |other|
-      other['uid'] != uid && other['uid'] != merge_id &&
-        (mapping(other['option'])['merge'] == merge_id || same_filename?(other['file'], entry['file']))
-    end
-    require_config(merge_id == 'Merge' || !same_filename?(current['file'], entry['file']),
-                   '合并扩展与订阅共用文件，无法安全编辑')
-    if shared
-      cloned = merge_id != 'Merge'
-      id = "m-asvm-#{Digest::SHA256.hexdigest(uid)[0, 16]}"
-      file = "#{id}.yaml"
-      relative = "profiles/#{file}"
-      require_config(!by_uid.key?(id) && items.none? { |item| same_filename?(item['file'], file) } &&
-                     read.call(relative).nil?, '专用合并扩展名称已存在')
-      raw_overlay = '' if merge_id == 'Merge' # The global overlay already applies before this one.
-      overlay = Document.new(raw_overlay)
-      list = profiles.field(profiles.root, 'items')
-      active = list.children.fetch(items.index(current))
-      options = profiles.field(active, 'option')
-      reference = if options.is_a?(Psych::Nodes::Mapping)
-        profiles.put(options, 'merge', id)
+    registry = profiles
+    changes.each do |field, rows|
+      type = SEQUENCES[field] || 'merge'
+      id = option[type] || type.capitalize
+      entry = by_uid[id]
+      if type == 'merge'
+        require_config(!inherited, '监听来自订阅、全局配置或共享扩展，自动覆盖会阻断更新。请在原来源手动添加专用监听并重载后重试')
+        new_list = !overlay.key?('listeners')
+        edits = {'listeners' => rows}
       else
-        profiles.put(active, 'option', option.merge('merge' => id))
+        require_config([settings, global, overlay].none? { |layer| layer.key?(field) },
+                       '已有设置或合并扩展整表覆盖了节点、组或规则。请备份并在原处核对或恢复扩展，再重载重试')
+        ext = extensions[type]
+        require_config((ext.keys - %w[prepend append delete]).none? { |key| %w[prepend append delete].include?(key.to_s.downcase) },
+                       '序列扩展字段大小写异常，请核对原扩展')
+        edits = %w[prepend append delete].map { |key| [key, sequence(ext[key])] }.to_h
+        if type == 'rules'
+          existing = edits['prepend']
+          common = rows.each_index.find { |i| rows[i] != existing[i] } || rows.size
+          edits['prepend'] = rows + existing.drop(common)
+        else
+          edits['append'] += rows
+        end
       end
-      registry = profiles.edit(reference, profiles.add(list, JSON.generate({'uid' => id, 'type' => 'merge', 'file' => file})))
-      expected_items = [{'uid' => id, 'type' => 'merge', 'file' => file}] + items.map do |item|
-        item == current ? item.merge('option' => option.merge('merge' => id)) : item
-      end
-      require_config(Document.new(registry).value == profiles.value.merge('items' => expected_items), '无法安全编辑 Clash profile 索引')
-    else
-      relative = profile_file(entry)
-    end
-    updated = raw_overlay
-    changes.each do |name, values|
-      document = Document.new(updated)
-      old_list = document.root && document.field(document.root, name, ignore_case: true)
-      inherited ||= !old_list && !sequence(candidate[name]).empty?
-      updated = if old_list.is_a?(Psych::Nodes::Sequence) && values.drop(1) == candidate[name]
-        document.edit(document.add(old_list, JSON.generate(values.first)))
-      elsif document.root.is_a?(Psych::Nodes::Mapping)
-        document.edit(document.put(document.root, name, values, ignore_case: true))
+      shared = shared_extension.call(type, id)
+      require_config(!entry || !same_filename?(current['file'], entry['file']), '扩展与订阅共用文件，无法安全编辑')
+      if shared
+        require_config(type != 'merge' || (overlay.keys & SEQUENCES.keys).empty?,
+                       '共享合并扩展包含整表覆盖，无法安全复制。请先备份并手动恢复订阅扩展')
+        cloned ||= !raw[type].empty?
+        new_id = "#{type[0]}-asvm-#{Digest::SHA256.hexdigest(uid)[0, 16]}"
+        file = "#{new_id}.yaml"
+        relative = "profiles/#{file}"
+        require_config(!by_uid.key?(new_id) && items.none? { |item| same_filename?(item['file'], file) } &&
+                       read.call(relative).nil?, '专用扩展名称已存在，请核对上次写入与备份')
+        list = registry.field(registry.root, 'items')
+        registered = registry.value['items']
+        index = registered.index { |item| item['uid'] == uid }
+        active = list.children.fetch(index)
+        options = registry.field(active, 'option')
+        updated_option = mapping(registered[index]['option']).merge(type => new_id)
+        reference = if options.is_a?(Psych::Nodes::Mapping)
+          registry.put(options, type, new_id)
+        else
+          registry.put(active, 'option', updated_option)
+        end
+        added = {'uid' => new_id, 'type' => type, 'file' => file}
+        updated = Document.new(registry.edit(reference, registry.add(list, JSON.generate(added))))
+        expected = registered.dup
+        expected[index] = registered[index].merge('option' => updated_option)
+        require_config(updated.value == registry.value.merge('items' => [added] + expected), '无法安全编辑 Clash profile 索引')
+        registry = updated
       else
-        require_config(document.value.empty?, '合并扩展 YAML 无法安全编辑')
-        "#{updated.empty? ? '' : updated.chomp + "\n"}#{name}: #{JSON.generate(values)}\n"
+        relative = profile_file(entry)
       end
-      candidate[name] = values
+      files << [relative, update_fields(raw[type], edits)]
     end
-    require_config(normalized(Document.new(updated).value) == normalized(overlay.value).merge(changes),
-                   '无法安全编辑 Clash 合并扩展')
-    files << [relative, updated]
-    files << ['profiles.yaml', registry] if registry
+    files << ['profiles.yaml', registry.edit] unless registry.equal?(profiles)
+    # Re-read our proposed files in Verge order, including the implicit first selector update.
+    candidate, checked = build_plan(root, nil, port, group, vm: vm, overrides: files.to_h, snapshots: snapshots)
+    if vm
+      require_config(checked.values_at(:chain, :port) == vm_result.values_at(:chain, :port),
+                     '扩展改变了专用链路，请核对首跳和监听')
+    end
     files.each do |path, contents|
       dest = File.join(stage, 'output', path)
       FileUtils.mkdir_p(File.dirname(dest), mode: 0700)
@@ -305,7 +381,7 @@ def build_plan(root, stage, port, group, vm: nil)
     end
     File.write(File.join(stage, 'candidate.yaml'), YAML.dump(candidate), perm: 0600)
   end
-  result = {files: files.map(&:first), snapshots: snapshots, inherited: inherited, cloned: cloned, providers: paths || []}
+  result = {files: files.map(&:first), snapshots: snapshots, new_listener_list: new_list, cloned: cloned, providers: paths || []}
   JSON.generate(result.merge(vm_result || {}))
 end
 

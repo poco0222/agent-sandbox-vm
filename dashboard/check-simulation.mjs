@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {mock} from "node:test";
 import {demoEnv as env, firstExample, landingExample} from "./simulation.js";
-import {deploymentRequest, vmAction} from "./request.ts";
+import {deploymentRequest, hostAction, vmAction} from "./request.ts";
 import {vmProgress} from "./vmProgress.ts";
 
 globalThis.document = {
@@ -151,6 +151,106 @@ api.resetSimulation();
 await assert.rejects(measuring,{name:"AbortError"});
 await tick(25000);
 assert.deepEqual(await api.instances(),[]);
+
+api.resetSimulation(true);
+const status=()=>call("local/status");
+async function access() {
+  const info=await call("local/access");
+  assert.equal(info.ruleOrder,false,"正常主机演练不应提示修改真实规则顺序");
+  return info;
+}
+const run=({ticket,maintenance,package:pkg},confirm_exit)=>call("local/run",{ticket,maintenance,package:pkg,confirm_exit});
+async function rejected(path,body) {
+  const check=assert.rejects(call(path,body),/模拟演练范围/);
+  await tick(650);
+  await check;
+}
+assert.equal(api.writeToken,"");
+assert.equal(api.evidenceChannel({name:env}),null);
+assert.deepEqual(await call("local/list"),{hosts:[]});
+assert.equal((await access()).dependencies,false);
+for (const path of ["instances","measure","run","panel/status","terminal","maintenance/apply","accept/read",
+                    "local/verify","local/checks","local/link","local/unknown"])
+  await rejected(path,{env});
+const [{value:listener}]=(await access()).listeners;
+const connect={listener,name:env,confirmed:true};
+for (const change of [{name:"other"},{listener:"other"},{confirmed:false},{secret:"test"}])
+  await rejected("local/connect",{...connect,...change});
+const oldPlan=await delayed("local/connect",connect);
+const connecting=call("local/connect",connect);
+api.resetSimulation(true,true);
+await assert.rejects(connecting,{name:"AbortError"});
+assert.equal((await access()).dependencies,true);
+await rejected("local/connect",connect);
+const install=await call("local/preview",{dependencies:true});
+assert.equal(hostAction(install),"install");
+await assert.rejects(run({...install,package:"other"}));
+await run(install);
+assert.equal((await status()).state,"running");
+await tick(3000);
+assert.equal((await status()).state,"idle");
+assert.equal((await access()).dependencies,false);
+const current=await delayed("local/connect",connect);
+assert.equal(hostAction(current),"deploy");
+assert.notEqual(oldPlan.ticket,current.ticket);
+await rejected("local/cancel",{ticket:oldPlan.ticket});
+await assert.rejects(run(oldPlan,oldPlan.egress_ip));
+await assert.rejects(run(current,"192.0.2.99"));
+await run(current,current.egress_ip);
+assert.equal((await status()).state,"running");
+await tick(4000);
+assert.equal((await status()).state,"complete");
+await assert.rejects(run(current,current.egress_ip));
+
+const form={...await setup("verge"),resume:false};
+api.resetSimulation();
+assert.equal(api.simulation.host,true);
+assert.equal((await status()).state,"idle");
+assert.deepEqual((await call("local/options",{automatic:true})).subscriptions,[verge]);
+for (const change of [{env:"other"},{node:"other"},{subscription:"other"},{mounts:["other"]},
+  {landing:{...form.landing,password:"test"}},{landing_import:"test"},{first_hop:form.landing}])
+  await rejected("local/measure",{...form,...change});
+const pending=call("local/measure",form);
+api.resetSimulation();
+await assert.rejects(pending,{name:"AbortError"});
+const prior=await delayed("local/measure",form);
+const preparing=call("local/prepare",{...form,seen_exit:prior});
+api.resetSimulation();
+await assert.rejects(preparing,{name:"AbortError"});
+for (const source of ["verge","vps"]) {
+  api.resetSimulation();
+  const request={...await setup(source),resume:false};
+  const {egress_ip,timezone,proof}=await delayed("local/measure",request);
+  const preview={...request,seen_exit:{egress_ip,timezone,proof}};
+  await rejected("local/prepare",{...preview,seen_exit:{egress_ip,timezone,proof:prior.proof}});
+  await rejected("local/prepare",{...preview,resume:true});
+  const cancelled=await delayed("local/prepare",preview);
+  await call("local/cancel",{ticket:cancelled.ticket});
+  await assert.rejects(run(cancelled));
+  const add=await delayed("local/prepare",preview);
+  assert.equal(hostAction(add),"maintenance");
+  await assert.rejects(run({...add,maintenance:false}));
+  await run(add);
+  assert.equal((await status()).state,"running");
+  await tick(3000);
+  assert.equal((await status()).reload_required,true);
+  await rejected("local/prepare",preview);
+  const publish=await delayed("local/prepare",{...preview,resume:true});
+  assert.equal(hostAction(publish),"deploy");
+  await run(publish);
+  assert.equal((await status()).steps[0].state,"running");
+  await tick(4000);
+  const receipt=await status();
+  assert.equal(receipt.state,"complete");
+  assert.equal(receipt.name,env);
+  assert.ok(receipt.message.includes(egress_ip));
+  assert.ok(receipt.steps.every(step=>step.state==="complete"));
+}
+rememberExit("host/"+env,prior,"test");
+assert.equal(previousExit("host/"+env),undefined);
+api.resetSimulation(false);
+assert.deepEqual(await api.instances(),[]);
+await rejected("local/access",{});
 assert.deepEqual(touched,[]);
 mock.timers.reset();
-console.log("PASS · simulation isolation, four first hops, rebind, faults, controls and cancellation");
+console.log("PASS · VM and host isolation, first hops, dependencies, connect, reload, receipts, faults and cancellation");

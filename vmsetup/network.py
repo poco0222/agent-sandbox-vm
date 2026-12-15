@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from native import network_setup as clash, runtime
+from native import install, network_setup as clash, runtime
 from native.runtime import node_digest
 
 from . import ActionRequired, SetupError
@@ -132,12 +132,16 @@ def dedicated_route(request, first, host_port=None):
     group = route_name(request, host=host)
     port = host_port if host else 49000 + int(group[-8:], 16) % 7000
     outbound = dict(request['landing'], name=group + '-exit', **{'dialer-proxy': first, 'ip-version': 'ipv4'})
+    return dedicated_entries(group, port, outbound)
+
+
+def dedicated_entries(group, port, outbound):
     return {'proxies': outbound,
             'proxy-groups': {'type': 'select', 'name': group, 'proxies': [outbound['name']]},
             'listeners': {'type': 'mixed', 'listen': '127.0.0.1', 'name': group + '-in', 'port': port, 'proxy': group}}
 
 
-def _plan(request, *, host_port=None):
+def route_input(request, host_port):
     source, proxy, source_snapshots = selection(request)
     landing = validate_landing(request.get('landing'))
     if source == 'vps':
@@ -161,9 +165,27 @@ def _plan(request, *, host_port=None):
                 raise ActionRequired('主机部署须使用当前 Clash 订阅。')
             payload.update(alias=alias.replace('asvm-vm-', 'asvm-host-', 1), protect=runtime.required_rules())
         payload['route'] = dedicated_route(request, payload['alias'], host_port)
+    if not host:
+        payload['guard'] = runtime.required_rules()
+    return payload, landing, source_snapshots
+
+
+def _plan(request, *, host_port=None):
+    from . import instances
+
+    payload, landing, source_snapshots = route_input(request, host_port)
+    proxy = payload['node']
     home = Path.home().resolve()
     try:
         root = clash.clash_root(home / clash.CLASH_DIR)
+        bindings = []
+        for target in instances.discover()[0].values():
+            values = instances.profile(target.directory / 'env.sh', home)
+            if not values.get('ASVM_CLIENT') and values.get('LANDING_IP') and values.get('FIRST_HOP_SHA256'):
+                bindings.append([values['LANDING_IP'], values['FIRST_HOP_SHA256']])
+        payload['bindings'] = bindings
+    except ValueError:
+        raise ActionRequired('无法核对同机 VM 的首跳绑定，请检查实例配置后重试。') from None
     except (OSError, clash.SetupError):
         raise ActionRequired('请在 Clash Verge 选中本地配置或订阅，启用普通 mixed 或 HTTP 监听。') from None
     try:
@@ -190,10 +212,10 @@ def _plan(request, *, host_port=None):
     if not changes:
         summary = 'Clash 磁盘配置已包含固定首跳规则，部署时将实测当前生效的连接。'
     else:
-        summary = '已离线校验候选。将备份并更新当前配置的落地接入地址规则，需要确认维护窗口。'
-        if metadata['inherited']:
-            summary += '覆写保留了当前继承的规则或节点，订阅刷新后请重新核对。'
-        if any(file == 'profiles.yaml' for file, _ in changes):
+        summary = '已离线校验。将备份当前订阅的扩展，增补专用节点和规则。请确认维护窗口。'
+        if metadata['new_listener_list']:
+            summary += '将新建本订阅的监听列表，今后上游新增监听需手动合并。'
+        if len(changes) > 1 or any(file == 'profiles.yaml' for file, _ in changes):
             summary += '请在写入前完全退出 Clash Verge，写入后再打开。'
         else:
             summary += '写入后请在 Clash Verge 重新加载当前配置。'
@@ -203,7 +225,7 @@ def _plan(request, *, host_port=None):
         summary = '将在当前配置的扩展中保存双跳节点和专用本机监听。' + summary
     plan = clash.NetworkPlan(root, port, group, tuple(sorted(snapshots.items())), changes, summary,
                              reuse_port=not metadata.get('new_listener'), private_paths=private_paths,
-                             inherited=metadata['inherited'], cloned=metadata['cloned'])
+                             new_listener_list=metadata['new_listener_list'], cloned=metadata['cloned'])
     return plan, chain, dict(proxy, name=chain[-1]), landing
 
 
@@ -251,6 +273,7 @@ def preview(request) -> dict:
 
 
 def ensure_first_hop(request, *, expected_fingerprint=None, expected_first_hop_sha256=None) -> int:
+    from .hosts import host_ports
     if 'client' in request:
         route = client_route(request)
         if (expected_first_hop_sha256 != route.binding
@@ -270,8 +293,17 @@ def ensure_first_hop(request, *, expected_fingerprint=None, expected_first_hop_s
         raise ActionRequired(plan.summary)
     if plan.changed:
         try:
-            backup = Path.home().resolve() / 'DevTools/state/claude-env-kit/clash-backups'
-            clash.apply_network(plan, backup, maintenance_confirmed=True)
+            home = Path.home().resolve()
+            state = install.private_dir(home / 'DevTools/state/claude-env-kit', home)
+            with install.install_lock(state):
+                if plan.port in host_ports(home):
+                    raise ActionRequired('首跳端口已绑定主机环境，请重新预览。')
+                if request.get('create'):
+                    from . import guest
+                    guest.check_new(request['env'])
+                    if plan.port in guest.vm_ports()[0]:
+                        raise ActionRequired('首跳端口与已有 VM 转发冲突，请重新预览。')
+                clash.apply_network(plan, state / 'clash-backups', maintenance_confirmed=True)
         except (OSError, clash.SetupError) as error:
             if plan.requires_relaunch and str(error).startswith('更新扩展引用前'):
                 raise ActionRequired('请在维护窗口完全退出 Clash Verge，再继续部署。') from None

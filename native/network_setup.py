@@ -53,7 +53,7 @@ class NetworkPlan:
     summary: str
     reuse_port: bool = False
     private_paths: tuple = ()
-    inherited: bool = False
+    new_listener_list: bool = False
     cloned: bool = False
 
     @property
@@ -62,7 +62,7 @@ class NetworkPlan:
 
     @property
     def requires_relaunch(self):
-        return any(path == 'profiles.yaml' for path, _ in self.changes)
+        return len(self.changes) > 1 or any(path == 'profiles.yaml' for path, _ in self.changes)
 
     @property
     def preview_digest(self):
@@ -189,14 +189,14 @@ def preview_network(clash_dir, port, group, *, ruby, mihomo):
         summary = f'将为当前订阅增加 mixed 监听 {endpoint}，已通过 mihomo -t 离线校验。拟写入 {files}。'
         if metadata['cloned']:
             summary += '当前订阅将使用共享扩展的独立副本，其他订阅继续使用原扩展。'
-        if metadata['inherited']:
-            summary += '当前继承的监听列表将随专用监听一并保留在此订阅扩展；上游后续更新监听列表时需重新核对。'
+        if metadata['new_listener_list']:
+            summary += '将新建本订阅的监听列表，今后上游新增监听需手动合并。'
         if any(path == 'profiles.yaml' for path, _ in changes):
             summary += '请在所选维护窗口手动完全退出 Clash Verge，确认写入后自行重新打开。'
         else:
             summary += '请在所选维护窗口确认写入，再在 Clash Verge 重新加载当前订阅的本地配置。'
     return NetworkPlan(root, port, group, snapshots, changes, summary,
-                       inherited=metadata['inherited'], cloned=metadata['cloned'])
+                       new_listener_list=metadata['new_listener_list'], cloned=metadata['cloned'])
 
 
 def require_verge_closed():
@@ -310,7 +310,7 @@ def apply_network(plan, backup_dir, *, maintenance_confirmed=False):
             write_backup(manifest, json.dumps({'clash_dir': str(root), 'files': receipt}, indent=2).encode())
             try:
                 for relative, data in plan.changes:
-                    if relative == 'profiles.yaml':
+                    if plan.requires_relaunch:
                         require_verge_closed()
                     check_snapshots(root, ((path, after[path] if path in applied else checksum)
                                            for path, checksum in plan.snapshots))

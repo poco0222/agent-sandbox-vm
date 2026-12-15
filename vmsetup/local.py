@@ -1,5 +1,6 @@
 """Non-interactive host deployment. Only fixed messages and flags leave the installer."""
 from ipaddress import IPv4Address
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ from typing import NamedTuple, Optional
 
 from native import dependencies as deps, environments as envs, install, network_setup as clash, runtime
 
-from . import SetupError, engine, hosts, network as routes
+from . import SetupError, engine, hosts, network as routes, network_catalog as catalog, network_probe
 
 
 Problem = hosts.Problem
@@ -24,6 +25,7 @@ STEPS = {
 PHASES = {
     "install": ("check", "dependencies"),
     "listener": ("check", "dependencies", "listener", "reload"),
+    "reserve": ("check", "dependencies", "listener"),
     "publish": ("check", "dependencies", "listener", "exit", "review", "command", "app"),
 }
 MESSAGES = {
@@ -36,6 +38,7 @@ MESSAGES = {
     "interrupted": engine.INTERRUPTED,
     "browser": "请完全退出该环境的专用 Chrome，再继续部署。不会关闭其他窗口。",
     "quit": "请在维护时间完全退出 Clash Verge，然后继续部署。",
+    "manual": "已为此环境预留端口。请手动配置专用双跳、监听和防直连规则，在 Clash Verge 重载后继续。",
     "reload": "已备份并写入。请在 Clash Verge 重新加载当前订阅后继续部署。",
     "reopen": "已备份并写入。请重新打开 Clash Verge 后继续部署。",
     "installed": "命令行工具已安装，请继续部署。",
@@ -52,13 +55,15 @@ class InstallOnly(NamedTuple):
 class Plan(NamedTuple):
     public: dict
     port: int
-    expected: IPv4Address
+    expected: Optional[IPv4Address]
     tools: Optional[dict]
     subscription: bytes
     stamps: tuple
     network_digest: str
     host: envs.Host
     group: str
+    identity: tuple
+    external: Optional[str]
 
 
 def paths():
@@ -71,12 +76,93 @@ def stamp(path):
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_size) if info else None
 
 
+def reservation_snapshot(home, port):
+    root = clash.clash_root(home / runtime.CLASH_DIR)
+    info = catalog.helper("host-options", b"", root)
+    data, digest = hosts.effective(home)
+    if port in hosts.claimed_ports(info["candidate"]) or port in hosts.claimed_ports(data):
+        raise Problem("端口已出现在本机配置中，请保留预留记录。")
+    files = [root / "profiles", root / "clash-verge.yaml", root / "profiles.yaml"]
+    for path in (root / "profiles").iterdir():
+        if len(files) > 4096 or not runtime.own_path(path, False):
+            raise Problem("无法确认预留后是否修改过配置，请保留记录。")
+        files.append(path)
+    return sha256(repr((info["snapshots"], digest, [(p.name, stamp(p)) for p in sorted(files)])).encode()).hexdigest()
+
+
+def reservation_plan(host):
+    home, state = paths()
+    host.inspect()
+    owner = host.ownership()
+    ledger = install.private_dir(state / "web" / host.name, home)
+    named = ledger / "status.json"
+    current = ledger.parent / "status.json"
+    if (not owner or owner.get("manual") is not True or not owner.get("reservation")
+            or runtime.file_stat(host.config) or set(host.state.iterdir()) != {host.owner}
+            or set(ledger.iterdir()) != {named} or not hosts.available(owner["port"])
+            or owner["port"] in hosts.reserved() | hosts.reservations_for(home, host)[0]
+            or owner["reservation"] != reservation_snapshot(home, owner["port"])):
+        raise Problem("不能确认仍为纯预留。已保留名称、端口和记录，可以另名新建。")
+    with os.fdopen(engine._open_private(named, os.O_RDONLY), "rb") as handle:
+        record = json.loads(handle.read(4097))
+    if record != dict(name=host.name, state="action_required", action="reserve", step="listener", code="manual"):
+        raise Problem("已尝试继续部署，请保留记录。")
+    # Cancelling the latest reservation archives the shared status along with it.
+    latest = None
+    if runtime.file_stat(current):
+        require_records(host.name)
+        with os.fdopen(engine._open_private(current, os.O_RDONLY), "rb") as handle:
+            latest = json.loads(handle.read(4097))
+        if latest.get("name") == host.name and latest != record:
+            raise Problem(RECORD_ERROR)
+    paths_to_move = ([current] if latest == record else []) + [ledger, host.state]
+    return ([f"释放本地名称 {host.name} 和端口 {owner['port']} 的预留", "归档部署记录，不修改 Clash 和已有资料"],
+            (host, None, paths_to_move, [stamp(p) for p in (host.owner, host.state, named, current, ledger)]))
+
+
 def dependencies():
-    if os.environ.get("CLAUDE_BIN") and not deps.installed(deps.CLI):
-        raise Problem(f"CLAUDE_BIN 必须指向官方 Claude Code {deps.CLI_VERSION}，请修正路径。")
+    missing = [name for name in deps.DOWNLOADS if not deps.installed(name)]
+    if deps.CLI in missing and (conflict := deps.cli_conflict()):
+        raise Problem(conflict)
     return [{"name": name, "source": source,
              "destination": f"~/DevTools/cli/claude-code/{deps.CLI_VERSION}/bin" if name == deps.CLI else "应用程序（手动拖入）"}
-            for name, (source, _) in deps.DOWNLOADS.items() if not deps.installed(name)]
+            for name, (source, _) in deps.DOWNLOADS.items() if name in missing]
+
+
+def manual_route(home, request, port, group, public, reason):
+    payload, landing, _ = routes.route_input(request["route"], port)
+    route = payload["route"]
+    first = dict(payload["node"], name=payload["alias"])
+    root = home / runtime.CLASH_DIR
+    config = catalog.document(catalog.LocalFiles(root).read(Path("clash-verge.yaml")))
+    missing, differences = [], []
+    safe_fields = routes.COMMON_PROXY_OPTIONS | set().union(*routes.PROXY_OPTIONS.values()) | {
+        "dialer-proxy", "proxy", "proxies", "listen"}
+    for key, entry, label in (("proxies", first, "首跳"), ("proxies", route["proxies"], "落地"),
+                              ("proxy-groups", route["proxy-groups"], "专用组"), ("listeners", route["listeners"], "监听")):
+        rows = config.get(key)
+        matches = [row for row in rows if isinstance(row, dict) and row.get("name") == entry["name"]] \
+            if isinstance(rows, list) else []
+        if matches == [entry]:
+            continue
+        missing.append(label)
+        if len(matches) != 1:
+            differences.append(label + ("名称重复" if matches else "未找到指定名称"))
+            continue
+        actual = matches[0]
+        changed = {k for k in entry.keys() | actual.keys()
+                   if k not in actual or k not in entry or actual[k] != entry[k]}
+        names = sorted(changed & safe_fields)
+        if changed - safe_fields:
+            names.append("其他参数")
+        differences.append(label + "需核对 " + "、".join(names))
+    if not runtime.protected_rules(config.get("rules")):
+        missing.append("防直连规则")
+    if missing or not request["resume"]:
+        public.update(action="reload" if request["resume"] else "reserve", manual=reason,
+                      group=group, first=first["name"], needs=missing, differences=differences)
+        return None
+    return root, landing, [first["name"]], first, route
 
 
 def plan(request):
@@ -90,52 +176,79 @@ def plan(request):
             raise Problem("所需应用均已安装，请刷新后继续。")
         return InstallOnly({"action": "install", "missing": missing, "maintenance": False,
                             "package": missing[0]["name"]}), None
-    host, profile, app, port, expected, group, subscription = hosts.select(request)
+    host, profile, app, port, expected, group, subscription, manual, external = hosts.select(request)
     exists = install.inspect_app(app, home, host.bundle)
     missing = dependencies()
     public = {"name": host.name, "port": port, "new_app": not exists, "missing": missing,
               "maintenance": False, "relaunch": False, "action": "publish"}
+    identity = ()
+    probe = None
     tools = network = None
     if missing:
         public.update(action="install", package=missing[0]["name"])
     else:
         tools = install.installed_tools(home)
         try:
-            if request.get("route"):
+            if manual and request.get("route"):
+                probe = manual_route(home, request, port, group, public, manual)
+                if not probe:
+                    raise runtime.ListenerMissing()
+            elif request.get("route"):
                 route = request["route"]
                 network, chain, first, landing = routes._plan(route, host_port=port)
                 if network.group != group or network.port != port:
                     raise Problem("专用连接发生变化，请重试。")
                 if network.changed:
                     raise runtime.ListenerMissing("需要写入当前订阅扩展")
-            flags = runtime.check_listener(home, port, tools["ruby"], group)
-            if not flags["reject"]:
-                raise Problem(hosts.RULE_FIX)
-            public.update(tun=flags["tun"], ipv6=flags["ipv6"])
-            runtime.check_socket(port, tools)
+            state = runtime.check_listener(home, port, tools["ruby"], group, tools["nc"], external=external)
+            if state.problem:
+                raise Problem(state.problem)
+            identity = state.identity
+            public.update(tun=True, ipv6=True, networkMessage=runtime.network_notice(state.checks))
             if network:
-                routes.verify_connection(network.root, port, landing["server"], landing["port"], chain, first,
-                                         route=routes.dedicated_route(route, chain[-1], port))
+                probe = (network.root, landing, chain, first, routes.dedicated_route(route, chain[-1], port))
+            elif not probe and group.startswith("asvm-host-"):
+                saved = runtime.read_listener(home, port, tools["ruby"], group)
+                if saved[5]:
+                    first, outbound = saved[5]
+                    dedicated = routes.dedicated_entries(group, port, outbound)
+                    dedicated["listeners"] = saved[-1]
+                    probe = (home / runtime.CLASH_DIR, outbound, [first["name"]], first, dedicated)
             if runtime.chrome_running(tools["ps"], profile, port) != "stopped":
                 raise Problem(MESSAGES["browser"])
         except SetupError as error:
             raise Problem(str(error)) from None
         except runtime.ListenerMissing:
-            try:
-                network = network or clash.preview_network(home / runtime.CLASH_DIR, port, group,
-                                                ruby=tools["ruby"], mihomo=tools["mihomo"])
-            except runtime.SetupError:
-                raise Problem("无法生成监听预览。请核对当前订阅的唯一普通组名、端口占用、扩展及离线缓存。") from None
-            public.update(action="listener" if network.changed else "reload",
-                          maintenance=network.changed, relaunch=network.requires_relaunch,
-                          inherited=network.inherited, cloned=network.cloned)
+            if manual:
+                if not public.get("manual"):
+                    raise Problem(manual + "。请在原配置恢复专用监听并重载后重试，本工具不会改写。") from None
+            else:
+                try:
+                    network = network or clash.preview_network(home / runtime.CLASH_DIR, port, group,
+                                                    ruby=tools["ruby"], mihomo=tools["mihomo"])
+                except runtime.SetupError:
+                    raise Problem("无法生成监听预览。请核对当前订阅的唯一普通组名、端口占用、扩展及离线缓存。") from None
+                public.update(action="listener" if network.changed else "reload",
+                              maintenance=network.changed, relaunch=network.requires_relaunch,
+                              new_listener_list=network.new_listener_list, cloned=network.cloned)
         except runtime.SetupError:
             raise Problem("请打开 Clash Verge，切换到原订阅并重载。核对专用监听是否仅绑定所选代理组且未与其他端口冲突。") from None
-    watched = [host.entry, app, app / "Contents/Info.plist", app / "Contents/MacOS/launch", host.config,
+    digest = network.preview_digest if network else ""
+    watched = [host.owner, host.entry, app, app / "Contents/Info.plist", app / "Contents/MacOS/launch", host.config,
                home / runtime.CLASH_DIR / "clash-verge.yaml", host.launcher, profile,
                profile / "Default/Preferences", runtime.isolated_paths(home, host.name)[1]]
     return Plan(public, port, expected, tools, subscription,
-                tuple(stamp(path) for path in watched), network.preview_digest if network else "", host, group), network
+                tuple(stamp(path) for path in watched), digest, host, group, identity, external), probe or network
+
+
+def measure_external(signature):
+    path, result, _ = network_probe.host_ipv4(Path.home().resolve(), signature.port, signature.group,
+                                              signature.identity[0], signature.expected, external=signature.external)
+    if (path != 'pass' or (signature.expected is not None and result is not True)
+            or (signature.expected is None and (not isinstance(result, IPv4Address) or not result.is_global
+                                                or result.is_multicast or result.is_reserved))):
+        raise Problem("未核实专用监听的实际连接和公网出口，请核对当前配置后重试。")
+    return result
 
 
 def progress(record):
@@ -158,6 +271,8 @@ def progress_steps(record, result):
     labels = {**STEPS, "review": "发布前再次核对配置和入口"}
     if action == "install":
         labels["check"] = "核对安装条件"
+    if action == "reserve":
+        labels["listener"] = "为手动接入预留专用端口"
     if action == "listener":
         labels["listener"] = "备份配置并添加专用连接"
         labels["reload"] = "让 Clash Verge 应用新配置"
@@ -195,7 +310,7 @@ def status(name=None):
             if not isinstance(record, dict) or (name and record.get("name") != name):
                 raise ValueError
             result = progress(record)
-            if record["code"] in ("reload", "reopen"):
+            if record["code"] in ("reload", "reopen", "manual"):
                 result["reload_required"] = True
             # Older unnamed progress predates managed environments.
             if not name and set(record) == {"state", "step", "code"}:
@@ -211,6 +326,10 @@ def status(name=None):
                 result.update(state="action_required", message=MESSAGES["interrupted"])
             if "action" in record:  # Older ledgers only identify the current operation.
                 result["steps"] = progress_steps(record, result)
+            if idle and record.get("dependencies") and result["state"] == "action_required":
+                package = deps.CLI if record["code"] == "installed" else record["code"]
+                if package in deps.DOWNLOADS and deps.installed(package):
+                    return {"state": "idle"}
             if not idle and not name and result["state"] != "running":
                 return {"state": "running", "step": "正在同步部署进度"}
             return result
@@ -253,10 +372,6 @@ def run(request, expected_signature):
             public = signature.public
             save("dependencies")
             downloads = install.private_dir(directory / "installers", home)
-            for name in deps.APP_EXECUTABLES:
-                dmg = downloads / (name + ".dmg")
-                if runtime.own_path(dmg, directory=False) and deps.installed(name):
-                    dmg.unlink()
             if public["action"] == "install":
                 name = public["package"]
                 if name == deps.CLI:
@@ -269,15 +384,31 @@ def run(request, expected_signature):
                 return save("dependencies", "action_required", name)
             save("listener")
             if not host.ownership():
-                host.state.mkdir(mode=0o700, parents=True, exist_ok=False)
                 claim = {"name": host.name, "port": signature.port, "choice": envs.choice_digest(signature.group)}
-                if request.get("route"):
+                if request.get("route") or signature.external:
                     claim["egress"] = str(signature.expected)
-                install.write_file(host.owner, json.dumps(claim).encode(), 0o600, exclusive=True)
+                if signature.external:
+                    claim["external"] = signature.external
+                if public["action"] == "reserve":
+                    if not hosts.available(signature.port):
+                        return save("listener", "action_required", "check")
+                    claim["manual"] = True
+                    try:
+                        claim["reservation"] = reservation_snapshot(home, signature.port)
+                    except hosts.INVALID + (Problem,):
+                        pass  # A reservation may still proceed, but cannot be safely released from the console.
+                with install.install_lock(state):
+                    if plan(request)[0] != signature:
+                        return save("listener", "action_required", "check")
+                    host.state.mkdir(mode=0o700, parents=True, exist_ok=False)
+                    install.write_file(host.owner, json.dumps(claim).encode(), 0o600, exclusive=True)
+                    signature = signature._replace(stamps=(stamp(host.owner), *signature.stamps[1:]))
                 request = {**request, "resume": True}
+            if public["action"] == "reserve":
+                return save("listener", "action_required", "manual")
             if public["action"] == "listener":
                 try:
-                    if not hosts.available(signature.port) or plan(request)[0] != signature:
+                    if (not network.reuse_port and not hosts.available(signature.port)) or plan(request)[0] != signature:
                         return save("listener", "action_required", "check")
                     clash.apply_network(network, state / "network-backups", maintenance_confirmed=True)
                 except runtime.SetupError as error:
@@ -289,7 +420,17 @@ def run(request, expected_signature):
                 return save("listener", "action_required")
             port, expected, tools = signature.port, signature.expected, signature.tools
             save("exit")
-            runtime.check_proxy(port, expected, tools)
+            if network:
+                root, landing, chain, first, route = network
+                routes.verify_connection(root, port, landing["server"], landing["port"], chain, first,
+                                         route=route, host_pid=signature.identity[0])
+            if runtime.check_listener(home, port, tools["ruby"], signature.group, tools["nc"],
+                                      external=signature.external).require() != signature.identity:
+                return save("check", "action_required")
+            if signature.external:
+                measure_external(signature)
+            else:
+                runtime.check_proxy(port, expected, tools)
             with install.install_lock(state):
                 record["review"] = True
                 save("check")

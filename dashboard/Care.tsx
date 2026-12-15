@@ -4,8 +4,8 @@ import {GlassPopover, GlassPopoverTrigger, GlassPopoverContent, GlassPopoverTitl
 import {useEffect, useRef, useState, type ReactNode} from "react";
 import {Link} from "react-router";
 import {ArchiveRestore, ArrowRight, Brush, ChevronRight, Copy, Info, RefreshCw, ShieldCheck, Terminal} from "lucide-react";
-import {hostCommandChecked} from "./panel.js";
 import {api, simulation, watchAcceptance} from "./api";
+import {restrictedCoreItem} from "./panel.js";
 import css from "./Console.module.css";
 
 const exitNotice = "通过专用代理访问 api.ipify.org 和 api6.ipify.org，对方可见来源。单独检测出口时，IPv4 匹配后还会经同一代理访问 IPinfo 查询地区和时区。若 IPv6 握手提前中断且本机条件符合，会向同一代理额外请求两次 IPv6 隧道和一次 IPv4 对照，均不发送 TLS 数据。";
@@ -30,7 +30,7 @@ export function Command({value, compact=false}:{value:string; compact?:boolean})
   },[note]);
   const show = !compact || note==="请选中复制";
   return <div className={show ? css.command : undefined}>{show && <code>{value}</code>}
-    <GlassButton size="sm" tint={.9} onClick={async()=>{
+    <GlassButton type="button" size="sm" tint={.9} onClick={async()=>{
       try {await navigator.clipboard.writeText(value); setNote("已复制");}
       catch {setNote("请选中复制");}
     }} aria-live="polite"><Copy />{note || (compact ? "复制命令" : "复制")}</GlassButton></div>;
@@ -58,18 +58,18 @@ export function StartClaude({kind, name, command, disabled, children, onBusy}:{
       <GlassButton material="tinted" className={css.primary} disabled={busy || disabled} aria-busy={busy} onClick={start}>
         <Terminal aria-hidden="true"/>{busy ? "正在打开终端…" : "在终端启动 Claude Code"}
       </GlassButton>
-      {kind==="host" && <Command value={command} compact/>}
-      {!simulation && <Help title="首次登录">{children}</Help>}
+      {kind==="host" && command && <Command value={command} compact/>}
+      {!simulation && (kind==="vm" || command) && <Help title="首次登录">{children}</Help>}
       {!simulation && kind==="vm" && <Help title="查看命令"><Command value={command}/></Help>}
     </div>
     {error ? <p role="alert" className={css.error}>{error}</p> :
-      <p role="status">{result || (simulation ? "只展示模拟回执，不会打开终端。" : kind==="vm" ? "启动前会核验隔离规则和公网出口。" : "启动时会联网核对出口。")}</p>}
+      (result || kind==="vm" || command) && <p role="status">{result || (simulation ? "只展示模拟回执，不会打开终端。" : kind==="vm" ? "启动前会核验隔离规则和公网出口。" : "启动时会联网核对出口。")}</p>}
   </div>;
 }
 
 const labels = {active:"运行中", inactive:"未运行", pass:"通过", fail:"未通过", found:"已发现", absent:"未发现", review:"需注意", manual:"无法自动验证",
   unknown:"无法确认", missing:"未找到", untested:"未测", na:"不适用", observed:"已采样"};
-interface Item {title:string; state:keyof typeof labels; detail?:string}
+export interface Item {title:string; state:keyof typeof labels; detail?:string}
 interface Scan {
   scan:string; items:Item[]; managed:string[];
   caches:{id:string; title:string}[];
@@ -84,17 +84,16 @@ function Rows({items}:{items:Item[]}) {
   </div>)}</dl>;
 }
 
-function HostResults({items, compact}:{items:Item[]; compact:boolean}) {
-  const essential: Record<string,string> = {"专用资料与账号目录":"账号目录","专用监听与拒绝规则":"代理与防直连"};
-  const issue = (i:Item)=>["fail","missing","unknown","review"].includes(i.state);
-  const shown = items.filter(i=>issue(i) || !compact || essential[i.title])
+function HostResults({items}:{items:Item[]}) {
+  const restricted = restrictedCoreItem(items);
+  const issue = (i:Item)=>i!==restricted && ["fail","missing","unknown","review"].includes(i.state);
+  const shown = items.slice()
     .sort((a,b)=>Number(issue(b))-Number(issue(a)));
   if (!items.length) return <p className={css.gate}>未取得检查结果</p>;
   return <div className="status-list">
-    {shown.map(i=>compact ?
-      <div key={i.title}><span>{essential[i.title] || i.title}</span><span data-state={i.state}>{labels[i.state]}</span></div> :
+    {shown.map(i=>
       <details key={i.title} open={issue(i)}>
-        <summary>{i.title}<span data-state={i.state}>{labels[i.state]}<ChevronRight aria-hidden="true"/></span></summary>
+        <summary>{i.title}<span data-state={i===restricted ? "restricted" : i.state}>{i===restricted ? "权限受限，未核实" : labels[i.state]}<ChevronRight aria-hidden="true"/></span></summary>
         <p>{i.detail}</p>
       </details>)}
   </div>;
@@ -218,40 +217,6 @@ export function Checkup(){
   </main>;
 }
 
-export function HostChecks({name, children}:{name:string; children:(stale:boolean)=>ReactNode}) {
-  const [items,setItems] = useState<Item[]>();
-  const [error,setError] = useState("");
-  useEffect(()=>{
-    const controller = new AbortController();
-    const {signal} = controller;
-    let last = 0, loading = false;
-    async function refresh(){
-      if (loading || Date.now()-last < 15000) return;
-      loading = true;
-      try {
-        const result = await api<{items:Item[]}>("local/checks",{name},signal);
-        if (signal.aborted) return;
-        setItems(result.items);
-        setError("");
-        last = Date.now();
-      } catch(e) {
-        if (!signal.aborted) setError((e as Error).message);
-      } finally { loading = false; }
-    }
-    refresh();
-    const timer = window.setInterval(refresh,180000);
-    window.addEventListener("focus",refresh);
-    return ()=>{controller.abort(); window.clearInterval(timer); window.removeEventListener("focus",refresh);};
-  },[name]);
-  return <>
-    {items && hostCommandChecked(items) && children(!!error)}
-    <div className={css.inspection}>
-      {error ? <p role="alert" className={css.error}>{error} 请刷新状态。</p> :
-        items ? <HostResults items={items} compact/> : <p role="status">正在检查环境…</p>}
-    </div>
-  </>;
-}
-
 interface Report {ticket:string;items:Item[];online:boolean;expires:number}
 export function Acceptance({kind,name,disabled=false,login}:{
   kind:"host"; name:string; disabled?:boolean; login?:string;
@@ -309,28 +274,29 @@ export function Acceptance({kind,name,disabled=false,login}:{
     return stopWatching.current;
   },[report]);
   return <div className={css.inspection}>
+    <p>联网检测会核对专用代理，再{ny ? "在已打开的原装专用 Chrome 中只读采样" : "打开专用 Chrome 采样"}。浏览器会向 ipify 分别请求 IPv4 和 IPv6，并尝试 Google STUN。服务方可见连接来源，即使浏览器无法读取结果。</p>
     <div className={css.line}>
       <strong>{busy ? pending ? "正在联网检测…" : "正在检查环境…" :
         report?.online ? "本次联网结果" : "本地环境检查"}</strong>
       <span>{report && !report.online && new Date(report.expires-180000).toLocaleTimeString()+" · "}账号登录无法验证</span>
-      <GlassButton material="tinted" className={css.primary+" "+css.push} aria-busy={busy} disabled={disabled || busy} onClick={()=>measure(true)}>
+      <GlassButton material="tinted" className={css.primary+" "+css.push} aria-busy={busy} disabled={disabled || busy || !report?.items.some(i=>i.title==="主机网络启动检查" && i.state==="pass")} onClick={()=>measure(true)}>
         <RefreshCw aria-hidden="true"/>{busy ? "检测中…" : report?.online ? "重新联网检测" : "联网检测出口与 Chrome"}</GlassButton>
     </div>
     {report?.online && <small>检测完成于 {new Date(report.expires-180000).toLocaleTimeString()} · 3 分钟有效</small>}
-    {report && <HostResults items={report.items} compact={false}/>}
+    {report && <HostResults items={report.items}/>}
     {error && <p role="alert" className={css.error}>{error}</p>}
     {ny && <p>请先从原入口打开 NY 专用 Chrome。检测时需要在该窗口打开一次性链接。</p>}
     <div className={css.line}>
-    <p>联网检测会{ny ? "在原装环境只读采样" : "使用专用 Chrome"}，可能打开浏览器并访问公网检查 WebRTC。</p>
     <Help title="检测范围与隐私">
       <p>{exitNotice}</p>
-      <p>WebRTC 会尝试访问 stun.l.google.com。服务方可见连接来源。不会调用模型或提交账号信息。</p>
+      <p>仅在本机控制器中匹配探针的连接，不检查其他应用是否共用节点。不会调用模型，也不采集 Claude Code 业务流量。出口相同无法证明路径相同或 DNS 无泄漏。</p>
+      <p>WebRTC 使用 stun.l.google.com。Chrome 仅向本机回传 IPv4 用于比对，IPv6 和候选地址只回传分类。请勿分享采样链接。</p>
       <p>在专用入口用 /status 查看登录身份和计费方式。联网结果最多保留三分钟，未测项目不计为通过。</p>
     </Help>
     </div>
     {guide && <div aria-live="polite"><h3>在 NY 专用 Chrome 中打开</h3>
       <p>复制到该窗口的地址栏，链接约一分钟内有效，请勿分享。</p><Command value={guide}/></div>}
-    {(error || report?.online) && <button className={css.link} disabled={busy || disabled}
+    {(error || report) && <button className={css.link} disabled={busy || disabled}
       onClick={()=>measure()}>重新检查环境</button>}
   </div>;
 }

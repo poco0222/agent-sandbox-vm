@@ -223,18 +223,204 @@ class VMNetworkTest(unittest.TestCase):
         network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
         path = next((self.root / 'profiles').glob('m-asvm-*.yaml'))
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        data = network.helper('parse', path.read_bytes())
+        self.assertEqual(set(network.helper('parse', path.read_bytes())), {'listeners'})
+        data = network.helper('host-options', b'', self.root)['candidate']
         self.assertTrue(network.runtime.protected_rules(data['rules']))
         self.assertIn(first, data['proxies'])
         self.assertEqual(data['listeners'][0]['listen'], '127.0.0.1')
         self.assertEqual(data['listeners'][0]['proxy'], plan.group)
-        self.assertEqual(data['proxies'][0]['dialer-proxy'], chain[-1])
+        self.assertEqual(data['proxies'][-1]['dialer-proxy'], chain[-1])
         self.assertIn(plan.group, hosts.group_options()[0].values())
         self.assertFalse(network._plan(request, host_port=41788)[0].changed)
-        data['proxies'][0]['dialer-proxy'] = 'DIRECT'
+        path = next((self.root / 'profiles').glob('p-asvm-*.yaml'))
+        data = network.helper('parse', path.read_bytes())
+        data['append'][-1]['dialer-proxy'] = 'DIRECT'
         path.write_text(json.dumps(data))
         with self.assertRaises(ActionRequired):
             network._plan(request, host_port=41788)
+
+    def test_sequences_keep_refresh_and_shared_defaults_across_hosts_and_vm(self):
+        self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
+        self.fixture(proxies=SUBSCRIPTION['proxies'][:1], rules=network.runtime.required_rules())
+        default = self.write('profiles/default.yaml', {'prepend': [], 'append': [
+            dict(SUBSCRIPTION['proxies'][0], name='kept')], 'delete': ['deleted']})
+        shared = self.write('profiles/shared.yaml', 'prepend: ["DOMAIN,example.test,REJECT"]\nappend: []\ndelete: []\n')
+        original = default.read_bytes(), shared.read_bytes()
+        self.write('profiles.yaml', {'current': 'fixture', 'items': [
+            {'uid': 'fixture', 'type': 'remote', 'file': 'fixture.yaml', 'option': {'rules': 'shared'}},
+            {'uid': 'other', 'type': 'remote', 'file': 'other.yaml', 'option': {'rules': 'shared'}},
+            {'uid': 'Proxies', 'type': 'proxies', 'file': 'default.yaml'},
+            {'uid': 'shared', 'type': 'rules', 'file': 'shared.yaml'}]})
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        request = dict(self.request, source_digest=network.node_digest(SUBSCRIPTION['proxies'][0]))
+        plans = [(request, 41788), (dict(request, env='blue'), 41789), (request, None)]
+        for spec, port in plans:
+            plan = network._plan(spec, host_port=port)[0]
+            self.assertTrue(plan.changed)
+            network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
+        self.assertEqual((default.read_bytes(), shared.read_bytes()), original)
+        for spec, port in plans:
+            self.assertFalse(network._plan(spec, host_port=port)[0].changed)
+        for path in (self.root / 'profiles').glob('?-asvm-*.yaml'):
+            ext = network.helper('parse', path.read_bytes())
+            self.assertEqual(set(ext), {'listeners'} if path.name.startswith('m-') else {'prepend', 'append', 'delete'})
+        self.fixture(proxies=[dict(SUBSCRIPTION['proxies'][0], name=n) for n in ('new', 'deleted')],
+                     rules=['MATCH,DIRECT'], **{'proxy-groups': [{'name': 'fresh', 'type': 'select', 'proxies': ['new']}]})
+        data = network.helper('host-options', b'', self.root)['candidate']
+        self.assertEqual({item['port'] for item in data['listeners']}, {41788, 41789})
+        self.assertEqual([p['name'] for p in data['proxies'][:2]], ['new', 'kept'])
+        self.assertEqual(data['proxy-groups'][0]['name'], 'fresh')
+        self.assertTrue(network.runtime.protected_rules(data['rules']))
+        self.assertEqual(data['rules'][-2:], ['DOMAIN,example.test,REJECT', 'MATCH,DIRECT'])
+        self.assertEqual(sum(LANDING_IP in rule for rule in data['rules']), 1)
+        self.assertEqual(len(data['rules']), len(network.runtime.required_rules()) + 3)
+
+    def test_verge_saved_sequences_preserve_entries_and_comments(self):
+        self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
+        self.fixture(proxies=SUBSCRIPTION['proxies'][:1])
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        request = dict(self.request, source_digest=network.node_digest(SUBSCRIPTION['proxies'][0]))
+        fields = {'rules': ('prepend', 'DOMAIN,example.test,REJECT'),
+                  'proxies': ('append', dict(SUBSCRIPTION['proxies'][0], name='kept')),
+                  'groups': ('append', {'name': 'existing', 'type': 'select', 'proxies': ['kept']})}
+        self.write('profiles.yaml', {'current': 'fixture', 'items': [
+            {'uid': 'fixture', 'type': 'remote', 'file': 'fixture.yaml', 'option': {k: k for k in fields}},
+            *[{'uid': k, 'type': k, 'file': k+'.yaml'} for k in fields]]})
+        for style in ('block', 'flow', 'empty'):
+            with self.subTest(style=style):
+                for k, (field, value) in fields.items():
+                    entry = json.dumps(value)
+                    saved = {'block': f'{field}:\n- {entry} # keep\n', 'empty': '---\n',
+                             'flow': f'{field}: [\n  {entry}, # keep\n]\n'}[style]
+                    self.write('profiles/'+k+'.yaml', saved)
+                for port in (41788, None):
+                    plan = network._plan(request, host_port=port)[0]
+                    network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
+                    self.assertFalse(network._plan(request, host_port=port)[0].changed)
+                for k, (field, value) in fields.items():
+                    path = self.root / 'profiles' / (k+'.yaml')
+                    ext = network.helper('parse', path.read_bytes())
+                    self.assertEqual(set(ext), {'prepend', 'append', 'delete'})
+                    if style != 'empty':
+                        self.assertIn('# keep', path.read_text())
+                        self.assertIn(value, ext[field])
+
+    def test_shared_profile_listener_by_uid_or_file_stays_live(self):
+        self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        first = dict(name=NODE, type='socks5', server='127.0.0.1', port=1080, udp=True)
+        self.fixture(proxies=[first])
+        request = dict(self.request, source_digest=network.node_digest(first))
+        udp = dict(request, landing=dict(type='hysteria2', server=LANDING_IP, port=443, password='fixture'))
+        listener = dict(name='other', type='mixed', listen='127.0.0.1', port=41002, proxy='DIRECT')
+        for ref in ('shared', 'alias'):
+            with self.subTest(ref=ref):
+                self.write('profiles/shared.yaml', {'listeners': [listener]})
+                self.write('profiles.yaml', {'current': 'fixture', 'items': [
+                    {'uid': 'fixture', 'type': 'remote', 'file': 'fixture.yaml', 'option': {'merge': 'shared'}},
+                    {'uid': 'second', 'type': 'local', 'file': 'second.yaml', 'option': {'merge': ref}},
+                    {'uid': 'shared', 'type': 'merge', 'file': 'shared.yaml'},
+                    *([{'uid': 'alias', 'type': 'merge', 'file': 'shared.yaml'}] if ref == 'alias' else [])]})
+                before = self.snapshot()
+                self.assertTrue(network.helper('host-options', b'', self.root)['inherited'])
+                with self.assertRaisesRegex(ActionRequired, '监听'):
+                    network._plan(request, host_port=41788)
+                with self.assertRaisesRegex(ActionRequired, '共享扩展'):
+                    network._plan(udp)
+                with self.assertRaisesRegex(hosts.Problem, '双跳部署'):
+                    hosts.group_options(new_listener=True)
+                self.assertTrue(network._plan(request)[0].changed)
+                self.assertEqual(self.snapshot(), before)
+                entry = network.route_input(udp, None)[0]['route']['listeners']
+                shared = self.write('profiles/shared.yaml', {'listeners': [listener, entry]})
+                plan = network._plan(udp)[0]
+                self.assertNotIn('profiles/shared.yaml', dict(plan.changes))
+                self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+                network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
+                shared.write_text(json.dumps({'listeners': [dict(listener, name='updated'), entry]}))
+                data = network.helper('host-options', b'', self.root)['candidate']
+                self.assertEqual(data['listeners'][0]['name'], 'updated')
+                self.assertFalse(network._plan(udp)[0].changed)
+                # Reset only the synthetic working files for the next registry variant.
+                for path in (self.root / 'profiles').glob('?-asvm-*.yaml'):
+                    path.unlink()
+
+    def test_manual_guidance_only_uses_pinned_ips_and_fixed_literals(self):
+        first = dict(type='vmess', server='entry.example', tls=True, alterId=0, cipher='auto', uuid='sensitive')
+        landing = dict(type='vless', server='1.1.1.1', tls=True, **{'client-fingerprint': 'chrome',
+            'reality-opts': {'public-key': 'sensitive', 'short-id': ''}, 'flow': 'xtls-rprx-vision'})
+        original = dict(first_hop=first, landing=landing)
+        measured = dict(original, first_hop=dict(first, server='8.8.4.4', servername='entry.example'))
+        hints = str(egress.manual_guidance(original, measured))
+        for text in ('8.8.4.4', 'tls: true', 'alterId: 0', 'cipher: auto', 'servername', 'short-id: ""',
+                     'client-fingerprint: chrome', 'flow: xtls-rprx-vision'):
+            self.assertIn(text, hints)
+        for private in ('entry.example', '1.1.1.1', 'sensitive'):
+            self.assertNotIn(private, hints)
+        measured['landing'] = dict(landing, flow='private', **{'client-fingerprint': 'private'})
+        self.assertNotIn('private', str(egress.manual_guidance(original, measured)))
+
+    def test_vm_and_host_protection_conflict_keeps_both_profiles_intact(self):
+        self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        request = dict(self.request, source_digest=network.node_digest(SUBSCRIPTION['proxies'][0]))
+        protected = network.runtime.required_rules()[-2].split(',')[1].split('/')[0]
+        self.fixture(proxies=SUBSCRIPTION['proxies'][:1], rules=[
+            f'IP-CIDR,{protected}/32,asvm-vm-one,no-resolve', 'MATCH,DIRECT'])
+        with self.assertRaisesRegex(ActionRequired, '已有 VM'):
+            network._plan(request, host_port=41788)
+        self.fixture(proxies=SUBSCRIPTION['proxies'][:1])
+        plan = network._plan(request, host_port=41788)[0]
+        network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
+        before = self.snapshot()
+        with self.assertRaisesRegex(ActionRequired, '防直连规则冲突'):
+            network.preview(dict(request, landing=dict(request['landing'], server=protected)))
+        self.assertEqual(before, self.snapshot())
+
+    def test_existing_vm_pinned_selector_is_not_changed_by_another_deployment(self):
+        self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
+        self.fixture(proxies=SUBSCRIPTION['proxies'][:1],
+                     rules=[f'IP-CIDR,{LANDING_IP}/32,Specific,no-resolve', 'MATCH,DIRECT'],
+                     **{'proxy-groups': [{'name': 'Specific', 'type': 'select', 'proxies': [NODE]}]})
+        directory = self.home / 'DevTools/state/legacy-vm'
+        directory.mkdir(mode=0o700, parents=True)
+        (directory / 'ctl.sh').write_text('fixture')
+        (directory / 'ctl.sh').chmod(0o700)
+        (directory / 'env.sh').write_text(
+            'ENV_NAME=legacy\nSTATE_DIR="$HOME/DevTools/state/legacy-vm"\n'
+            'LIMA_BIN=/fake/bin/limactl\nLIMA_HOME=/fake/lima\nLIMA_INSTANCE=legacy\n'
+            f'HOST_PROXY_PORT=7890\nLANDING_IP={LANDING_IP}\nFIRST_HOP_SHA256={sha256(NODE.encode()).hexdigest()}\n')
+        (directory / 'env.sh').chmod(0o600)
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        self.assertFalse(network.preview(self.request)['changed'])
+        before = self.snapshot()
+        with self.assertRaisesRegex(ActionRequired, '已有 VM 的固定首跳'):
+            network._plan(dict(self.request, source_digest=network.node_digest(SUBSCRIPTION['proxies'][0])), host_port=41788)
+        self.assertEqual(before, self.snapshot())
+        (directory / 'env.sh').unlink()
+        self.assertTrue(network._plan(dict(self.request, source_digest=network.node_digest(SUBSCRIPTION['proxies'][0])),
+                                      host_port=41788)[0].changed)
+
+    def test_block_shadowing_merge_and_script_without_writing(self):
+        self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
+        self.write('profiles.yaml', 'current: fixture\nitems:\n'
+                   '- {uid: fixture, type: remote, file: fixture.yaml, option: {merge: local}}\n'
+                   '- {uid: local, type: merge, file: local.yaml}\n'
+                   '- {uid: Script, type: script, file: custom.js}\n')
+        self.write('profiles/custom.js', '')
+        self.write('profiles/local.yaml', {'rules': ['MATCH,DIRECT']})
+        before = self.snapshot()
+        with self.assertRaisesRegex(ActionRequired, '整表覆盖'):
+            network.preview(self.request)
+        self.write('profiles/custom.js', 'function main(config) { throw Error("private"); }')
+        with self.assertRaisesRegex(ActionRequired, '自定义覆写脚本'):
+            network.preview(self.request)
+        self.assertEqual(self.snapshot(), before)
+        self.write('profiles/custom.js', '// comment\u2028throw Error("private")')
+        self.assertTrue(network.helper('host-options', b'', self.root)['custom'])
 
     def test_udp_landing_keeps_guest_on_restricted_tcp_tunnel(self):
         key = b64encode(bytes(range(32))).decode()
@@ -285,11 +471,16 @@ class VMNetworkTest(unittest.TestCase):
         with self.assertRaisesRegex(ActionRequired, '自确认后发生变化'):
             network.ensure_first_hop(self.request, expected_fingerprint='outdated')
         self.assertEqual(self.snapshot(), before)
+        with patch('vmsetup.guest.vm_ports', return_value=({7890},set())), \
+                patch('vmsetup.guest.profiles', return_value=self.home / "envs"), \
+                self.assertRaisesRegex(ActionRequired, '转发冲突'):
+            network.ensure_first_hop(dict(self.request, create=True), expected_fingerprint=plan['fingerprint'])
+        self.assertEqual(self.snapshot(), before)
         with self.assertRaisesRegex(ActionRequired, '重新打开'):
             network.ensure_first_hop(self.request, expected_fingerprint=plan['fingerprint'])
         verify.assert_not_called()
         self.assertEqual((self.root / 'profiles/fixture.yaml').read_bytes(), before[Path('profiles/fixture.yaml')])
-        overlay = next((self.root / 'profiles').glob('m-asvm-*.yaml')).read_text()
+        overlay = next((self.root / 'profiles').glob('r-asvm-*.yaml')).read_text()
         self.assertIn(f'IP-CIDR,{LANDING_IP}/32,', overlay)
         self.assertNotIn(self.request['egress_ip'], overlay)
         self.assertFalse(network.preview(self.request)['changed'])
@@ -312,15 +503,19 @@ class VMNetworkTest(unittest.TestCase):
 
     def test_authenticated_overlay_is_private_at_atomic_publish_and_backup(self):
         self.write('profiles.yaml', 'current: fixture\nitems:\n'
-                   '- {uid: fixture, type: remote, file: fixture.yaml, option: {merge: local}}\n'
-                   '- {uid: local, type: merge, file: local.yaml}\n')
-        original = 'log-level: warning\n'
+                   '- {uid: fixture, type: remote, file: fixture.yaml, option: {proxies: local, rules: policy}}\n'
+                   '- {uid: policy, type: rules, file: policy.yaml}\n'
+                   '- {uid: local, type: proxies, file: local.yaml}\n')
+        policy = self.write('profiles/policy.yaml', 'prepend: []\nappend: []\ndelete: []\n')
+        original = 'prepend: []\nappend: []\ndelete: []\n'
         overlay = self.write('profiles/local.yaml', original)
         overlay.chmod(0o644)
         self.write('config.yaml', {'mixed-port': 7890, 'mode': 'rule'})
         self.fixture(proxies=SUBSCRIPTION['proxies'][:1])
         self.start_patch(patch.object(network.clash, 'offline_validate'))
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
         plan = network.preview(self.request)
+        self.assertTrue(plan['requires_relaunch'])
         self.assertTrue(plan['requires_maintenance'])
         self.assertEqual(stat.S_IMODE(overlay.stat().st_mode), 0o644)
         self.assertNotIn('synthetic auth', json.dumps(plan))
@@ -333,10 +528,10 @@ class VMNetworkTest(unittest.TestCase):
             modes.append(stat.S_IMODE(right.stat().st_mode))
 
         with patch.object(network.clash, 'swap_paths', side_effect=record_publish):
-            with self.assertRaisesRegex(ActionRequired, '重新加载') as pending:
+            with self.assertRaisesRegex(ActionRequired, '重新打开') as pending:
                 network.ensure_first_hop(dict(self.request, maintenance=True))
         self.assertNotIn('synthetic auth', str(pending.exception))
-        self.assertEqual(modes, [0o600, 0o600])
+        self.assertEqual(modes, [0o600] * 4)
         self.assertIn('synthetic auth', overlay.read_text())
         backup = (self.home / 'DevTools/state/claude-env-kit/clash-backups')
         copies = list(backup.glob('*/profiles/local.yaml'))
@@ -345,6 +540,7 @@ class VMNetworkTest(unittest.TestCase):
         self.assertEqual(copies[0].read_text(), original)
 
         # Reinstall over the original public content and fail after publication.
+        policy.write_text(original)
         overlay.write_text(original)
         overlay.chmod(0o644)
         check = network.clash.check_snapshots
@@ -362,6 +558,7 @@ class VMNetworkTest(unittest.TestCase):
             with self.assertRaisesRegex(ActionRequired, '写入未完成') as failed:
                 network.ensure_first_hop(dict(self.request, maintenance=True))
         self.assertTrue(interrupted)
+        self.assertEqual(policy.read_text(), original)
         self.assertEqual(overlay.read_text(), original)
         self.assertEqual(stat.S_IMODE(overlay.stat().st_mode), 0o644)
         self.assertNotIn('synthetic auth', str(failed.exception))
@@ -649,9 +846,7 @@ class VMNetworkTest(unittest.TestCase):
             self.assertTrue(network.preview(request)['requires_maintenance'])
             with self.assertRaisesRegex(ActionRequired, '已备份并写入'):
                 network.ensure_first_hop(request)
-            profile = self.root / 'profiles/fixture.yaml'
-            overlay = next((self.root / 'profiles').glob('m-asvm-*.yaml'))
-            candidate = network.helper('parse', profile.read_bytes()) | settings | network.helper('parse', overlay.read_bytes())
+            candidate = settings | network.helper('host-options', b'', self.root)['candidate']
             config = self.home / 'runtime.yaml'
             config.write_text(json.dumps(candidate))
             self.write('clash-verge.yaml', candidate)

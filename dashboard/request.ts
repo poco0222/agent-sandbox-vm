@@ -1,15 +1,31 @@
 import { parseLanding, parseLandingInput } from "./landing.ts";
 
+export function suggestVM(names: string[]) {
+  const used = new Set(names);
+  let name = "sandbox";
+  for (let n = 2; used.has(name); n++) name = "sandbox-" + n;
+  return name;
+}
+
+export function vmNameError(name: string, names: string[]) {
+  if (!name) return "请填写环境名称。";
+  if (name.length > 32 || !/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) || name === "example")
+    return "用小写字母开头，最多 32 位，短横线只能放在字母或数字之间。example 为保留名称。";
+  return names.includes(name) ? "已有同名 VM，请换个名称，或返回原环境继续部署。" : "";
+}
+
 export function canDeploy(probe:{result?:{egress_ip:string;timezone:string}; checking?:boolean; failure?:string}) {
   return !!probe.result?.egress_ip && !!probe.result.timezone && !probe.checking && !probe.failure;
 }
 
-export function canRebind(vm:{state:string;deployed?:boolean;record_error?:boolean;control_blocked?:boolean}) {
-  return vm.state==="complete" && vm.deployed===true && !vm.record_error && !vm.control_blocked;
+export function canRebind(vm:{state:string;deployed?:boolean;record_error?:boolean;control_blocked?:boolean;rebind_error?:string}) {
+  const retry = !!vm.rebind_error && (vm.state==="failed" || vm.state==="action_required");
+  return (vm.state==="complete" || retry) && vm.deployed===true && !vm.record_error && !vm.control_blocked;
 }
 
 export async function deploymentRequest(fields: FormData) {
   const body: Record<string, unknown> = {env:String(fields.get("env") ?? "").trim(), mounts:[]};
+  if (fields.has("create")) body.create = fields.get("create") === "true";
   if (fields.has("rebind")) body.rebind = true;
   if (fields.has("first-link") || fields.has("first-file") || fields.has("first-protocol")) {
     await readNode(fields, body, "first_hop");
@@ -87,10 +103,19 @@ export function vmAction(plan: {
   return plan.requires_maintenance ? "maintenance" : "deploy";
 }
 
+export function preferExisting(data:{listeners:unknown[]; notice:string}) {
+  return data.listeners.length > 0 || !!data.notice;
+}
+
+export function shouldMeasure(host:boolean, explicit:boolean) {
+  return !host || explicit;
+}
+
 export function hostAction(plan: {action:string; maintenance:boolean; ticket?:string; package?:string}) {
   if (plan.action === "reload" && !plan.ticket) return "reload";
   if (plan.ticket) {
     if (plan.action === "install" && plan.package && plan.maintenance === false) return "install";
+    if (!plan.package && plan.maintenance === false && plan.action === "reserve") return "reserve";
     if (!plan.package && plan.maintenance === true && plan.action === "listener") return "maintenance";
     if (!plan.package && plan.maintenance === false && plan.action === "publish") return "deploy";
   }

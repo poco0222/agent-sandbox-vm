@@ -20,6 +20,7 @@ APP_EXECUTABLES = {
     CLASH: "Clash Verge.app/Contents/MacOS/verge-mihomo",
 }
 CLI_VERSION = "2.1.332"
+CLI_LOCATION = Path("DevTools/cli/claude-code") / CLI_VERSION / "bin/claude"
 DOWNLOADS = {
     CHROME: ("https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg", None),
     CLASH: ("https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v2.5.10/"
@@ -31,7 +32,15 @@ DOWNLOADS = {
 
 
 def cli_destination():
-    return Path.home() / "DevTools/cli/claude-code" / CLI_VERSION / "bin/claude"
+    return Path.home() / CLI_LOCATION
+
+
+def cli_conflict():
+    if os.environ.get("CLAUDE_BIN"):
+        return f"CLAUDE_BIN 必须指向官方 Claude Code {CLI_VERSION}，请修正路径。"
+    if os.path.lexists(cli_destination()):
+        return f"Claude Code {CLI_VERSION} 的安装位置已被占用。请核对原文件或指定合规的 CLAUDE_BIN，不会覆盖已有文件。"
+    return ""
 
 
 def resolve_cli():
@@ -90,17 +99,20 @@ def open_installer(name, directory):
         # curl does not add Finder's quarantine flag. Keep normal macOS first-open checks.
         subprocess.run(["/usr/bin/xattr", "-w", "com.apple.quarantine",
                         "0081;00000000;ASVM;", str(artifact)], check=True, capture_output=True)
-        os.replace(artifact, dmg)
+        try:
+            os.link(artifact, dmg)
+        except FileExistsError:
+            dmg = Path(tempfile.mkdtemp(dir=directory)) / dmg.name
+            os.link(artifact, dmg)
     subprocess.run(["/usr/bin/open", str(dmg)], check=True, capture_output=True)
 
 
 def install(name):
     if name == CLI:
         dest = cli_destination()
-        if os.environ.get("CLAUDE_BIN"):
-            raise ValueError(f"CLAUDE_BIN 必须指向官方 Claude Code {CLI_VERSION}，请修正路径")
-        if os.path.lexists(dest):
-            raise ValueError(f"目标路径已被占用：{dest}")
+        conflict = cli_conflict()
+        if conflict:
+            raise ValueError(conflict)
         directory = Path.home()
         for part in dest.parent.relative_to(directory).parts:
             directory /= part

@@ -48,6 +48,7 @@ class CheckTests(ConsoleTestCase):
         self.assertEqual(before,set(self.home.rglob('*')))
         self.assertFalse(data['managed'] or data['backups'] or data['caches'])
         items = {r['title']:r for r in data['items']}
+        self.assertIn('2.1.332', items['Claude Code']['detail'])
         self.assertEqual(items['.zshrc']['state'],'found')
         self.assertEqual(items['.zprofile']['state'],'unknown')
         self.assertEqual(items['启动终端 · 代理变量']['state'],'found')
@@ -217,15 +218,18 @@ print(json.dumps(dict(status="ok",mode="stun",webrtc_state="stun_blocked_no_ip")
 
 class ProbeTests(unittest.TestCase):
     def test_socket_must_belong_to_selected_chrome(self):
-        server=SimpleNamespace(server_port=12000,proxy=12001,profile='synthetic')
+        server=SimpleNamespace(server_port=12000,proxy=12001,profile='synthetic',identity=None)
         def collect(args,**kwargs):
             return SimpleNamespace(stdout='p8\nn127.0.0.1:12002->127.0.0.1:12000' if 'lsof' in args[0] else '8 4')
         with patch.object(runtime,'chrome_running',return_value='matching'), \
                 patch.object(runtime,'user_processes',return_value=[]), \
                 patch.object(runtime,'chrome_processes',return_value=[(4,[])]) as chrome, \
-                patch('subprocess.run',side_effect=collect):
+                patch.object(browser_probe,'birth',return_value=(7,1)) as born, patch('subprocess.run',side_effect=collect):
             self.assertTrue(browser_probe.peer(server,12002))
             self.assertFalse(browser_probe.peer(server,12003))
+            born.return_value=(7,2)
+            self.assertFalse(browser_probe.peer(server,12002))
+            born.return_value=(7,1)
             chrome.return_value=[(5,[])]
             self.assertFalse(browser_probe.peer(server,12002))
 
@@ -238,6 +242,7 @@ class ProbeTests(unittest.TestCase):
             server.deadline=time.monotonic()+30
             thread=Thread(target=server.serve_forever,daemon=True)
             thread.start()
+            server.identity=(42,(7,1))
             def post(path,body,key='synthetic',host=server.host):
                 with closing(HTTPConnection(server.host,timeout=4)) as conn:
                     conn.request('POST',path,json.dumps(body),{'Origin':'http://'+host,
@@ -251,10 +256,10 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(post('/result',{}),403)
                 self.assertEqual(post('/begin',{}),200)
                 self.assertEqual(post('/begin',{}),403)
-                self.assertEqual(post('/result',dict(ip='invalid',ice='empty')),403)
+                self.assertEqual(post('/result',dict(ip='invalid',ice='empty',ipv6='unknown')),403)
                 self.assertEqual(post('/result',dict(ip='',ice='complete')),400)
                 self.assertIsNone(server.result)
-                self.assertEqual(post('/result',dict(ip='203.0.113.10',ice='empty')),200)
+                self.assertEqual(post('/result',dict(ip='203.0.113.10',ice='empty',ipv6='unknown')),200)
                 self.assertEqual(server.result[1],'empty')
             finally:
                 server.shutdown()
@@ -334,9 +339,9 @@ class ResetTests(HostCase):
     def test_host_active_is_explicit_single_use_and_scoped(self):
         subject=dict(name='work',kind='host',phase='after')
         self.chrome.return_value='matching'
-        def measure(host, profile, port):
+        def measure(host, profile, port, guide):
             self.assertEqual(profile,self.profile)
-            return host.data()[4],'mdns'
+            return host.data()[4],'mdns','unknown',self.root_probe.return_value
         with patch.object(browser_probe,'measure',side_effect=measure) as probe:
             local=self.post('accept/read',subject)
             active=dict(subject,ticket=local['ticket'],confirmed=True)
@@ -355,7 +360,7 @@ class ResetTests(HostCase):
         self.chrome.return_value='matching'
         subject=dict(name='work',kind='host',phase='before')
         report=self.post('accept/read',subject)
-        with patch.object(browser_probe,'measure',return_value=(self.host.data()[4],'mdns')):
+        with patch.object(browser_probe,'measure',return_value=(self.host.data()[4],'mdns','unknown',self.root_probe.return_value)):
             online=self.post('accept/test',dict(subject,ticket=report['ticket'],confirmed=True))
         with patch.object(runtime,'check_socket',side_effect=runtime.SetupError), patch.object(runtime,'check_proxy') as probe:
             self.post('accept/current',dict(subject,ticket=online['ticket']),expected=409)
@@ -370,7 +375,7 @@ class ResetTests(HostCase):
             ticket=self.post('accept/read',subject)['ticket']
             return self.post('accept/test',dict(subject,ticket=ticket,confirmed=True))
         for path in ('local/verify','accept/test'):
-            with patch.object(browser_probe,'measure',return_value=(self.host.data()[4],'mdns')):
+            with patch.object(browser_probe,'measure',return_value=(self.host.data()[4],'mdns','unknown',self.root_probe.return_value)):
                 old=online()
             self.assertEqual(old['items'][-2]['state'],'pass')
             current=dict(subject,ticket=old['ticket'])
@@ -380,7 +385,8 @@ class ResetTests(HostCase):
                 if path=='local/verify':
                     self.assertFalse(self.post(path,dict(name='work',confirmed=True))['online'])
                 else:
-                    failed=online()
+                    with patch.object(acceptance.network_probe, 'host_ipv4', return_value=('pass',False,False)):
+                        failed=online()
                     self.assertEqual(failed['items'][-5]['state'],'fail')
                     self.post('accept/current',dict(subject,ticket=failed['ticket']))
             self.post('accept/current',current,expected=409)
@@ -389,7 +395,7 @@ class ResetTests(HostCase):
         self.chrome.return_value='matching'
         subject=dict(name='work',kind='host',phase='before')
         report=self.post('accept/read',subject)
-        with patch.object(browser_probe,'measure',return_value=('different','unknown')):
+        with patch.object(browser_probe,'measure',return_value=('different','invalid','unknown',self.root_probe.return_value)):
             result=self.post('accept/test',dict(subject,ticket=report['ticket'],confirmed=True))
         self.assertEqual([i['state'] for i in result['items'][-2:]],['fail','unknown'])
         (self.profile/'Default/Preferences').touch()

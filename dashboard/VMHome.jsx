@@ -77,7 +77,7 @@ function Exit({state, disabled, verified}) {
   </section>;
 }
 
-function DetailDialog({title, trigger, children}) {
+export function DetailDialog({title, trigger, children}) {
   return <GlassDialog>
     <GlassDialogTrigger asChild>{trigger}</GlassDialogTrigger>
     <GlassDialogContent className="panel-dialog vm-dialog" tint={.96} initialFocus=".vm-close">
@@ -184,7 +184,7 @@ function Inspection({state}) {
   </DetailDialog>;
 }
 
-export default function VMHome({env, initial, state, refresh, busy, setLaunching, change, refreshInstances}) {
+export default function VMHome({env, initial, state, refresh, busy, setLaunching, refreshInstances}) {
   const item = state.readiness.item || initial;
   const stopped = !state.localError && state.local?.checks?.vm?.status === "stopped";
   const running = !state.localError && state.local?.checks?.vm?.status === "pass" && !state.opRunning && !state.opSubmitting;
@@ -200,6 +200,7 @@ export default function VMHome({env, initial, state, refresh, busy, setLaunching
   return <>
     {simulation && <p className="vm-muted" role="status">{stopped ? "请先启动 VM，再进行全面检查。" : simulation.fault==="tunnel" ?
       "已模拟隧道断开。将场景切回正常运行即可恢复。" : "点击「全面检查」体验三步检测，也可从顶部切换模拟场景。"}</p>}
+    {item.rebind_error && <p className="incident" role="alert">{item.rebind_error}</p>}
     {incomplete && <div className="incident vm-incomplete" role="alert">
       <CircleAlert/><strong>{item.state==="running" ? "部署中" : "上次部署未完成"}</strong>
       <span>验收完成后才能启动 Claude Code。</span>
@@ -244,7 +245,6 @@ export default function VMHome({env, initial, state, refresh, busy, setLaunching
     </section>
     <div className={css.footLinks}>
       {verified && <small>上次部署验收通过 · {time(verified)}</small>}
-      {change}
       {item.managed && !busy && !state.recordError && canRebind(item) &&
         <Link className={css.link} to={"/deploy/"+env} state={{rebind:env}}>重新选择首跳<ArrowRight/></Link>}
       {!simulation && item.managed && !state.recordError && !item.record_error && item.state!=="running" && !busy &&

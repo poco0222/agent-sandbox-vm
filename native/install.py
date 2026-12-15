@@ -24,21 +24,24 @@ LSREGISTER = ('/System/Library/Frameworks/CoreServices.framework/Frameworks/'
               'LaunchServices.framework/Support/lsregister')
 
 
+class AppMismatch(SetupError):
+    def __init__(self):
+        super().__init__('专用 Chrome 应用包与原安装不符。已保留原件，请先核对应用包内容和权限。')
+
+
 def inspect_app(app, home, bundle):
     if own_path(home_dir(app, home), directory=True) is None:
         return False
-    home_dir(app / 'Contents/MacOS', home)
-    info = app / 'Contents/Info.plist'
-    launch = app / 'Contents/MacOS/launch'
-    if own_path(info, directory=False) and own_path(launch, directory=False):
-        try:
-            data = plistlib.loads(info.read_bytes())
-            if isinstance(data, dict) and all(data.get(key) == bundle[key] for key in
-                                            ('CFBundleIdentifier', 'CFBundleExecutable', 'CFBundlePackageType')):
-                return True
-        except (ValueError, plistlib.InvalidFileException):
-            pass
-    raise SetupError(f'同名应用不属于本工具或结构不完整：{app}')
+    contents = app / 'Contents'
+    macos = home_dir(contents / 'MacOS', home)
+    info = contents / 'Info.plist'
+    launch = macos / 'launch'
+    # Published versions all use plistlib.dumps on the complete managed bundle.
+    if (not own_path(info, False) or not own_path(launch, False)
+            or set(app.iterdir()) != {contents} or set(contents.iterdir()) != {info, macos}
+            or set(macos.iterdir()) != {launch} or info.read_bytes() != plistlib.dumps(bundle)):
+        raise AppMismatch()
+    return True
 
 
 def executable(name, fallback=None, override=None):
@@ -102,18 +105,20 @@ def write_file(path, content, mode, *, exclusive=False):
             os.unlink(temporary)
 
 
-def release_path(state, entry, config, tools, name):
+def release_path(state, entry, config, tools, name, external=None):
     settings = {'config': str(config), 'tools': tools, 'name': name,
                 'launcher': str(entry.with_name('claude-' + name))}
     links = (SOURCE / 'links.py').read_bytes()
+    if external:
+        settings['external'] = external
     settings = json.dumps(settings, sort_keys=True).encode() + b'\n'
     runtime = (SOURCE / 'runtime.py').read_bytes()
     version = sha256(settings + runtime + links).hexdigest()
     return state / 'releases' / version, settings, runtime, links
 
 
-def publish_entry(home, entry, state, config, tools, *, name):
-    path, settings, runtime, links = release_path(state, entry, config, tools, name)
+def publish_entry(home, entry, state, config, tools, *, name, external=None):
+    path, settings, runtime, links = release_path(state, entry, config, tools, name, external)
     release = private_dir(path, home)
     release.mkdir(parents=True, mode=0o700, exist_ok=True)
     write_file(release / 'links.py', links, 0o600)
@@ -160,8 +165,16 @@ def app_receipt(app, state):
 
 def publish_app(app, entry, state, tools, exists, metadata):
     launch = app_script(entry)
+    executable = app / 'Contents/MacOS/launch'
+
+    def verify():
+        if not inspect_app(app, Path.home().resolve(), metadata) or executable.read_bytes() != launch:
+            raise AppMismatch()
+        return app_receipt(app, state)
+
     if exists:
-        write_file(app / 'Contents/MacOS/launch', launch, 0o700)
+        verify()
+        write_file(executable, launch, 0o700)
     else:
         app.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='.claude-chrome-', dir=app.parent) as directory:
@@ -173,7 +186,7 @@ def publish_app(app, entry, state, tools, exists, metadata):
                 raise SetupError(f'应用在安装期间出现，请检查归属后重试：{app}')
             bundle.rename(app)
 
-    receipt, registration = app_receipt(app, state)
+    receipt, registration = verify()
     if own_path(receipt, directory=False) and receipt.read_bytes() == registration:
         return
     for args in ([tools['lsregister'], '-f', str(app)],
@@ -184,6 +197,8 @@ def publish_app(app, entry, state, tools, exists, metadata):
                 raise SetupError('应用入口已发布，LaunchServices 登记未完成。请在网页中继续部署')
         except (OSError, subprocess.SubprocessError):
             raise SetupError('应用入口已发布，LaunchServices 登记未完成。请在网页中继续部署') from None
+        if verify() != (receipt, registration):
+            raise AppMismatch()
     write_file(receipt, registration, 0o600)
 
 

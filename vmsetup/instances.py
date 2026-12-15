@@ -109,6 +109,27 @@ def deployed(directory, home):
     return env, target
 
 
+def control_profiles():
+    """Include stopped and duplicate controllers, even when discovery cannot offer them for control."""
+    home = Path.home().resolve()
+    root = home / "DevTools/state"
+    if not all(trusted(p, directory=True) for p in (home, root.parent, root)):
+        return
+    for directory in root.iterdir():
+        if not trusted(directory, directory=True):
+            continue
+        config = directory / "env.sh"
+        if trusted(config, private=True):
+            try:
+                values = profile(config, home)
+            except ValueError:
+                if trusted(directory / "ctl.sh", executable=True):
+                    raise
+                continue
+            if "ENV_NAME" in values and "LIMA_INSTANCE" in values:
+                yield values
+
+
 def discover():
     targets, tasks, machines = {}, set(), Counter()
     home = Path.home().resolve()

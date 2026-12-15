@@ -3,6 +3,7 @@ from hashlib import sha256
 import ipaddress
 import json
 import os
+import plistlib
 from pathlib import Path
 import shlex
 import subprocess
@@ -32,13 +33,28 @@ class HostCase(ConsoleTestCase):
         self.mock(patch.object(local.install, 'SOURCE', mac.repo / 'native'))
         self.mock(patch.object(hosts.guest, 'ROOT', mac.repo))
         self.mock(patch.object(local.clash, 'require_verge_closed'))
+        self.mock(patch.object(runtime, 'user_processes', return_value=[]))
+        self.live = self.mock(patch.object(runtime, 'live_network'))
+        # Inject the same synthetic controller at the I/O boundary of the isolated -I launcher.
+        source = mac.repo / 'native/runtime.py'
+        source.write_text(source.read_text().replace("if __name__ == '__main__':", '''
+def live_network(home, *args):
+    return json.loads((home / "controller.json").read_bytes())
+
+if __name__ == '__main__':'''))
         self.mock(patch.object(runtime, 'check_socket'))
         self.mock(patch.object(runtime, 'check_proxy'))
         self.mock(patch.object(runtime, 'ipv6_probe', return_value='closed'))
         self.mock(patch('vmsetup.acceptance.local_route',return_value='absent'))
+        self.path_probe = self.mock(patch('vmsetup.network_probe.host_ipv4',return_value=('pass',True,False)))
+        self.root_probe = self.mock(patch('vmsetup.browser_probe.root',return_value=(42,(7,1))))
         self.handler = self.mock(patch.object(links, 'default_handler', return_value=()))
         self.mock(patch.object(links, 'set_handler', side_effect=lambda item: setattr(self.handler, 'return_value', item)))
-        self.app = self.mock(patch.object(envs, 'install_handler'))
+        def link_app(host, tools):
+            mac.write(host.handler / 'Contents/Info.plist', 'fixture')
+            (host.state / 'handler.sha256').write_bytes(envs.handler_digest(host.handler))
+            (host.state / 'handler.sha256').chmod(0o600)
+        self.app = self.mock(patch.object(envs, 'install_handler', side_effect=link_app))
         mac.write(mac.effective.parent / 'config.yaml', 'mixed-port: 7897\nmode: rule\nipv6: false\n')
         self.network = {'proxy-groups': [{'name': '示例出口', 'type': 'select', 'proxies': ['示例节点']},
                                          {'name': '无可用节点', 'type': 'select', 'proxies': ['DIRECT']}],
@@ -56,6 +72,19 @@ class HostCase(ConsoleTestCase):
 
     def effective(self):
         self.mac.write(self.mac.effective, json.dumps(self.network, ensure_ascii=False))
+        rules = []
+        for rule in self.network['rules']:
+            kind, *parts = rule.split(',')
+            rules.append(dict(type=kind.replace('-', '').replace('IPCIDR6', 'IPCIDR'),
+                              payload=parts[0] if kind != 'MATCH' else '', proxy=parts[1] if kind != 'MATCH' else parts[0]))
+        proxies = {item['name']: {'type': item['type'], 'dialer-proxy': item.get('dialer-proxy', '')}
+                   for item in self.network['proxies']}
+        for item in self.network['proxy-groups']:
+            choices = item['proxies']
+            proxies[item['name']] = dict(type='Selector', now=choices[0], all=choices)
+        self.live.return_value = ((42, 0, 'fixture', None, 3, 4), dict(mode='rule', tun={'enable': True}, ipv6=False),
+                                  rules, proxies)
+        self.mac.write(self.mac.home / 'controller.json', json.dumps(self.live.return_value))
 
     def original(self):
         mac = self.mac
@@ -71,7 +100,9 @@ class HostCase(ConsoleTestCase):
         mac.write(entry, '# CLAUDE_CONFIG_DIR EXPECTED_PROXY_GROUP check_listener_and_exit os.execve\nexit 99\n', 0o700)
         mac.write(folder / 'claude-ny', '#!/bin/sh\nexec ' + shlex.quote(str(entry)) + ' cc "$@"\n', 0o700)
         self.handler.return_value = (str(folder.parent / 'Claude Code NY URL Handler.app'), 'org.example.ny')
-        Path(self.handler.return_value[0]).mkdir()
+        app = Path(self.handler.return_value[0])
+        (app/'Contents').mkdir(parents=True)
+        (app/'Contents/Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier=self.handler.return_value[1])))
         runtime.webrtc(mac.home / 'Chrome-Test', seed=True)
         for port in (17898, 17899):
             self.add_listener(port)
@@ -348,6 +379,158 @@ class EnvironmentTests(HostCase):
             with self.assertRaises(ValueError):
                 links.terminal_command('open', args, '/launcher', '/bin/test')
 
+    def take_over(self, host):
+        ticket = self.post('local/link-preview', dict(name=host.name, restore=False))['ticket']
+        self.post('local/link', dict(ticket=ticket, confirmed=True))
+        self.assertEqual(self.handler.return_value, envs.link_target(host))
+
+    def test_restore_without_commands_or_application(self):
+        self.original()
+        host = self.deploy('restore')
+        prior = self.handler.return_value
+        action = dict(name=host.name, restore=True)
+        for missing in (False, True):
+            self.take_over(host)
+            if missing:
+                host.launcher.unlink()
+                host.entry.unlink()
+                (self.mac.bin / 'claude').unlink()
+                host.app.rename(self.mac.tmp / 'saved.app')
+            else:
+                host.launcher.chmod(0o600)
+            row = next(h for h in self.post('local/list')['hosts'] if h['name']==host.name)
+            self.assertTrue(row['default'] and row['restore'])
+            self.assertFalse(row['ready'])
+            self.post('local/link-preview',dict(action,restore=False),expected=422)
+            self.post('terminal',dict(kind='host',name=host.name,confirmed=True),expected=409)
+            with patch.object(local.install,'installed_tools',side_effect=AssertionError), \
+                    patch.object(local.deps,'fetch',side_effect=AssertionError):
+                ticket = self.post('local/link-preview',action)['ticket']
+                self.post('local/link',dict(ticket=ticket,confirmed=True))
+            self.assertEqual(self.handler.return_value,prior)
+            if not missing:
+                host.launcher.chmod(0o700)
+
+    def test_restore_rejects_uncertain_record_and_drift(self):
+        self.original()
+        host = self.deploy('receipt')
+        prior = self.handler.return_value
+        self.take_over(host)
+        record = host.state / 'previous.json'
+        action = dict(name=host.name, restore=True)
+        def denied():
+            row = next(h for h in self.post('local/list')['hosts'] if h['name']==host.name)
+            self.assertFalse(row['restore'])
+            self.post('local/link-preview',action,expected=422)
+        for value in ({}, '', [prior[0]], [prior[0],0], [prior[0],'wrong.id'], ['relative.app','x'],
+                      [prior[0],'bad id'], [prior[0],prior[1],'extra'], [str(self.mac.tmp),'x']):
+            record.write_text(json.dumps(value))
+            denied()
+        record.write_text(json.dumps(prior))
+        info = Path(prior[0]) / 'Contents/Info.plist'
+        valid = info.read_bytes()
+        info.write_bytes(b'<?xml version="1.0"?><plist>')
+        denied()
+        info.write_bytes(valid)
+        record.chmod(0o644)
+        denied()
+        record.chmod(0o600)
+        host.state.chmod(0o755)
+        denied()
+        host.state.chmod(0o700)
+        for path in (record, host.owner, info):
+            ticket = self.post('local/link-preview',action)['ticket']
+            path.touch()
+            self.post('local/link',dict(ticket=ticket,confirmed=True),expected=422)
+            self.assertEqual(self.handler.return_value,envs.link_target(host))
+        ticket = self.post('local/link-preview',action)['ticket']
+        self.handler.return_value = (str(host.handler),'other.id')
+        self.post('local/link',dict(ticket=ticket,confirmed=True),expected=422)
+        denied()
+        self.handler.return_value = envs.link_target(host)
+        ticket = self.post('local/link-preview',action)['ticket']
+        def fail(target):
+            self.handler.return_value = target
+            if target == prior:
+                raise ValueError
+        with patch.object(links,'set_handler',side_effect=fail):
+            self.post('local/link',dict(ticket=ticket,confirmed=True),expected=422)
+        self.assertEqual(self.handler.return_value,envs.link_target(host))
+
+    def test_unregister_requires_owned_link_handler(self):
+        host = self.deploy('empty')
+        self.take_over(host)
+        action = dict(name=host.name, restore=True)
+        host.entry.unlink()
+        (self.mac.bin / 'claude').unlink()
+        with patch.object(links,'unregister',side_effect=lambda *_: setattr(self.handler,'return_value',())) as remove:
+            ticket = self.post('local/link-preview',action)['ticket']
+            self.mac.write(host.handler / 'keep','unknown')
+            self.post('local/link',dict(ticket=ticket,confirmed=True),expected=422)
+            self.assertFalse(self.post('local/list')['hosts'][0]['restore'])
+            self.post('local/link-preview',action,expected=422)
+            remove.assert_not_called()
+            (host.handler/'keep').unlink()
+            ticket = self.post('local/link-preview',action)['ticket']
+            self.post('local/link',dict(ticket=ticket,confirmed=True))
+            remove.assert_called_once_with(host.handler,local.install.LSREGISTER)
+
+    def test_modified_application_is_never_adopted(self):
+        host = self.deploy('foreign')
+        receipt, _ = local.install.app_receipt(host.app,host.state)
+        info = host.app / 'Contents/Info.plist'
+        raw = info.read_bytes()
+        extra = host.app / 'Contents/MacOS/keep'
+        body = dict(kind='host',name=host.name,remove=False)
+        for mutation in ('extra','version','added'):
+            with self.subTest(mutation=mutation):
+                if mutation == 'extra':
+                    self.mac.write(extra, 'unknown')
+                else:
+                    key = 'CFBundleVersion' if mutation=='version' else 'LSEnvironment'
+                    info.write_bytes(plistlib.dumps(dict(host.bundle, **{key:'unknown'})))
+                before = snapshot(host.app)
+                row, = self.post('local/list')['hosts']
+                self.assertFalse(row['ready'])
+                self.assertIn('应用包',row['installHint'])
+                for remove in (True,False):
+                    self.post('maintenance/preview',dict(body,remove=remove),expected=409)
+                self.post('local/preview',dict(name=host.name,resume=True),expected=422)
+                self.assertEqual(snapshot(host.app),before)
+                extra.unlink(missing_ok=True)
+                info.write_bytes(raw)
+        receipt.unlink()
+        ticket = self.post('maintenance/preview',body)['ticket']
+        self.mac.write(extra, 'unknown')
+        self.post('maintenance/apply',dict(ticket=ticket,confirmed=True),expected=409)
+        self.assertFalse(receipt.exists())
+        self.assertEqual(extra.read_text(),'unknown')
+
+    def test_registration_rechecks_after_each_step(self):
+        host = self.deploy('register')
+        receipt, _ = local.install.app_receipt(host.app,host.state)
+        receipt.unlink()
+        body = dict(kind='host',name=host.name,remove=False)
+        run = subprocess.run
+        for trigger in ('lsregister','open'):
+            extra = host.app / 'keep'
+            calls = []
+            def drift(args, **kwargs):
+                name = Path(args[0]).name
+                if name in ('lsregister','open'):
+                    calls.append(name)
+                    if name==trigger:
+                        self.mac.write(extra, 'unknown')
+                    return subprocess.CompletedProcess(args,0)
+                return run(args, **kwargs)
+            ticket = self.post('maintenance/preview',body)['ticket']
+            with patch.object(subprocess,'run',side_effect=drift):
+                self.post('maintenance/apply',dict(ticket=ticket,confirmed=True),expected=409)
+            self.assertEqual(calls, ['lsregister'] if trigger=='lsregister' else ['lsregister','open'])
+            self.assertFalse(receipt.exists())
+            self.post('maintenance/preview',body,expected=409)
+            extra.unlink()
+
     def test_application_script_and_no_previous_owner(self):
         host = self.deploy('studio')
         # Compile just a script, without creating an app that LaunchServices could register.
@@ -403,11 +586,19 @@ class EnvironmentTests(HostCase):
         self.effective()
         with self.assertRaises(runtime.SetupError):
             runtime.isolated_main(settings, ['status','--no-network'])
+        with self.assertRaises(runtime.SetupError):
+            runtime.isolated_main(settings, ['chrome','open'])
+        self.network['ipv6'] = False
+        self.effective()
+        self.mac.write(profile / 'Default/Preferences', '{"other":"preserve"}')
         with patch.object(runtime, 'chrome_running', return_value='different'):
             with self.assertRaises(runtime.SetupError):
                 runtime.isolated_main(settings, ['chrome','open'])
+        self.assertFalse(runtime.webrtc(profile))
         with patch.object(runtime, 'chrome_running', return_value='stopped'):
             runtime.isolated_main(settings, ['chrome','open'])
+        self.assertTrue(runtime.webrtc(profile))
+        self.assertEqual(json.loads((profile / 'Default/Preferences').read_bytes())['other'], 'preserve')
         command = self.mac.calls()[-1][1]
         self.assertIn('--user-data-dir=' + str(profile), command)
         self.assertIn('--proxy-server=' + runtime.proxy_url(port), command)
@@ -478,3 +669,152 @@ class EnvironmentTests(HostCase):
         with patch.object(runtime, 'user_processes', return_value=[]), \
                 patch.object(runtime, 'chrome_processes', return_value=[(1, [])]):
             self.assertEqual(runtime.chrome_running('ps', profile, 9999), 'different')
+
+    def test_offline_installation_status_and_locations(self):
+        host = self.deploy('work')
+        self.original()
+        profile, account = runtime.isolated_paths(self.mac.home, 'work')[:2]
+        private = 'private-fixture-content'
+        self.mac.write(account / 'private', private)
+        self.mac.write(profile / 'private', private)
+        row = next(h for h in self.post('local/list')['hosts'] if h['name']=='work')
+        before = snapshot(self.mac.home)
+        with patch('vmsetup.release.latest') as remote, patch.object(local.deps, 'fetch') as download, \
+                patch.object(envs.Host, 'data', side_effect=AssertionError), \
+                patch.object(envs.Host, 'ownership', side_effect=AssertionError):
+            data = self.post('maintenance/files', {'name':'work'})
+            alias = self.mac.root / 'alias'
+            alias.symlink_to(self.mac.home, target_is_directory=True)
+            with patch.dict(os.environ, HOME=str(alias)):
+                self.assertEqual(data, self.post('maintenance/files', {'name':'work'}))
+            self.post('maintenance/files', {'name':'ny'}, expected=409)
+            self.post('maintenance/files', {'name':'work','path':'/tmp'}, expected=400)
+            remote.assert_not_called()
+            download.assert_not_called()
+        self.assertEqual(snapshot(self.mac.home), before)
+        self.assertIsNone(data['version'])
+        self.assertIn('2.1.332',row['cliSource'])
+        self.assertIn('当前',row['entryVersion'])
+        paths = {r['path']:r['state'] for r in data['files']}
+        self.assertIn('已存在', paths['~/' + str(host.config.relative_to(self.mac.home))])
+        self.assertIn('未发现', paths['~/DevTools/workspaces/claude-work'])
+        for part in ('network-backups','clash-backups','web/installers','/backups','/releases','/.removed-'):
+            self.assertIn(part,str(paths))
+        for value in (private, str(self.mac.home), str(self.mac.bin), '203.0.113.8', '示例出口'):
+            self.assertNotIn(value, str(data))
+
+    def test_cli_and_entry_repair_are_independent(self):
+        host = self.deploy('work')
+        cli = self.mac.bin / 'claude'
+        good = cli.read_text()
+        cli.unlink()
+        body = dict(kind='host',name='work',remove=False)
+        with patch.object(local.deps,'fetch') as download:
+            row, = self.post('local/list')['hosts']
+            self.assertFalse(row['checks']['cli'] or row['ready'])
+            self.assertIn('2.1.332',row['installHint'])
+            self.assertIn('继续部署',self.post('maintenance/preview',body,expected=409)['error'])
+            plan = self.post('local/preview',dict(dependencies=True))
+            self.assertEqual(plan['package'],local.deps.CLI)
+            self.post('local/run',dict(ticket=plan['ticket'],maintenance=False),expected=409)
+            download.assert_not_called()
+            for override in (True, False):
+                with patch.dict(os.environ, CLAUDE_BIN='/missing' if override else ''):
+                    if not override:
+                        self.mac.write(local.deps.cli_destination(),'foreign',0o700)
+                    error = self.post('local/preview',dict(dependencies=True),expected=422)['error']
+                    self.assertIn('CLAUDE_BIN' if override else '占用', error)
+                    self.assertEqual(self.post('local/list')['hosts'][0]['installHint'],error)
+            download.assert_not_called()
+        self.mac.write(local.deps.cli_destination(),good,0o700)
+        row, = self.post('local/list')['hosts']
+        self.assertTrue(row['checks']['cli'])
+        self.assertFalse(row['checks']['entry'] or row['ready'])
+        self.assertIn('离线',row['installHint'])
+        self.assertIn('离线',self.post('terminal', dict(kind='host',name='work',confirmed=True),expected=409)['error'])
+        info = self.post('maintenance/files',dict(name='work'))
+        self.assertIn('~/DevTools/cli/claude-code/2.1.332/bin/claude', str(info))
+        with patch.object(local.runtime,'check_proxy') as probe, patch.object(local.deps,'fetch') as download:
+            preview = self.post('maintenance/preview',body)
+            self.assertTrue(preview['preserve'])
+            self.post('maintenance/apply',dict(ticket=preview['ticket'],confirmed=True))
+            probe.assert_not_called()
+            download.assert_not_called()
+        self.assertTrue(self.post('local/list')['hosts'][0]['ready'])
+        host.launcher.chmod(0o722)
+        self.assertFalse(self.post('local/list')['hosts'][0]['ready'])
+        repair = self.post('maintenance/preview', body)
+        self.post('maintenance/apply',dict(ticket=repair['ticket'],confirmed=True))
+        self.assertEqual(host.launcher.stat().st_mode & 0o777,0o700)
+        (self.mac.chrome / 'Contents/MacOS/Google Chrome').unlink()
+        row, = self.post('local/list')['hosts']
+        self.assertTrue(row['checks']['cli'])
+        self.assertIn('Google Chrome',row['installHint'])
+        self.assertFalse(row['ready'])
+
+    def test_unregister_failure_preserves_data_and_allows_offline_repair(self):
+        host = self.deploy('work')
+        before = [p.read_bytes() for p in (host.entry,host.launcher,host.config,host.owner)]
+        body = dict(kind='host',name='work',remove=True)
+        ticket = self.post('maintenance/preview',body)['ticket']
+        with patch.dict(os.environ,UNREGISTER_FAIL='1'):
+            self.post('maintenance/apply',dict(ticket=ticket,confirmed=True),expected=409)
+        self.assertEqual([p.read_bytes() for p in (host.entry,host.launcher,host.config,host.owner)],before)
+        self.assertTrue(host.app.exists())
+        self.assertFalse(host.registered())
+        self.assertEqual([args for tool,args,*_ in self.mac.calls() if tool=='lsregister' and args[0]=='-u'],
+                         [['-u',str(host.app)]])
+        plan = self.post('maintenance/preview',dict(body,remove=False))
+        self.assertIn('重新登记 Chrome 入口',plan['changes'])
+        self.post('maintenance/apply',dict(ticket=plan['ticket'],confirmed=True))
+        self.assertTrue(host.registered())
+
+    def test_remove_rechecks_app_after_unregister(self):
+        host = self.deploy('work')
+        body = dict(kind='host', name='work', remove=True)
+        ticket = self.post('maintenance/preview',body)['ticket']
+        private = host.app / 'keep'
+        run = subprocess.run
+
+        def drift(args, **kwargs):
+            if args[1:] == ['-u',str(host.app)]:
+                self.mac.write(private, 'private')
+                return subprocess.CompletedProcess(args, 0)
+            return run(args, **kwargs)
+
+        with patch.object(subprocess, 'run', side_effect=drift):
+            self.post('maintenance/apply',dict(ticket=ticket,confirmed=True),expected=409)
+        self.assertEqual(private.read_text(), 'private')
+        self.assertTrue(host.entry.exists())
+        self.post('maintenance/preview',dict(body,remove=False),expected=409)
+        self.assertFalse(local.install.app_receipt(host.app,host.state)[0].exists())
+
+    def test_remove_checks_registered_app_and_retains_host_assets(self):
+        host = self.deploy('work')
+        body = dict(kind='host',name='work',remove=True)
+        self.handler.return_value = envs.link_target(host)
+        self.post('maintenance/preview',body,expected=409)
+        self.handler.return_value = ()
+        ticket = self.post('maintenance/preview',body)['ticket']
+        receipt,_ = local.install.app_receipt(host.app,host.state)
+        receipt.touch()
+        self.post('maintenance/apply',dict(ticket=ticket,confirmed=True),expected=409)
+        self.assertFalse([args for t,args,*_ in self.mac.calls() if t=='lsregister' and args[0]=='-u'])
+        paths = [host.config,host.owner,self.mac.effective]
+        for folder in ('network-backups','clash-backups','web/installers','backups'):
+            path = self.mac.state / folder / 'keep'
+            self.mac.write(path,'private')
+            paths.append(path)
+        before = [p.read_bytes() for p in paths]
+        plan = self.post('maintenance/preview', body)
+        self.assertIn('端口',str(plan['preserve']))
+        self.post('maintenance/apply',dict(ticket=plan['ticket'],confirmed=True))
+        self.assertFalse(host.app.exists())
+        self.assertTrue(self.post('local/list')['hosts'][0]['retired'])
+        self.assertIn(host.data()[3],hosts.host_ports(self.mac.home))
+        self.assertEqual([args for t,args,*_ in self.mac.calls() if t=='lsregister' and args[0]=='-u'],
+                         [['-u',str(host.app)]])
+        repair = self.post('maintenance/preview',dict(body,remove=False))
+        self.post('maintenance/apply',dict(ticket=repair['ticket'],confirmed=True))
+        self.assertTrue(host.registered())
+        self.assertEqual([p.read_bytes() for p in paths],before)

@@ -37,9 +37,10 @@ OFFLINE_ASSETS = {"lima", "image", "mihomo", "claude"}
 
 
 class RequestError(Exception):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, *, changed=False):
         super().__init__(message)
         self.status = status
+        self.changed = changed
 
 
 class ControlUnavailable(RequestError):
@@ -301,10 +302,16 @@ def terminal_command(kind, name):
             if local.status(name)["state"] not in ("idle", "complete"):
                 raise RequestError("请先完成主机环境部署。", 409)
             row = hosts.inspect(host, None)
-            if row["checks"].get("cli") is False:
-                raise RequestError("请核对 Claude Code 2.1.332 并更新主机入口。", 409)
-            if not row["ready"] or not all(row["checks"].get(k) is True for k in ("listener", "reject", "webrtc")):
+            if row.get("installHint"):
+                raise RequestError(row["installHint"], 409)
+            if row["checks"].get("network") is not True:
+                raise RequestError(row.get("networkMessage") or "请先核对专用监听和 Clash 运行状态。", 409)
+            if not row["ready"] or row["checks"].get("webrtc") is not True:
                 raise RequestError("请先检查主机入口、网络和浏览器防护。", 409)
+            profile, _, _, port, *_ = host.data()
+            problem = hosts.network_problem(row, hosts.browser_state(profile, port)[0])
+            if problem:
+                raise RequestError(problem, 409)
             workspace = release.directory(home / "DevTools/workspaces" / ("claude-" + name))
             return ["/usr/bin/env", "-C", str(workspace), str(host.launcher)]
 
@@ -355,10 +362,16 @@ class Server(ThreadingHTTPServer):
         self.page = panel.render_page(self.nonce, "console")
         self.panels = {}
         self.in_use = Counter()
+        self.active_controls = 0
         self.readiness = {}
+        self.host_checks = threading.Lock()
+        self.host_seen = {}
+        self.host_changes = {}
+        self.host_epoch = Counter()
         self.tickets = {}
         self.invalid = {}
         self.job = self.local_job = None
+        self.early_jobs = {}
         self.terminal_flags = None
         self.next_terminal = 0
         self.checking = self.maintaining = False
@@ -407,6 +420,8 @@ class Server(ThreadingHTTPServer):
         return item
 
     def invalidate_evidence(self, kind, name, *, online_only=False):
+        if kind == "host":
+            self.host_epoch[name] += 1
         # The synchronous observer may be reporting the failure of this acceptance itself.
         pending = self.pending_online
         if pending and pending[:2] == (kind, name) and pending[3] is not threading.current_thread():
@@ -465,23 +480,52 @@ class Server(ThreadingHTTPServer):
                 raise RequestError("无法安全保存授权，请核对本人专属授权目录与文件权限。", 422) from None
         return {"nodes": [{"value": value, "label": name} for value, name in client.nodes.items()]}
 
+    def check_vm_intent(self, request):
+        if "create" not in request:
+            return
+        env = request["env"]
+        status = self.status(env, resolve=False)
+        if request["create"]:
+            if status["state"] != "idle":
+                raise RequestError("已有同名 VM 任务，请从原环境继续或换名新建。", 409)
+            try:
+                engine.check_new_ledger(env)
+                guest.check_new(env)
+            except SetupError as error:
+                raise RequestError(public_text(str(error), "无法确认名称可用，请核对原环境。"), 409) from None
+            except hosts.INVALID:
+                raise RequestError("已有同名实例或无法确认目录归属，请核对原环境或换名新建。", 409) from None
+        elif (status.get("record_error") or status["state"] not in ("failed", "action_required", "complete")
+              or (status["state"] == "complete" and not request.get("rebind"))):
+            raise RequestError("原 VM 部署记录已变化，请刷新后从原环境继续。", 409)
+
     def auto_prepare(self, body, host, *, measure_only=False):
         if not isinstance(body, dict):
             raise RequestError("请提交一个节点。")
         body = dict(body)
-        resume = body.pop("resume", None) if host and not measure_only else None
+        resume = body.pop("resume", None) if host else None
+        manual_help = body.pop("manual_help", False) if host and not measure_only else False
+        if type(manual_help) is not bool or (manual_help and resume is not True):
+            raise RequestError("请先为主机环境预留手动接入端口。")
         rebind = not host and "rebind" in body
         if rebind and body.pop("rebind") is not True:
             raise RequestError("请从原实例重新选择首跳。")
+        explicit = not host and "create" in body
+        if explicit:
+            create = body.pop("create")
+            if type(create) is not bool or (create and rebind):
+                raise RequestError("请确认是新建还是继续部署 VM。")
         seen = None if measure_only else body.pop("seen_exit", None)
         request = deployment_request(body, automatic=True)
+        if explicit:
+            request["create"] = create
         if rebind:
             request["rebind"] = True
         if host and "client" in request:
             raise RequestError("此客户端仅适用于 VM。")
         if request["mounts"]:
             raise RequestError("自动部署不接受新增共享目录。")
-        if host and ((not measure_only and type(resume) is not bool) or "subscription_file" in request
+        if host and (((not measure_only or resume is not None) and type(resume) is not bool) or "subscription_file" in request
                      or request["env"] in hosts.envs.RESERVED_NAMES):
             raise RequestError("请检查主机名称和当前订阅。")
         with self.lock:
@@ -489,11 +533,23 @@ class Server(ThreadingHTTPServer):
                 raise RequestError("请等待其他操作完成。", 409)
             self.checking = True
         try:
+            if host:
+                local.require_records(request["env"])
+                candidate = hosts.envs.managed(Path.home().resolve(), request["env"])
+                candidate.inspect()
+                if candidate.external() or local.runtime.file_stat(candidate.config):
+                    raise hosts.Problem("该环境已绑定出口，请在详情中继续，或换一个名称新建。")
+                if resume is not None and bool(candidate.ownership()) != resume:
+                    raise hosts.Problem("部署记录有变化，请刷新后从原环境继续。")
+                if local.dependencies():
+                    raise hosts.Problem("请先重新读取本机配置并准备所需应用。")
+            else:
+                self.check_vm_intent(request)
             measured = egress.measure(request)
             # The route contains credentials. Only return the public observation.
             observation = {"egress_ip": measured["egress_ip"], "timezone": measured["timezone"]}
             if "client" in request:
-                identity = json.dumps([request["env"], rebind, measured["source_digest"], measured["landing"]], sort_keys=True)
+                identity = json.dumps([request["env"], request.get("create"), rebind, measured["source_digest"], measured["landing"]], sort_keys=True)
                 observation["proof"] = hmac.digest(self.route_key, identity.encode(), "sha256").hex()
                 if not measure_only and seen != observation:
                     raise RequestError("客户端、节点、落地或出口已变化，请重新检测。", 409)
@@ -505,13 +561,20 @@ class Server(ThreadingHTTPServer):
             if host:
                 _, result = self.prepare_local({"name": measured["env"], "resume": resume,
                                                 "route": measured, "egress_ip": measured["egress_ip"]})
+                if manual_help and result.get("manual") and result["action"] == "reload":
+                    result = {**result, "guidance": egress.manual_guidance(request, measured)}
             else:
+                self.check_vm_intent(measured)
                 result = self.prepare(measured)
             return {**result, **observation, "meta": meta}
         except panel.MissingRule:
             raise RequestError("请先在客户端添加首跳规则，重载后刷新节点并重新检测。", 428) from None
+        except hosts.Problem as error:
+            raise RequestError(str(error), 422) from None
         except SetupError as error:
             raise RequestError(public_text(str(error), "未能确认双跳出口。"), 422) from None
+        except hosts.INVALID:
+            raise RequestError("请核对环境名称、配置及专用目录归属。", 422) from None
         finally:
             with self.lock:
                 self.checking = False
@@ -548,21 +611,127 @@ class Server(ThreadingHTTPServer):
                 "mounts": mounts, "host_port": plan["host_port"], "ports": ports,
                 **({} if "client" in request else {"landing_server": request["landing"]["server"]})}
 
+    def revoke_host_drift(self, name, context, problem=False):
+        changed = False
+        pending = self.pending_online
+        if pending and pending[:2] == ("host", name):
+            before = pending[2]
+            if (problem or not context or context[:2] != before[:2] or
+                    not (context[3] == "stopped" or (context[3] == "matching" and context[-1])) or
+                    (before[-1] and before[-1] != context[-1])):
+                self.pending_online = None
+                changed = True
+            elif not before[-1] and context[-1]:
+                # Browser sampling can open managed Chrome once. Pin its first observed root.
+                self.pending_online = ("host", name, context, pending[3])
+        for ticket, item in list(self.tickets.items()):
+            if item[0] == "accept" and item[2][:2] == ("host", name):
+                if context != item[3] or (item[4] and problem):
+                    self.discard(ticket, "对应环境已变化")
+                    changed = True
+        return changed
+
+    def observe_host(self, name, observation):
+        """Commit one serialized local sample. Never publish the context or node digests."""
+        context = observation.get("context")
+        selection = observation.get("selection")
+        problem = observation.get("problem", "")
+        previous, nodes, issue = self.host_seen.get(name, (None, None, ""))
+        self.host_seen[name] = context, selection, problem
+        change = ""
+        if not problem and previous and context:
+            if nodes and selection and nodes[0] != selection[0]:
+                change = "选中的落地或其参数已变化，请重新检测出口。"
+            elif nodes and selection and nodes != selection:
+                change = "中转已变化，落地选择未变。实际出口需重新检测。"
+            elif previous[:2] != context[:2]:
+                change = "本机配置或服务已重新加载，需重新检测出口。"
+            elif previous[3:] != context[3:]:
+                change = ("专用 Chrome 已退出。" if context[3] == "stopped" else "专用 Chrome 进程已变化。")
+        if issue and not problem:
+            change = "本机检查已恢复，旧实测已失效。如需确认出口，请重新检测。"
+
+        changed = self.revoke_host_drift(name, context, problem) or bool(change or issue != problem)
+        if changed:
+            if problem and problem != issue:
+                self.invalidate_evidence("host", name)
+            else:
+                self.host_epoch[name] += 1
+            self.host_changes[name] = (self.host_epoch[name], time.monotonic() + 15, change)
+        else:
+            # Other visible tabs recheck after the first tab has consumed the transition.
+            revision, expires, message = self.host_changes.get(name, (None, 0, ""))
+            if revision == self.host_epoch[name] and expires > time.monotonic():
+                change = message
+        return dict(revision=self.host_epoch[name], changed=changed, change=change, problem=problem,
+                    checks=observation.get("checks", {}), notice=observation.get("notice", ""))
+
     def host_api(self, path, body):
+        if path == "/api/local/access":
+            fields(body, ())
+            notice, options, missing, order = hosts.access(Path.home().resolve())
+            return {"notice": notice, "rules": missing, "ruleOrder": order,
+                    "dependencies": any(not local.deps.installed(n) for n in local.deps.DOWNLOADS),
+                    "listeners": [{"value": hmac.digest(self.route_key, key.encode(), "sha256").hex(),
+                                   "label": public_text(group, "专用代理组") + f" · {port}"}
+                                  for key, (port, group) in options.items()]}
+        if path == "/api/local/connect":
+            fields(body, ("name", "listener", "confirmed"), ("name", "listener", "confirmed"))
+            name = instance(body["name"])
+            if body["confirmed"] is not True or name in hosts.envs.RESERVED_NAMES:
+                raise RequestError("请确认联网实测并使用可用的环境名。")
+            with self.lock:
+                if self.busy() or self.stopping:
+                    raise RequestError("请等待其他操作完成。", 409)
+                self.checking = True
+            try:
+                _, options, _, _ = hosts.access(Path.home().resolve())
+                key = next((k for k in options if hmac.digest(self.route_key, k.encode(), "sha256").hex()
+                            == body["listener"]), None)
+                if not key:
+                    raise hosts.Problem("未找到所选专用监听，请重新读取本机配置。")
+                request = dict(name=name, resume=False, external=key)
+                plan, _ = local.plan(request)
+                if plan.public["action"] != "publish":
+                    raise hosts.Problem("请先完成依赖安装。")
+                expected = local.measure_external(plan)
+                request["expected"] = expected
+                plan = plan._replace(expected=expected)
+                if local.plan(request)[0] != plan:
+                    raise hosts.Problem("本机配置或专用链路已变化，请重新检测。")
+                with self.lock:
+                    ticket = self.issue("local", request, plan)
+                return {**plan.public, "ticket": ticket, "egress_ip": str(expected)}
+            finally:
+                with self.lock:
+                    self.checking = False
         if path == "/api/local/policy":
             fields(body, ())
             return {"rules": local.runtime.required_rules()}
         if path == "/api/local/checks":
             fields(body, ("name",), ("name",))
-            # Home needs a passive snapshot, never a ticket authorizing a browser test.
-            items = acceptance.host_report(instance(body["name"]), False)
-            return {"items": [{"title": i["title"], "state": i["state"]} for i in items]}
+            name = instance(body["name"])
+            observation = {}
+            with self.host_checks:
+                try:
+                    items = acceptance.host_report(name, False, observation=observation)
+                except hosts.INVALID + (hosts.Problem,):
+                    observation = {"problem": "无法确认本机状态，请核对入口、目录权限和代理配置后刷新。"}
+                    items = []
+                with self.lock:
+                    result = self.observe_host(name, observation)
+            return {**result, "items": [{"title": i["title"], "state": i["state"]} for i in items]}
         if path == "/api/local/list":
             fields(body, ())
             rows = hosts.inventory()
             for row in rows:
                 if row["kind"] == "managed":
-                    row["last"] = local.status(row["name"])
+                    if row.get("reservation"):
+                        try:
+                            local.reservation_plan(hosts.envs.managed(Path.home().resolve(), row["name"]))
+                            row["canCancel"] = True
+                        except hosts.INVALID + (hosts.Problem,):
+                            row["canCancel"] = False
             return {"hosts": rows}
         if path == "/api/local/options":
             fields(body, ("resume", "automatic"))
@@ -571,11 +740,14 @@ class Server(ThreadingHTTPServer):
                 return {"dependencies": True}
             if body.get("automatic") is True:
                 return {"subscriptions": self.catalog(None)}
-            groups, _, _ = hosts.group_options()
             if name:
                 host = hosts.envs.managed(Path.home().resolve(), name)
                 host.inspect()
                 owner = host.ownership()
+                if owner and local.runtime.file_stat(host.config):
+                    return {"saved": True}
+            groups, _, _ = hosts.group_options()
+            if name:
                 groups = {key: label for key, label in groups.items()
                           if owner and owner["choice"] == hosts.envs.choice_digest(label)}
                 if not groups:
@@ -591,10 +763,18 @@ class Server(ThreadingHTTPServer):
                 if host.kind == "ny":
                     raise RequestError("请先确认本次原装环境联网检查。", 409)
                 return hosts.inspect(host, hosts.current_handler())
-            result = acceptance.verify_exit(host, location=body.get("location") is True)
-            if result.get("online") is False:
+            result = {}
+            with self.lock:
+                revision = self.host_epoch[name]
+            try:
+                result = acceptance.verify_exit(host, location=body.get("location") is True)
+            finally:
                 with self.lock:
-                    self.invalidate_evidence("host", name, online_only=True)
+                    if result.get("online") is not True:
+                        self.invalidate_evidence("host", name, online_only=result.get("online") is False)
+                    elif revision != self.host_epoch[name]:
+                        raise RequestError(acceptance.DRIFT, 409)
+                    result["revision"] = self.host_epoch[name]
             return result
         with self.lock:
             if self.stopping or self.maintaining or self.checking or self.thread and self.thread.is_alive():
@@ -604,8 +784,9 @@ class Server(ThreadingHTTPServer):
                 if type(body["restore"]) is not bool:
                     raise RequestError("请指定链接操作。")
                 host = hosts.envs.managed(Path.home().resolve(), instance(body["name"]))
-                before, after = hosts.link_preview(host, body["restore"])
-                ticket = self.issue("link", host, body["restore"], (before, after))
+                plan = hosts.link_preview(host, body["restore"])
+                before, after, _ = plan
+                ticket = self.issue("link", host, body["restore"], plan)
                 return {"ticket": ticket, "before": Path(before[0]).stem if before else "未设置",
                         "after": (Path(after[0]).stem if after else "取消登记") if body["restore"] else host.name}
             fields(body, ("ticket", "confirmed"), ("ticket", "confirmed"))
@@ -617,7 +798,7 @@ class Server(ThreadingHTTPServer):
             return {"verified": True}
 
     def local_api(self, path, body):
-        if path in ("/api/local/policy", "/api/local/checks", "/api/local/list", "/api/local/options", "/api/local/verify",
+        if path in ("/api/local/access", "/api/local/connect", "/api/local/policy", "/api/local/checks", "/api/local/list", "/api/local/options", "/api/local/verify",
                     "/api/local/link-preview", "/api/local/link"):
             try:
                 return 200, self.host_api(path, body)
@@ -657,7 +838,7 @@ class Server(ThreadingHTTPServer):
             return 200, {**plan.public, "ticket": ticket}
 
     def start_local(self, body):
-        fields(body, ("ticket", "maintenance", "package"), ("ticket", "maintenance"))
+        fields(body, ("ticket", "maintenance", "package", "confirm_exit"), ("ticket", "maintenance"))
         ticket = value_text(body["ticket"], 128, "请先执行离线预览。")
         if type(body["maintenance"]) is not bool or ("package" in body and not isinstance(body["package"], str)):
             raise RequestError("部署确认无效。")
@@ -668,8 +849,12 @@ class Server(ThreadingHTTPServer):
                 return {}
             if self.maintaining or self.checking or self.thread and self.thread.is_alive():
                 raise RequestError("已有任务正在部署，请等待完成。", 409)
+            if self.active_controls or any(controller.running() for controller in self.panels.values()):
+                raise RequestError("VM 正在操作或检查，请稍后再部署主机。", 409)
             preview = self.lookup("local", ticket)
             _, _, request, plan = preview
+            if request.get("external") and body.get("confirm_exit") != str(plan.expected):
+                raise RequestError("请确认刚刚实测的专用出口。", 409)
             if body["maintenance"] != plan.public["maintenance"] or body.get("package") != plan.public.get("package"):
                 raise RequestError("请单独确认本次依赖下载或共享配置维护。", 409)
             self.discard(ticket)
@@ -713,10 +898,10 @@ class Server(ThreadingHTTPServer):
             if plan["requires_maintenance"] and not confirmed:
                 raise RequestError("请确认预览中的维护影响后再继续。", 409)
             env = request["env"]
-            if self.in_use[env] or any(controller.running() for (name, _), controller in self.panels.items()
-                                       if name == env):
-                raise RequestError("该实例正在执行面板操作，请完成后再部署。", 409)
+            if self.in_use[env] or self.active_controls or any(controller.running() for controller in self.panels.values()):
+                raise RequestError("有 VM 正在执行面板操作，请完成后再部署。", 409)
             self.discard(ticket)
+            self.check_vm_intent(request)
             self.invalidate_evidence("vm", env)
             self.job = {"env": request["env"], "ticket": ticket, "running": True}
             self.readiness.pop(env, None)
@@ -734,15 +919,24 @@ class Server(ThreadingHTTPServer):
             result = public_record(self.engine.run(request, expected_plan=plan))
             if result["state"] in ("failed", "action_required"):
                 current = public_record(self.engine.status(request["env"]))
-                outcome = {"early_result": result, "base_record": current} if result != current else {}
+                outcome = {}
+                if result != current and (not request.get("create") or current["state"] == "idle"):
+                    outcome = {"early_result": result, "base_record": current}
             else:
                 outcome = {}
         except SetupError as error:
             outcome = {"error": public_text(str(error), "部署中断。请修正后重新预览。")}
         except Exception:
             outcome = {"error": "部署中断。请检查下方步骤，修正后重新预览。"}
+        if outcome and request.get("rebind"):
+            outcome["rebind"] = True
         with self.lock:
             self.job.update(outcome, running=False)
+            # A later deployment in another VM must not erase a failure before the first disk write.
+            if outcome:
+                self.early_jobs[request["env"]] = outcome
+            else:
+                self.early_jobs.pop(request["env"], None)
 
     def readiness_stamp(self, env, target):
         controller = self.panels.get((env, target))
@@ -816,14 +1010,14 @@ class Server(ThreadingHTTPServer):
             return {"readiness": "unverified" if expired else cached[1],
                     "checked_at": cached[3], "expired": expired}
 
-    def status(self, env, targets=None, *, resolve=True):
+    def status(self, env, targets=None, *, resolve=True, attempt=False):
         with self.lock:
             job = dict(self.job) if self.job else {}
-        env = env or job.get("env")
+            env = env or job.get("env")
+            if env != job.get("env"):
+                job = self.early_jobs.get(env, {})
         if not env:
             return {"env": "", "state": "idle", "steps": []}
-        if env != job.get("env"):
-            job = {}
         try:
             with ExitStack() as lease:
                 if resolve:
@@ -839,20 +1033,31 @@ class Server(ThreadingHTTPServer):
                     "readiness": "unverified", "login": "unverified"}
         except Exception:
             raise RequestError("当前无法读取部署进度。请稍后重新查询。", 503) from None
-        if record == job.get("base_record"):
-            record = job["early_result"]
+        early = job.get("early_result") if record == job.get("base_record") else None
+        rebind_error = ""
+        # Keep the installed VM usable. Only the progress view follows the failed attempt.
+        if job.get("rebind") and record["state"] == "complete" and (early or job.get("error")):
+            detail = job.get("error") or next((step["message"] for step in early["steps"]
+                                               if step["state"] == early["state"]), "")
+            rebind_error = "重新选择首跳未完成，原 VM 已保留。" + detail
+            if attempt:
+                record = early or {"state":"failed", "steps":[]}
+            job = {}
+        elif early:
+            record = early
         state = record["state"]
         if job.get("running"):
             state = "running"
         elif job.get("error") and state != "running":
             state = "failed"
-        deployed = state == "complete" or (state == "action_required" and record["deployed"])
+        deployed = bool(rebind_error) or state == "complete" or (state == "action_required" and record["deployed"])
         readiness = {"readiness": "unverified"}
         if state != "running":
             readiness = self.cached_readiness(env, targets) if resolve else {"readiness": record.get("readiness")}
         login = record.get("login")
         return {
             "env": env, "state": state, "steps": record["steps"], "error": job.get("error", ""), "deployed": deployed,
+            **({"rebind_error": rebind_error} if rebind_error else {}),
             **({key: record[key] for key in ("deployed_version", "verified_at") if key in record}
                if state == "complete" else {}),
             **readiness,
@@ -862,6 +1067,7 @@ class Server(ThreadingHTTPServer):
     def list_instances(self):
         targets, names = instances.discover()
         with self.lock:
+            names.update(self.early_jobs)
             if self.job:
                 names.add(self.job["env"])
         result = []
@@ -878,7 +1084,7 @@ class Server(ThreadingHTTPServer):
             result.append({"env": env, "state": status["state"], "deployed": deployed,
                            "readiness": status["readiness"], "login": status["login"],
                            **{k: status[k] for k in ("record_error", "control_blocked", "checked_at", "expired",
-                                                     "deployed_version", "verified_at") if k in status},
+                                                     "deployed_version", "verified_at", "rebind_error") if k in status},
                            **({"error": status["error"]} if status.get("record_error") and status.get("error") else {}),
                            **({"managed": True} if managed else {})})
         return {"instances": result}
@@ -888,6 +1094,10 @@ class Server(ThreadingHTTPServer):
             if self.stopping:
                 raise RequestError("控制台正在关闭。", 503)
             passive = path in ("/api/panel/summary", "/api/panel/operation", "/api/panel/status")
+            if not passive and self.local_job and self.local_job["running"]:
+                raise RequestError("host_deployment_in_progress", 409)
+            if not passive and self.job and self.job.get("running") and self.job["env"] != env:
+                raise RequestError("另一台 VM 正在部署，完成后再操作当前环境。", 409)
             if self.maintaining and not (self.maintaining in ("project", "terminal") and passive or
                                          self.maintaining == "terminal" and path == "/api/accept/current"):
                 raise RequestError("正在执行维护，请稍后操作。", 409)
@@ -916,6 +1126,8 @@ class Server(ThreadingHTTPServer):
                 self.readiness[env] = None
                 self.invalidate_evidence("vm", env)
             self.in_use[env] += 1
+            if not passive:
+                self.active_controls += 1
         try:
             if path in ("/api/accept/read", "/api/accept/test", "/api/accept/current"):
                 return 200, acceptance.vm_report(env, target, controller, path == "/api/accept/test", prior)
@@ -953,6 +1165,8 @@ class Server(ThreadingHTTPServer):
         finally:
             with self.lock:
                 self.in_use[env] -= 1
+                if not passive:
+                    self.active_controls -= 1
 
     def ready(self, env, target):
         with self.lock:
@@ -1014,10 +1228,13 @@ class Server(ThreadingHTTPServer):
                 self.maintaining = False
 
     def maintain(self, path, body):
+        if path == "/api/maintenance/files":
+            return maintenance.host_files(instance(body["name"]))
         if path == "/api/maintenance/preview":
             fields(body, ("kind", "name", "remove"), ("kind", "name", "remove"))
             kind, remove = body["kind"], body["remove"]
-            if kind not in ("project", "host", "vm") or type(remove) is not bool:
+            if (kind not in ("project", "host", "vm", "reservation") or type(remove) is not bool
+                    or kind == "reservation" and not remove):
                 raise RequestError("维护操作无效。")
             name = instance(body["name"]) if kind != "project" else ""
             if kind == "project" and (body["name"] != "" or remove):
@@ -1030,7 +1247,12 @@ class Server(ThreadingHTTPServer):
                 if self.stopping or self.busy():
                     raise RequestError("实例正在使用，请重新检查。", 409)
                 ticket = self.issue("maintenance", kind, name, remove, plan)
-            return {"ticket": ticket, "changes": plan[0]}
+            result = {"ticket": ticket, "changes": plan[0]}
+            if kind == "host":
+                result["preserve"] = ["保留原名和端口占用、共享监听及环境配置。",
+                                      "保留账号、Chrome 资料、工作目录、CLI、旧版、安装包和备份。",
+                                      "保留部署记录，未完成的部署仍需继续核验。"]
+            return result
         fields(body, ("ticket", "confirmed"), ("ticket", "confirmed"))
         with self.lock:
             pending = self.lookup("maintenance", body["ticket"])
@@ -1039,7 +1261,7 @@ class Server(ThreadingHTTPServer):
             self.maintaining = pending[2]
             self.discard(body["ticket"])
             kind, name = pending[2:4]
-            self.invalidate_evidence(kind, name)
+            self.invalidate_evidence("host" if kind == "reservation" else kind, name)
         try:
             maintenance.apply(*pending[2:])
             with self.lock:
@@ -1114,9 +1336,20 @@ class Server(ThreadingHTTPServer):
                 prior = self.lookup("accept", body["ticket"])
                 if subject != prior[2]:
                     raise RequestError("验收对象或阶段不匹配。", 409)
-                if acceptance.context(kind, name) != prior[3]:
-                    self.discard(body["ticket"], "对应环境已变化")
-                    raise RequestError(acceptance.DRIFT, 409)
+                try:
+                    current = acceptance.context(kind, name)
+                except hosts.INVALID + (hosts.Problem,):
+                    if kind == "host":
+                        self.invalidate_evidence(kind, name)
+                        raise RequestError(acceptance.DRIFT, 409, changed=True) from None
+                    raise
+                if current != prior[3]:
+                    if kind == "host":
+                        self.revoke_host_drift(name, current)
+                        self.host_epoch[name] += 1
+                    else:
+                        self.discard(body["ticket"], "对应环境已变化")
+                    raise RequestError(acceptance.DRIFT, 409, changed=kind == "host")
                 snapshot = prior[5]
                 if online and (body["confirmed"] is not True or prior[4] or prior[3] is None):
                     raise RequestError("请先检查环境并单独确认联网。", 409)
@@ -1124,7 +1357,11 @@ class Server(ThreadingHTTPServer):
                 self.checking = True
                 if online:
                     self.discard(body["ticket"])
-                    self.pending_online = (kind, name, snapshot, threading.current_thread())
+                    if kind == "host":
+                        self.invalidate_evidence(kind, name, online_only=True)
+                    self.pending_online = (kind, name, prior[3] if kind == "host" else snapshot, threading.current_thread())
+                if kind == "host":
+                    revision = self.host_epoch[name]
                 if online and kind == "host" and name == "ny":
                     self.ny_guide = (body["ticket"], "")
         if verify:
@@ -1145,23 +1382,49 @@ class Server(ThreadingHTTPServer):
                     with self.lock:
                         self.ny_guide = (body["ticket"], url)
                 with ExitStack() as locks:
-                    if online:
-                        if name != "ny":
-                            locks.enter_context(checkup.exclusive())
-                        if acceptance.context(kind, name) != prior[3]:
-                            raise RequestError(acceptance.DRIFT, 409)
-                    items = acceptance.host_report(name, online, guide if self.ny_guide else None)
+                    if online and name != "ny":
+                        locks.enter_context(checkup.exclusive())
+                    before = acceptance.context(kind, name)
+                    if online and before != prior[3]:
+                        raise hosts.Problem(acceptance.DRIFT)
+                    sampled = []
+                    observation = None if online else {}
+                    items = acceptance.host_report(name, online, guide if self.ny_guide else None, sampled,
+                                                   observation=observation)
             else:
                 with ExitStack() as lease:
                     _, (items, snapshot) = self.control(path, name, lease, snapshot)
             context = acceptance.context(kind, name)
+            # Browser sampling may change Chrome, never the host network or route.
+            if kind == "host":
+                if (before or ())[:2] != (context or ())[:2]:
+                    raise hosts.Problem(acceptance.DRIFT)
+                if not online and (before != context or observation.get("context", context) != context):
+                    raise hosts.Problem(acceptance.DRIFT)
+                if online and (not context or (before[-1] and before[-1] != context[-1])
+                               or (sampled and sampled[0] != context[-1])):
+                    raise hosts.Problem(acceptance.DRIFT)
             with self.lock:
-                if online and self.pending_online is None:
+                if ((online and self.pending_online is None) or
+                        (not online and kind == "host" and revision != self.host_epoch[name])):
                     raise RequestError(acceptance.DRIFT, 409)
-                if online and kind == "host" and any(item["state"] == "fail" for item in items):
-                    self.invalidate_evidence(kind, name, online_only=True)
+                if online and kind == "host":
+                    root = self.pending_online[2][-1]
+                    if root and root != context[-1]:
+                        raise hosts.Problem(acceptance.DRIFT)
+                changed = False
+                if kind == "host" and not online:
+                    observation["context"] = context
+                    changed = self.observe_host(name, observation)["changed"]
                 ticket = self.issue("accept", subject, context, online, snapshot, ttl=180)
-            return {"items":items, "ticket":ticket}
+            return {"items":items, "ticket":ticket, **({"changed":True} if changed else {})}
+        except hosts.INVALID + (hosts.Problem,) as error:
+            if kind != "host":
+                raise
+            with self.lock:
+                self.invalidate_evidence(kind, name)
+            message = str(error) if isinstance(error, hosts.Problem) else checkup.UNSAFE
+            raise RequestError(message, 409, changed=True) from None
         finally:
             with self.lock:
                 self.ny_guide = None
@@ -1180,6 +1443,10 @@ class Server(ThreadingHTTPServer):
             try:
                 if path.startswith("/api/checkup/"):
                     return 200, self.cleanup(path, body)
+                if path == "/api/accept/read" and isinstance(body, dict) and body.get("kind") == "host":
+                    # Order offline reads with detail observations, never with browser sampling.
+                    with self.host_checks:
+                        return 200, self.accept(path, body)
                 return 200, self.accept(path, body)
             except hosts.Problem as error:
                 raise RequestError(str(error), 409) from None
@@ -1190,10 +1457,12 @@ class Server(ThreadingHTTPServer):
         if path == "/api/version":
             fields(body, ())
             return 200, {"version": maintenance.version()}
-        if path in ("/api/maintenance/preview", "/api/maintenance/apply"):
+        if path in ("/api/maintenance/files", "/api/maintenance/preview", "/api/maintenance/apply"):
+            if path == "/api/maintenance/files":
+                fields(body, ("name",), ("name",))
             try:
                 return 200, self.maintain(path, body)
-            except (hosts.Problem, release.Error) as error:
+            except (hosts.Problem, release.Error, local.install.AppMismatch) as error:
                 raise RequestError(str(error), 409) from None
             except Exception:
                 raise RequestError("无法确认安装归属或维护条件，请检查工具、目录权限和服务状态，再重新预览。", 409) from None
@@ -1237,7 +1506,7 @@ class Server(ThreadingHTTPServer):
             return 202, self.start(body)
         if path == "/api/status":
             fields(body, ("env",))
-            return 200, self.status(instance(body["env"]) if "env" in body else None)
+            return 200, self.status(instance(body["env"]) if "env" in body else None, attempt=True)
         if path == "/api/instances":
             fields(body, ())
             return 200, self.list_instances()
@@ -1326,6 +1595,8 @@ class Handler(BaseHTTPRequestHandler):
             code, data = self.server.dispatch(self.path, body)
         except RequestError as error:
             code, data = error.status, {"error": str(error)}
+            if error.changed:
+                data["changed"] = True
             if isinstance(error, ControlUnavailable):
                 data["control_blocked"] = True
         except (TimeoutError, UnicodeError, RecursionError, ValueError):

@@ -18,7 +18,7 @@ import tempfile
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from native import runtime, network_setup as clash
+from native import install, runtime, network_setup as clash
 from . import ActionRequired, SetupError, guest_assets as assets
 from .guest_assets import GuestError
 from .network import UDP_TYPES, route_name, selection, validate_landing
@@ -148,6 +148,8 @@ def _spec(request, host_port, home):
         raise GuestError("时区须为有效的 IANA 时区名称，例如 America/Los_Angeles。") from None
     if type(request.get("maintenance", False)) is not bool:
         raise GuestError("维护许可须明确选择。")
+    if type(request.get("create", False)) is not bool or (request.get("create") and "rebind" in request):
+        raise GuestError("请确认是新建还是继续部署 VM。")
     if "rebind" in request and (request["rebind"] is not True or not request.get("source_digest") or request.get("mounts")):
         raise GuestError("重新选择首跳须沿用原实例的挂载并重新测量出口。")
     return {
@@ -155,7 +157,7 @@ def _spec(request, host_port, home):
         "host_port": host_port, "landing": _landing(request.get("landing")),
         "egress_ip": _ipv4(request.get("egress_ip"), "预期公网出口需要有效的 IPv4 地址。"),
         "maintenance": request.get("maintenance", False),
-        "rebind": request.get("rebind", False),
+        "rebind": request.get("rebind", False), "create": request.get("create", False),
         **({"client": request["client"], "first_hop_sha256": request["source_digest"]} if "client" in request else {}),
     }
 
@@ -267,18 +269,33 @@ def profiles():
     return ROOT / "envs"
 
 
-def reserved_ports():
-    claimed = set()
+def vm_ports():
+    from . import instances
+    forwarded, listeners = set(), set()
     for marker in profiles().glob("*/.asvm-owner.json"):
         if marker.parent.is_symlink():
             raise GuestError("发现无法确认归属的实例目录。")
         data = json.loads(_read_file(marker))
-        claimed.update(data["ports"].values())
-    return claimed
+        forwarded.update(data["ports"].values())
+        if "host_port" in data:
+            listeners.add(data["host_port"])
+    for values in instances.control_profiles():
+        for key in ("SSH_LOCAL_PORT", "BROWSER_VNC_PORT", "ORCA_PORT", "HOST_PROXY_PORT"):
+            if key not in values or (key in ("ORCA_PORT", "SSH_LOCAL_PORT") and values[key] == ""):
+                continue
+            (listeners if key == "HOST_PROXY_PORT" else forwarded).add(int(values[key]))
+    if not all(map(_port, forwarded | listeners)):
+        raise GuestError("无法确认已有 VM 的端口。")
+    return forwarded, listeners
 
 
-def _allocate(ctx):
-    claimed = reserved_ports() | {ctx["host_port"]}
+def reserved_ports():
+    forwarded, listeners = vm_ports()
+    return forwarded | listeners
+
+
+def _allocate(ctx, claimed=None):
+    claimed = (reserved_ports() if claimed is None else claimed) | {ctx["host_port"]}
     first = 20000 + int(assets.digest(ctx["name"].encode())[:8], 16) % 7000 * 3
     for offset in range(7000):
         start = 20000 + (first - 20000 + offset * 3) % 21000
@@ -372,13 +389,23 @@ def _tunnel_changed(ctx, current):
 
 
 def _selection(ctx, *, formal=False):
-    _layout(ctx)
+    from .hosts import host_ports
+    if ctx.get("create"):
+        check_new(ctx["name"], probe_launchd=formal)
+    else:
+        _layout(ctx)
+    protected = host_ports(ctx["home"])
+    if ctx["host_port"] in protected:
+        raise GuestError("首跳端口已绑定主机专用环境，请选择其他端口。")
+    forwarded, listeners = vm_ports()
+    if ctx["host_port"] in forwarded:
+        raise GuestError("宿主首跳端口与已有 VM 的转发端口重叠。")
     owner = None
     maintenance = False
     exists = os.path.lexists(ctx["instance"])
     if ctx.get("rebind") and not (exists and os.path.lexists(ctx["marker"])):
         raise GuestError("未找到原 VM 磁盘或归属记录，无法维护首跳。")
-    if os.path.lexists(ctx["marker"]):
+    if not ctx.get("create") and os.path.lexists(ctx["marker"]):
         assets.private_dir(ctx["profile_dir"], create=False)
         if os.path.lexists(ctx["state_dir"]):
             assets.private_dir(ctx["state_dir"], create=False)
@@ -417,9 +444,12 @@ def _selection(ctx, *, formal=False):
         if "proxy_fingerprint" in owner:
             maintenance = maintenance or not hmac.compare_digest(owner["proxy_fingerprint"], _proxy_fingerprint(ctx))
     else:
-        _check_unclaimed(ctx, probe_launchd=formal)
-        ctx["ports"] = _allocate(ctx)
+        if not ctx.get("create"):
+            _check_unclaimed(ctx, probe_launchd=formal)
+        ctx["ports"] = _allocate(ctx, protected | forwarded | listeners)
         ctx["yaml"] = _yaml(ctx)
+    if protected.intersection(ctx["ports"].values()):
+        raise GuestError("实例端口与主机预留端口重叠。")
     if ctx["host_port"] in ctx["ports"].values():
         raise GuestError("宿主首跳端口与实例端口重叠。")
     return {
@@ -440,7 +470,8 @@ def _wrapper(ctx, binary):
 
 def _prepare_profile(ctx, owner):
     if owner is None:
-        owner = {"version": 1, "ports": ctx["ports"], "yaml_sha256": assets.digest(ctx["yaml"])}
+        owner = {"version": 1, "ports": ctx["ports"], "host_port": ctx["host_port"],
+                 "yaml_sha256": assets.digest(ctx["yaml"])}
         ctx["profile_dir"].mkdir(mode=0o700)
         _save_owner(ctx, owner)
     assets.private_dir(ctx["profile_dir"])
@@ -470,22 +501,41 @@ def _prepare_profile(ctx, owner):
             raise GuestError("宿主实例配置有未记录的变更，请核对后重试。")
         profiles.append(previous_sha)
     owner["profiles"] = list(dict.fromkeys(profiles))
+    owner["host_port"] = ctx["host_port"]
     _save_owner(ctx, owner)
+
+
+def _paths(name):
+    home = Path.home().resolve()
+    profile_dir = profiles() / name
+    lima_home = home / ".lima-asvm"
+    state_dir = home / "DevTools/state" / (name + "-vm")
+    return dict(name=name, home=home, profile_dir=profile_dir, lima_home=lima_home, state_dir=state_dir,
+                instance=lima_home / name, marker=profile_dir / ".asvm-owner.json",
+                source=profile_dir / f"{name}.yaml", profile_path=profile_dir / "env.sh",
+                wrapper=state_dir / "asvm-limactl")
+
+
+def check_new(name, *, probe_launchd=False):
+    from . import instances
+    ctx = _paths(name)
+    try:
+        for path in (ctx["state_dir"].parent, ctx["home"] / "Library/LaunchAgents", ctx["home"] / ".lima"):
+            runtime.home_dir(path, ctx["home"])
+    except runtime.SetupError:
+        raise GuestError("无法确认实例目录归属，请核对目录与链接。") from None
+    _layout(ctx)
+    _check_unclaimed(ctx, probe_launchd=probe_launchd)
+    if any(values.get("ENV_NAME") == name for values in instances.control_profiles()):
+        raise GuestError("已有同名 VM 控制入口，请从原环境继续或换名新建。")
 
 
 def _context(request, host_port):
     home = Path.home().resolve()
     ctx = _spec(request, host_port, home)
     ctx["reuse_mounts"] = "source_digest" in request and not ctx["mounts"]
-    name = ctx["name"]
-    profile_dir = profiles() / name
-    lima_home = home / ".lima-asvm"
-    state_dir = home / "DevTools/state" / (name + "-vm")
     cache = home / "DevTools/state/asvm-install-assets"
-    ctx.update(home=home, guest_uid=os.getuid(), profile_dir=profile_dir, lima_home=lima_home, cache=cache,
-               state_dir=state_dir, instance=lima_home / name, marker=profile_dir / ".asvm-owner.json",
-               source=profile_dir / f"{name}.yaml", profile_path=profile_dir / "env.sh",
-               wrapper=state_dir / "asvm-limactl")
+    ctx.update(_paths(ctx["name"]), guest_uid=os.getuid(), cache=cache)
     sha = assets.RELEASES["image"][1]
     ctx["image"] = (cache / f"image-{sha}", sha)
     return ctx
@@ -575,7 +625,7 @@ def prepare(request, host_port, *, expected_preview=None, report=None):
         update("Lima · 版本核对通过", done=True)
         update("正在核对实例归属和启动配置")
         ctx["env"] = {"HOME": str(home), "LIMA_HOME": str(lima_home), "PATH": assets.SAFE_PATH, "LC_ALL": "C"}
-        with _lock(ctx):
+        with _lock(ctx), install.install_lock(install.private_dir(home / 'DevTools/state/claude-env-kit', home)):
             plan, owner = _selection(ctx, formal=True)
             _match_preview(plan, expected_preview)
             if plan["requires_maintenance"] and not ctx["maintenance"]:
@@ -585,7 +635,7 @@ def prepare(request, host_port, *, expected_preview=None, report=None):
         return ctx
     except SetupError:
         raise
-    except (OSError, OverflowError, TypeError, ValueError, KeyError, AttributeError, EOFError, RecursionError):
+    except (OSError, OverflowError, TypeError, ValueError, KeyError, AttributeError, EOFError, RecursionError, runtime.SetupError):
         raise GuestError("无法准备专用实例，请检查安装材料、实例配置和本机目录权限。") from None
 
 
@@ -701,6 +751,8 @@ def create(ctx, report=None):
             if _mounts(ctx["mounts"], ctx["home"]) != ctx["mounts"]:
                 raise ActionRequired("只读挂载目录发生变化，请重新预览。")
             existing = os.path.lexists(ctx["instance"])
+            if ctx.get("create") and existing:
+                raise GuestError("新建期间出现同名磁盘，已保留原文件，请先核对。")
             if ctx.get("rebind") and (not existing or not ctx["maintenance"]):
                 raise GuestError("原 VM 或维护许可已失效，请重新预览。")
             if (not existing or _state(ctx) == "Stopped") and not all(map(_port_free, ctx["ports"].values())):

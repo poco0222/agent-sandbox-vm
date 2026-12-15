@@ -2,10 +2,10 @@ import {createSimulation} from "./simulation.js";
 
 export const mode = document.querySelector<HTMLMetaElement>('meta[name="panel-mode"]')?.content;
 export let simulation = mode==="simulation" ? createSimulation() : undefined;
-export function resetSimulation() {
+export function resetSimulation(host = simulation?.host, dependencies = false) {
   if (!simulation) return;
   simulation.dispose();
-  simulation = createSimulation();
+  simulation = createSimulation(host, dependencies);
 }
 const element = simulation ? null : document.querySelector<HTMLMetaElement>('meta[name="control-token"]');
 const nonce = element?.content ?? "";
@@ -39,6 +39,8 @@ export function evidenceChannel({kind, name, env}: {kind?: string; name?: string
   } catch { /* Focus and expiry checks still work when storage is restricted. */ }
 }
 
+export const hostDeploymentMessage = "正在部署主机，请在部署结束后重试。";
+
 async function post<T>(path: string, signal?: AbortSignal, body?: object, write = false, sender?: BroadcastChannel | null): Promise<T> {
   if (simulation) return simulation.post(path,body,signal);
   const headers: Record<string, string> = { "X-Panel-Nonce": nonce };
@@ -50,11 +52,21 @@ async function post<T>(path: string, signal?: AbortSignal, body?: object, write 
   }).catch(() => { throw new Error("无法连接本机服务，请运行 asvm 重新打开控制台。"); });
   const payload = await response.json().catch(() => { throw new Error("本机服务返回了无效响应。"); });
   if (!response.ok) {
-    throw Object.assign(new Error(payload?.error || "暂时无法完成操作。"), {status: response.status, payload});
+    if (body && "name" in body && typeof body.name==="string" && (path === "/api/local/verify" ||
+          ((path === "/api/accept/test" || (payload?.changed === true &&
+            (path === "/api/accept/read" || path === "/api/accept/current"))) && "kind" in body && body.kind === "host"))) {
+      const channel = evidenceChannel({name:body.name});
+      channel?.postMessage(null);
+      channel?.close();
+    }
+    const hostDeploying = response.status===409 && payload?.error==="host_deployment_in_progress";
+    const message = hostDeploying ? hostDeploymentMessage : payload?.error || "暂时无法完成操作。";
+    throw Object.assign(new Error(message), {status: response.status, payload, hostDeploying});
   }
   if (body && ((path === "/api/ready" && payload.readiness === "failed") ||
-      (path === "/api/local/verify" && payload.online === false) ||
-      (path === "/api/accept/test" && payload.items.some((i: {state:string}) => i.state === "fail")) ||
+      (path === "/api/accept/read" && payload.changed === true) ||
+      (path === "/api/local/verify" && "confirmed" in body && body.confirmed === true && payload.online !== true) ||
+      (path === "/api/accept/test" && (("kind" in body && body.kind==="host") || payload.items.some((i: {state:string}) => i.state === "fail"))) ||
       (path.startsWith("/api/panel/") && (payload.status === "fail" || payload.webrtc?.state === "fail")))) {
     // Send only a wake-up. Each tab asks the server about its own ticket.
     // BroadcastChannel excludes only the sending object, not other objects in the same tab.
@@ -67,6 +79,106 @@ async function post<T>(path: string, signal?: AbortSignal, body?: object, write 
 
 export function api<T>(path: string, body: object = {}, signal?: AbortSignal, sender?: BroadcastChannel | null) {
   return post<T>("/api/" + path, signal, body, false, sender);
+}
+
+export interface HostSample {
+  revision:number;
+  changed:boolean;
+  change:string;
+  problem:string;
+  notice:string;
+  checks:Record<string,boolean|null>;
+  items:import("./Care").Item[];
+}
+
+export function watchHost(name:string, render:(sample:HostSample|undefined, confirmed:boolean, canVerify:boolean)=>void,
+                          invalidate:(revision?:number)=>void, observe=true) {
+  const controller = new AbortController();
+  const {signal} = controller;
+  const channel = evidenceChannel({name});
+  let timer:number, loading=false, repeat=false, stale=false;
+  let revision:number|undefined, issue="", confirmAt=0;
+  // Refocusing preserves the ability to click, never permission to use the old sample.
+  let eligible:HostSample|undefined, rechecking=false;
+  let pending:((sample?:HostSample)=>void)|undefined;
+  function finish(sample?:HostSample) {
+    const resolve=pending;
+    pending=undefined;
+    resolve?.(sample);
+  }
+  function verificationSample() {
+    if (!eligible || pending || signal.aborted || document.hidden) return;
+    if (!rechecking) return eligible;
+    return new Promise<HostSample|undefined>(resolve=>{ pending=resolve; });
+  }
+  async function refresh(){
+    window.clearTimeout(timer);
+    if (!observe || signal.aborted || document.hidden) return;
+    if (loading) { repeat=true; return; }
+    loading=true;
+    stale=false;
+    let sample:HostSample|undefined;
+    try {
+      sample = await api<HostSample>("local/checks",{name},signal);
+      if (!sample || !Number.isInteger(sample.revision) || !Array.isArray(sample.items) ||
+          !sample.checks || typeof sample.problem!=="string") sample=undefined;
+      if (sample?.changed && !signal.aborted) channel?.postMessage(null);
+    } catch { /* An unavailable observer cannot keep a successful reading current. */ }
+    loading=false;
+    if (signal.aborted) return;
+    const valid=sample && !sample.problem && sample.checks.network===true ? sample : undefined;
+    if (rechecking && (!valid || valid.changed!==false || valid.revision!==eligible?.revision)) {
+      eligible=undefined;
+      finish();
+    }
+    if (!stale && !document.hidden) {
+      const problem=sample?.problem ?? "unavailable";
+      if (problem!==issue || sample?.changed || (revision!==undefined && revision!==sample?.revision)) invalidate(sample?.revision);
+      revision=sample?.revision;
+      if (problem!==issue) {
+        issue=problem;
+        confirmAt=Date.now()+2500;
+      }
+      const delay=issue ? Math.max(0,confirmAt-Date.now()) : 0;
+      eligible=repeat ? undefined : valid;
+      rechecking=false;
+      render(sample,!delay,!!eligible);
+      finish(eligible);
+      timer=window.setTimeout(refresh,delay || 15000);
+    }
+    if (repeat) {repeat=false; void refresh();}
+  }
+  function reset(refocus=false){
+    stale=true;
+    finish();
+    if (!refocus) eligible=undefined;
+    rechecking=!!eligible;
+    invalidate();
+    render(undefined,false,rechecking && !document.hidden);
+    void refresh();
+  }
+  function focus() {
+    if (observe && revision === undefined) void refresh();
+    else reset(true);
+  }
+  const visibility=()=>reset(true);
+  const blur=()=>finish();
+  document.addEventListener("visibilitychange",visibility);
+  window.addEventListener("blur",blur);
+  window.addEventListener("focus",focus);
+  if (channel) channel.onmessage=()=>reset();
+  void refresh();
+  function stop(){
+    controller.abort();
+    finish();
+    window.clearTimeout(timer);
+    channel?.close();
+    document.removeEventListener("visibilitychange",visibility);
+    window.removeEventListener("blur",blur);
+    window.removeEventListener("focus",focus);
+  }
+  // A failed verify normally wakes this tab through post()'s separate channel.
+  return {stop, verificationSample, afterFailure(){if (!channel && !signal.aborted) reset();}};
 }
 
 export function watchAcceptance(subject: object, expires: number, invalidate: (message: string) => void) {
@@ -126,6 +238,7 @@ interface Verification {
   expired?: boolean;
 }
 export interface Instance extends Verification {
+  rebind_error?: string;
   record_error?: boolean;
   control_blocked?: boolean;
   error?: string;

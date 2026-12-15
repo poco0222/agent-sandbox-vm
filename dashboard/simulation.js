@@ -1,9 +1,12 @@
-// A page-local VM. All addresses are reserved for documentation.
+// Page-local rehearsals. All addresses are reserved for documentation.
 export const demoEnv = "sandbox-demo";
 export const firstExample = "http://192.0.2.12:8080";
 export const landingExample = "socks5://198.51.100.20:1080";
 
-export function createSimulation() {
+// An unmount can send its cancel after the next round has already started.
+let hostSequence = 0;
+
+export function createSimulation(host = false, dependencies = false) {
   const env = demoEnv;
   let fault = "";
   let lifetime = new AbortController();
@@ -123,7 +126,7 @@ export function createSimulation() {
   }
   const reply = data => structuredClone(data);
   function outside() {
-    throw new Error("此操作不在 VM 模拟演练范围内。");
+    throw new Error("此操作不在" + (host ? "主机" : " VM ") + "模拟演练范围内。");
   }
   function denied() {
     throw new Error("请先完成模拟部署并确认虚拟机正在运行。");
@@ -133,8 +136,87 @@ export function createSimulation() {
       value => typeof value==="string" || typeof value==="number") &&
       node.type+"://"+node.server+":"+node.port===link;
   }
+  const listener = {value:"demo-in",label:"东京 · 示例专用代理 · 42123"};
+  let sample, plan, job;
+  function hostStatus() {
+    if (!job) return {state:"idle"};
+    const {action,started,labels} = job;
+    const current = Math.floor((Date.now()-started)/1200);
+    const steps = labels.map((label,i)=>({id:String(i),label,
+      state:i<current ? "complete" : i===current ? "running" : "pending"}));
+    if (current<steps.length) return {state:"running",steps,name:env};
+    if (action==="install") {
+      dependencies=false;
+      job=undefined;
+      return {state:"idle"};
+    }
+    if (action==="listener") return {state:"action_required",name:env,reload_required:true,
+      message:"示例连接已添加。下一步将模拟重载并复检，无需操作 Clash Verge。"};
+    return {state:"complete",name:env,steps,step:"主机模拟部署完成",
+      message:env+" · 示例出口 "+measured.egress_ip+" · "+meta.city+" · "+timezone};
+  }
+  function hostRoute(path, body) {
+    const only = (...keys)=>Object.keys(body).every(k=>keys.includes(k));
+    function preview(action, data) {
+      plan = {action,ticket:"host-plan-"+(++hostSequence),maintenance:action==="listener",...data};
+      return reply(plan);
+    }
+    if (path==="/api/local/status" && only()) return hostStatus();
+    if (path==="/api/local/list" && only()) return {hosts:[]};
+    if (path==="/api/local/cancel" && only("ticket") && plan && body.ticket===plan.ticket) {
+      plan=undefined;
+      return {};
+    }
+    const state = hostStatus().state;
+    if (state==="running" || state==="complete") return outside();
+    if (path==="/api/local/run") {
+      if (!plan || !only("ticket","maintenance","package","confirm_exit") || body.ticket!==plan.ticket ||
+          body.maintenance!==plan.maintenance || body.package!==plan.package ||
+          body.confirm_exit!==(plan.external ? measured.egress_ip : undefined)) return outside();
+      const {action} = plan;
+      const labels = action==="install" ? ["模拟下载应用","模拟安装并复查"] :
+        action==="listener" ? ["模拟备份配置","添加示例双跳连接"] :
+        [plan.external ? "复核专用代理" : "模拟重载并复检双跳","核对示例出口","生成示例入口"];
+      job={action,started:Date.now(),labels};
+      plan=undefined;
+      return {};
+    }
+    if (state==="idle" && path==="/api/local/access" && only()) {
+      sample=undefined;
+      return reply({dependencies,notice:"",rules:[],ruleOrder:false,listeners:[listener]});
+    }
+    if (dependencies) {
+      if (path!=="/api/local/preview" || !only("dependencies") || body.dependencies!==true) return outside();
+      return preview("install",{package:"Clash Verge",missing:[{source:"示例安装包",destination:"模拟应用目录"}]});
+    }
+    if (state==="idle" && path==="/api/local/options" && only("automatic") && body.automatic===true)
+      return reply({subscriptions:[verge]});
+    if (state==="idle" && path==="/api/local/connect" && only("name","listener","confirmed") &&
+        body.name===env && body.listener===listener.value && body.confirmed===true)
+      return preview("publish",{...measured,external:true});
+    const prepare = path==="/api/local/prepare";
+    if (!prepare && path!=="/api/local/measure") return outside();
+    const vps = Object.hasOwn(body,"first_hop");
+    const node = vps ? example(body.first_hop,firstExample) && firstExample :
+      body.subscription===verge.id && verge.nodes.find(n=>n===body.node);
+    const resume = state==="action_required";
+    if (!only("env","mounts","landing","resume",...(vps ? ["first_hop"] : ["subscription","node"]),
+          ...(prepare ? ["seen_exit","manual_help"] : [])) ||
+        body.env!==env || !Array.isArray(body.mounts) || body.mounts.length || body.manual_help!==undefined ||
+        body.resume!==resume || !node || !example(body.landing,landingExample)) return outside();
+    if (!prepare) {
+      if (resume) return outside();
+      sample={node,proof:"host-sample-"+(++hostSequence)};
+      return reply({...measured,proof:sample.proof});
+    }
+    const seen=body.seen_exit;
+    if (sample?.node!==node || !seen || Object.keys(seen).length!==3 || seen.proof!==sample.proof ||
+        seen.egress_ip!==measured.egress_ip || seen.timezone!==timezone) return outside();
+    return preview(resume ? "publish" : "listener",measured);
+  }
   function route(path, body) {
     if (!body || typeof body!=="object" || Array.isArray(body)) return outside();
+    if (host) return hostRoute(path, body);
     switch (path) {
       case "/api/clients": return reply({clients});
       case "/api/clients/nodes":
@@ -203,6 +285,7 @@ export function createSimulation() {
     });
   }
   return {
+    host,
     done,
     get fault() {return fault;},
     setFault(next) {
@@ -215,8 +298,9 @@ export function createSimulation() {
       const session=lifetime.signal;
       session.throwIfAborted();
       requestSignal?.throwIfAborted();
-      if (path==="/api/measure" || path==="/api/prepare") await wait(650,session,requestSignal);
-      if (["/api/ready","/api/panel/egress","/api/panel/egress/auto","/api/panel/firefox-audit",
+      if (host ? ["/api/local/connect","/api/local/measure","/api/local/prepare"].includes(path)
+               : path==="/api/measure" || path==="/api/prepare") await wait(650,session,requestSignal);
+      if (!host && ["/api/ready","/api/panel/egress","/api/panel/egress/auto","/api/panel/firefox-audit",
            "/api/panel/firefox-audit-stun"].includes(path)) await wait(1500,session,requestSignal);
       session.throwIfAborted();
       requestSignal?.throwIfAborted();

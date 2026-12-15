@@ -226,7 +226,7 @@ export function ExitArea({ state, disabled, open }) {
         {state.canControl && (
           <div className="auto" id="auto-egress" aria-busy={state.busy === "preference"}>
             <Switch label="打开时自动检测" size="sm" theme="dark" color="#34865c"
-              key={state.probeError === "preference_failed" ? "reset" : "saved"}
+              key={state.preferenceReset}
               checked={state.local?.panel?.auto_egress === true}
               disabled={!state.local || Boolean(state.busy || state.opRunning || state.opSubmitting || state.confirmingStop)}
               onChange={state.setAutoEgress}/>

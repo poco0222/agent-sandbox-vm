@@ -1,4 +1,4 @@
-import { evidenceChannel, summaryReadiness, api, forgetToken, instances, mode, panelRequest, simulation, writeToken } from "./api.ts";
+import { hostDeploymentMessage, evidenceChannel, summaryReadiness, api, forgetToken, instances, mode, panelRequest, simulation, writeToken } from "./api.ts";
 
 const badgeText = {
   pass: "通过", fail: "未通过", unknown: "未知", not_run: "未检测",
@@ -508,15 +508,71 @@ export function showVMCommand(state) {
     !Object.values(checks).some(check=>check?.status === "fail");
 }
 
+export function hostDeploymentComplete(row) {
+  return !row.last || (!row.last.record_error && ["idle","complete"].includes(row.last.state));
+}
+
+export function hostNeedsDeployment(row) {
+  if (!row.resume || row.ready || row.last?.record_error) return false;
+  if (row.missing?.length) return !row.installHint?.includes("CLAUDE_BIN");
+  return !row.retired && (!row.saved || !hostDeploymentComplete(row) || !row.installHint);
+}
+
 export function canChangeHostHandler(row) {
   if (row.kind !== "managed" || row.default == null) return false;
-  if (row.default) return row.restore === true && (row.ready || row.checks.cli === false);
-  return row.ready;
+  if (row.default) return row.restore === true;
+  return row.ready && hostDeploymentComplete(row);
+}
+
+export function hostCheckState(checks, key) {
+  const value = checks[key];
+  if (key==="core_file" && value===null && checks.network===true) return "restricted";
+  return value===undefined ? "untested" : value===null ? "unknown" : value ? "pass" : "fail";
+}
+
+export function restrictedCoreItem(items) {
+  if (items.find(i=>i.title==="主机网络启动检查")?.state==="pass")
+    return items.find(i=>i.title==="内核文件" && i.state==="review");
+}
+
+export function hostGroupIssue(checks) {
+  return checks.find(i=>["fail","missing"].includes(i.state)) ||
+    checks.find(i=>["unknown","review","manual"].includes(i.state)) ||
+    checks.find(i=>i.state==="untested" && i.title!=="Chrome 实际启动参数");
 }
 
 export function hostCommandChecked(items) {
-  return items.some(i=>i.title==="命令环境隔离" && i.state==="pass") &&
+  return ["命令环境隔离", "主机网络启动检查", "Chrome WebRTC 策略"].every(title=>
+    items.some(i=>i.title===title && i.state==="pass")) &&
     !items.some(i=>i.state==="fail" || i.state==="missing");
+}
+
+// Only the current foreground sample can authorize showing or copying a launch command.
+export function hostLaunchIssue(row, sample) {
+  if (row.kind !== "managed" || !row.saved || !hostDeploymentComplete(row)) return "请先完成部署核验。";
+  if (row.retired) return "入口已移除，可在维护中离线恢复。";
+  if (!row.ready) return row.installHint || "专用入口未就绪，请核对安装与目录权限。";
+  if (typeof sample?.problem!=="string") return "尚未取得本机检查结果。";
+  if (sample.problem) return sample.problem;
+  if (!row.launcher?.trim()) return "未找到启动命令，请刷新并核对入口。";
+  const {checks, items} = sample;
+  if (!Number.isInteger(sample.revision) || !checks || !Array.isArray(items) ||
+      !["account","app","cli","entry","network","listener","group","mode","reject","tun","ipv6","webrtc"]
+        .every(key=>checks[key]===true) || Object.values(checks).includes(false) ||
+      !hostCommandChecked(items) || !["主机应用与命令","专用入口","专用资料与账号目录"]
+        .every(title=>items.some(i=>i.title===title && i.state==="pass")) ||
+      !items.some(i=>i.title==="Chrome 实际启动参数" && ["untested","pass"].includes(i.state)))
+    return "启动检查未通过或证据不完整，请核对下方环境状态。";
+  return "";
+}
+
+export function hostExitStatus(result, sample) {
+  if (!result) return sample ? "历史读数 · " + (sample.locationMismatch ? "地区查询 IP 不符" : sample.source) : "尚未检测";
+  if (result.location_mismatch) return "IPv4 匹配 · 地区查询 IP 不符";
+  if (result.ipv4State === "fail") return "IPv4 未通过";
+  if (result.ipv4State !== "pass") return "未核实 IPv4";
+  if (result.ipv6State !== "observed") return "IPv4 匹配 · IPv6 " + (result.ipv6State==="fail" ? "可达" : "无法确认");
+  return result.online ? "本次实测 · IPv4 匹配" : "出口未通过";
 }
 
 // A tab can revisit a completed deployment. Keep only public observations, never plans or credentials.
@@ -703,6 +759,7 @@ export function createPanel(env, probeOnOpen = true) {
   let busy = "";
   let localError = "";
   let probeError = "";
+  let preferenceReset = 0;
   let panelGeneration = null;
   let activeOperation = null;
   let externalLock = false;
@@ -756,7 +813,7 @@ export function createPanel(env, probeOnOpen = true) {
       inspection.stale = true;
     }
     snapshot = {inspection, inspect, cancelInspection, readiness, markPreviousSamples, probe, setAutoEgress, runFirefoxAudit, startVmOperation, dismissOperationError,
-      local, recordError, lastSample, firefoxAudit, busy, localError, probeError, opError,
+      local, recordError, lastSample, firefoxAudit, busy, localError, probeError, preferenceReset, opError,
       isolationWarning: Boolean(blocker), isolationReason: blocker ? labels[blocker][0] : "",
       activeOperation, externalLock, opSubmitting, confirmingStop, elapsed: currentOpElapsed(),
       writable: isServerWritable(), canControl: canControlVm(), opRunning: isOpRunning()};
@@ -1045,7 +1102,10 @@ export function createPanel(env, probeOnOpen = true) {
       }
     } catch (error) {
       const payload = error.payload;
-      if (error.status === 409 && payload?.error === "operation_in_progress") {
+      if (error.hostDeploying) {
+        probeError = error.message;
+        syncReadiness();
+      } else if (error.status === 409 && payload?.error === "operation_in_progress") {
         updateGeneration(payload.generation);
         if (payload?.operation?.state === "running" || payload?.external_lock) {
           activeOperation = payload.operation || null;
@@ -1227,8 +1287,8 @@ export function createPanel(env, probeOnOpen = true) {
         if (lastSample) lastSample.stale = true;
         invalidateReadiness();
         pendingRefreshAfterOp = pendingPreserveProbeError = true;
-      } else if (error.message === "busy") {
-        probeError = "busy";
+      } else if (error.hostDeploying || error.message === "busy") {
+        probeError = error.message;
       } else {
         if (inspection && !duringCheck) inspection.stale = true;
         lastSample = {
@@ -1304,8 +1364,8 @@ export function createPanel(env, probeOnOpen = true) {
         if (firefoxAudit) firefoxAudit.stale = true;
         if (lastSample) lastSample.stale = true;
         pendingRefreshAfterOp = pendingPreserveProbeError = true;
-      } else if (error.message === "busy") {
-        probeError = "busy";
+      } else if (error.hostDeploying || error.message === "busy") {
+        probeError = error.message;
       } else {
         firefoxAudit = {
           status: "error",
@@ -1383,7 +1443,7 @@ export function createPanel(env, probeOnOpen = true) {
         return stop("出口检查未通过，已跳过 Firefox。请核对出口明细。", "fail");
       }
       if (!job.exit || !exitMatches(job.exit, local) || job.exit.generation !== generation) {
-        return stop("出口未确认匹配，已跳过 Firefox。请核对出口明细。");
+        return stop(probeError === hostDeploymentMessage ? probeError : "出口未确认匹配，已跳过 Firefox。请核对出口明细。");
       }
       if (!ready()) return;
       // Revalidate the route and the server's original readiness stamp around Firefox.
@@ -1422,8 +1482,9 @@ export function createPanel(env, probeOnOpen = true) {
     try {
       const data = await request("/api/egress/auto/" + (enabled ? "on" : "off"), true);
       local.panel.auto_egress = data.auto_egress;
-    } catch {
-      probeError = "preference_failed";
+    } catch (error) {
+      preferenceReset++;
+      probeError = error.hostDeploying ? error.message : "preference_failed";
     } finally {
       busy = "";
       render();

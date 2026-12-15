@@ -3,13 +3,17 @@ import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { readFileSync } from "node:fs";
 import { parseLanding, parseLandingInput } from "./landing.ts";
-import { canDeploy, canRebind, deploymentRequest, ruleAddress, vmAction, hostAction } from "./request.ts";
+import { suggestVM, vmNameError, canDeploy, canRebind, deploymentRequest, ruleAddress, vmAction, hostAction, preferExisting, shouldMeasure } from "./request.ts";
 
 // Keep secrets and diagnostics out of the wallpaper captured by Liquid Glass.
 const html = readFileSync(new URL("../host/status-panel.html", import.meta.url), "utf8");
 assert.ok(html.includes('</div><div id="root" data-glass-skip="">'), "Exclude the app from glass backdrop sampling");
 assert.ok(html.includes('<meta property="csp-nonce" nonce="__PANEL_NONCE__">'), "UI SDK styles need the panel nonce");
 
+assert.equal(suggestVM([]),"sandbox");
+assert.equal(suggestVM(["sandbox","sandbox-2","sandbox-4"]),"sandbox-3");
+for (const name of ["","example","sandbox","test-","1abc","a--b","A","z".repeat(33)]) assert.ok(vmNameError(name,["sandbox"]));
+assert.equal(vmNameError("sandbox-2",["sandbox"]),"");
 const measured = {result:{egress_ip:"192.0.2.1", timezone:"Asia/Tokyo"}};
 assert.equal(canDeploy(measured), true);
 for (const result of [{}, {egress_ip:"192.0.2.1"}, {timezone:"UTC"}]) assert.equal(canDeploy({result}), false);
@@ -35,7 +39,7 @@ globalThis.document = {
     return {content: name.includes("panel-mode") ? mode : "nonce", remove() {}};
   }
 };
-const { createPanel, exitMatches, showVMCommand, hostCommandChecked, canChangeHostHandler, timezoneState, previousExit, rememberExit } = await import("./panel.js");
+const { createPanel, exitMatches, showVMCommand, hostCheckState, hostGroupIssue, restrictedCoreItem, hostCommandChecked, hostLaunchIssue, hostExitStatus, canChangeHostHandler, hostNeedsDeployment, timezoneState, previousExit, rememberExit } = await import("./panel.js");
 rememberExit("host/work", {...measured.result, meta:{city:"Tokyo",loc:"0,0"}, ticket:"private"}, "部署前实测");
 assert.equal(previousExit("vm/work"), undefined);
 assert.equal(previousExit("host/work").meta.city, "Tokyo");
@@ -48,6 +52,13 @@ rememberExit("host/work", measured.result, "上次实测");
 assert.equal(previousExit("host/work").locationMismatch, false);
 const launchable = {managed:true, deployed:true, state:"complete", readiness:"unverified"};
 assert.equal(canRebind({...launchable,readiness:"failed"}),true);
+for (const state of ["failed","action_required"]) {
+  assert.equal(canRebind({...launchable,state}),false);
+  const retry = {...launchable,state,rebind_error:"原 VM 已保留"};
+  assert.equal(canRebind(retry),true);
+  for (const change of [{state:"idle"},{state:"running"},{deployed:false},{record_error:true},{control_blocked:true}])
+    assert.equal(canRebind({...retry,...change}),false);
+}
 for (const change of [{state:"running"}, {deployed:false}, {control_blocked:true}, {record_error:true}])
   assert.equal(canRebind({...launchable,...change}),false);
 const readyHome = {local:{checks:{vm:{status:"pass"},claude_binary:{status:"pass"}}}, readiness:{item:launchable}};
@@ -60,12 +71,34 @@ for (const change of [{opRunning:true}, {isolationWarning:true}, {localError:"st
 const contract = {title:"命令环境隔离",state:"pass"};
 const staleDefault = {kind:"managed", ready:false, default:true, restore:true, checks:{cli:false}};
 assert.ok(canChangeHostHandler(staleDefault));
-for (const change of [{default:false}, {default:null}, {restore:false}, {kind:"ny"}, {checks:{}}])
+assert.ok(canChangeHostHandler({...staleDefault,checks:{}}));
+for (const change of [{default:false}, {default:null}, {restore:false}, {kind:"ny"}])
   assert.ok(!canChangeHostHandler({...staleDefault,...change}));
 assert.ok(canChangeHostHandler({...staleDefault,ready:true,default:false,checks:{cli:true}}));
-assert.ok(hostCommandChecked([contract]));
-assert.ok(!hostCommandChecked([{...contract, state:"manual"}]));
-assert.ok(!hostCommandChecked([contract, {title:"主机应用与命令",state:"fail"}]));
+const localChecks = [contract, {title:"主机网络启动检查", state:"pass"}, {title:"Chrome WebRTC 策略", state:"pass"}];
+const coreLimited = {network:true, core_file:null};
+assert.equal(hostCheckState(coreLimited, "core_file"), "restricted");
+assert.equal(hostCheckState({network:true}, "core_file"), "untested");
+assert.equal(hostCheckState({...coreLimited,network:false}, "core_file"), "unknown");
+assert.equal(hostCheckState({...coreLimited,core_file:false}, "core_file"), "fail");
+const core = {title:"内核文件",state:"review"};
+const dns = {title:"最终 DNS 解析路径",state:"review"};
+assert.equal(restrictedCoreItem([...localChecks,core,dns]), core);
+assert.equal(restrictedCoreItem([...localChecks,dns]), undefined);
+assert.equal(restrictedCoreItem([core,{title:"主机网络启动检查",state:"fail"}]), undefined);
+const info = {...core,state:"restricted"};
+assert.equal(hostGroupIssue([info]), undefined);
+assert.equal(hostGroupIssue([info,{state:"unknown"}]).state, "unknown");
+assert.equal(hostGroupIssue([info,{state:"unknown"},{state:"fail"}]).state, "fail");
+assert.ok(hostCommandChecked([...localChecks, {title:"最终 DNS 解析路径",state:"manual"},
+  {title:"Claude Code 进程联网",state:"untested"}, {title:"Chrome IPv6 实测",state:"untested"}]));
+assert.ok(hostCommandChecked([...localChecks, {title:"内核文件",state:"review"}, {title:"代理 DNS 禁用 IPv6",state:"unknown"}]));
+for (const check of localChecks) {
+  const rest = localChecks.filter(item=>item!==check);
+  assert.ok(!hostCommandChecked(rest));
+  assert.ok(!hostCommandChecked([...rest, {...check, state:"unknown"}]));
+}
+assert.ok(!hostCommandChecked([...localChecks, {title:"主机应用与命令",state:"fail"}]));
 const sampleZones = {expected:{timezone:"UTC"}, actual:{timezone:"UTC"}};
 const guestZone = (system_tz, status="pass") => ({checks:{guest_tz:{system_tz, status}}});
 assert.equal(timezoneState(sampleZones, guestZone("UTC")), "matched");
@@ -128,6 +161,7 @@ await second.getSnapshot().setAutoEgress(true);
 assert.equal(second.getSnapshot().local.panel.auto_egress, true);
 await second.getSnapshot().setAutoEgress(false);
 assert.equal(second.getSnapshot().probeError, "preference_failed");
+assert.equal(second.getSnapshot().preferenceReset, 1);
 assert.equal(second.getSnapshot().local.panel.auto_egress, true);
 second.dispose();
 
@@ -344,7 +378,7 @@ route.dispose();
   for (const checked_at of [undefined, "invalid", new Date(Date.now()-301000).toISOString()])
     assert.ok(!exitMatches({...matching,checked_at},{checks:local}));
   const hit = [], statuses = [];
-  let mismatch = false;
+  let mismatch = false, conflict;
   globalThis.fetch = async (path,{body})=>{
     if (path!=="/api/instances") assert.deepEqual(JSON.parse(body),{env});
     const checked_at = new Date().toISOString();
@@ -362,6 +396,7 @@ route.dispose();
     if (path==="/api/panel/operation") return Response.json({generation:epoch});
     if (path==="/api/panel/summary") return Response.json({...summary,...verification});
     hit.push(path);
+    if (path===conflict) return Response.json({error:"host_deployment_in_progress"},{status:409});
     if (path==="/api/ready") {
       stamp = checked_at;
       return Response.json({readiness:ready,checked_at});
@@ -398,6 +433,28 @@ route.dispose();
   await tab.refresh(); await settle();
   assert.equal(showVMCommand(view()),false,"older collectors cannot prove the CLI version");
   local.claude_binary={status:"pass"};
+  assert.equal((await run()).tone,"pass");
+  for (conflict of ["/api/ready","/api/panel/egress","/api/panel/firefox-audit-stun"]) {
+    const {lastSample, firefoxAudit}=view();
+    const blocked=await run();
+    assert.equal(blocked.tone,"unknown");
+    assert.match(blocked.note,/部署主机/);
+    assert.equal(hit.at(-1),conflict);
+    if (conflict!=="/api/panel/firefox-audit-stun") assert.equal(view().lastSample,lastSample);
+    assert.equal(view().firefoxAudit,firefoxAudit);
+  }
+  conflict="/api/panel/egress/auto/off";
+  await view().setAutoEgress(false);
+  assert.match(view().probeError,/部署主机/);
+  assert.equal(view().preferenceReset,1);
+  assert.equal(view().local.panel.auto_egress,true);
+  conflict="/api/panel/vm/stop";
+  tab.askStop();
+  await view().startVmOperation("vm_stop");
+  await settle();
+  assert.match(view().probeError,/部署主机/);
+  assert.ok(!view().opError && !view().opRunning);
+  conflict=undefined;
   const good = await run();
   assert.equal(good.tone,"pass",good.note);
   assert.deepEqual(hit,["/api/ready","/api/panel/egress","/api/panel/firefox-audit-stun"]);
@@ -554,6 +611,161 @@ await settle();
 assert.deepEqual(observed,[watched,watched]);
 assert.equal(invalid.length,2);
 unwatch();
+// A hidden host detail never polls. A wake-up overtaking a request discards its response.
+globalThis.document = Object.assign(new EventTarget(), {hidden:true,querySelector:document.querySelector});
+let replies=[], samples=[], dropped=0;
+globalThis.fetch=async(path,{body})=>{
+  assert.equal(path,"/api/local/checks");
+  assert.deepEqual(JSON.parse(body),{name:"work"});
+  return new Promise(resolve=>replies.push((problem="",revision=0,changed=false,network=true)=>
+    resolve(Response.json({problem,revision,changed,items:[],checks:{network}}))));
+};
+const {stop:stopHost,verificationSample}=restored.watchHost("work",(data,confirmed)=>samples.push([data?.revision,confirmed]),()=>dropped++);
+const wake=hidden=>{document.hidden=hidden;document.dispatchEvent(new Event("visibilitychange"));};
+mock.timers.tick(20000);
+assert.equal(replies.length,0);
+wake(false);
+window.dispatchEvent(new Event("focus"));
+assert.equal(replies.length,1);
+replies.shift()();
+await settle();
+assert.equal(replies.length,1);
+const peer=restored.evidenceChannel({name:"work"});
+const unrelated=restored.evidenceChannel({name:"elsewhere"});
+unrelated.postMessage(null);
+await settle();
+assert.equal(samples.at(-1)[0],0);
+peer.postMessage(null);
+await settle();
+assert.equal(samples.at(-1)[0],undefined);
+replies.shift()();
+await settle();
+assert.equal(samples.at(-1)[0],undefined);
+assert.equal(replies.length,1);
+const previousDrops=dropped;
+replies.shift()("unknown",1);
+await settle();
+assert.ok(dropped>previousDrops);
+assert.deepEqual(samples.at(-1),[1,false]);
+const firstProblemDrops=dropped;
+mock.timers.tick(2499);
+assert.equal(replies.length,0);
+mock.timers.tick(1);
+const realNow=Date.now;
+const later=Date.now()+3000;
+Date.now=()=>later;
+replies.shift()("unknown",1);
+await settle();
+Date.now=realNow;
+assert.deepEqual(samples.at(-1),[1,true]);
+assert.equal(dropped,firstProblemDrops,"a stable proxy error must not revoke offline restore a second time");
+mock.timers.tick(15000);
+replies.shift()("",2);
+await settle();
+assert.deepEqual(samples.at(-1),[2,true]);
+// A focus event must withdraw the old green state before a new sample arrives.
+window.dispatchEvent(new Event("focus"));
+assert.deepEqual(samples.at(-1),[undefined,false]);
+assert.equal(replies.length,1);
+replies.shift()("",2);
+await settle();
+assert.deepEqual(samples.at(-1),[2,true]);
+// A click may wait through wake + focus, but cannot reuse the sample from either earlier check.
+wake(true);
+assert.equal(verificationSample(),undefined);
+wake(false);
+window.dispatchEvent(new Event("focus"));
+let granted=0;
+const clicked=verificationSample().then(sample=>{ if (sample) granted++; return sample; });
+assert.equal(verificationSample(),undefined,"only one pending click");
+replies.shift()("",2);
+await settle();
+assert.equal(granted,0);
+replies.shift()("",2);
+assert.equal((await clicked).revision,2);
+assert.equal(granted,1);
+for (const next of [["",2,true],["",3],["",2,false,false],["failed",2]]) {
+  window.dispatchEvent(new Event("focus"));
+  const waiting=verificationSample();
+  assert.ok(waiting instanceof Promise);
+  replies.shift()(...next);
+  assert.equal(await waiting,undefined);
+  window.dispatchEvent(new Event("focus"));
+  replies.shift()("",2);
+  await settle();
+}
+window.dispatchEvent(new Event("focus"));
+const interruptedClick=verificationSample();
+wake(true);
+assert.equal(await interruptedClick,undefined);
+replies.shift()("",2);
+await settle();
+wake(false);
+replies.shift()("",2);
+await settle();
+window.dispatchEvent(new Event("focus"));
+const staleClick=verificationSample();
+peer.postMessage(null);
+await settle();
+assert.equal(await staleClick,undefined);
+replies.shift()("",2);
+await settle();
+replies.shift()("",2);
+await settle();
+wake(true);
+mock.timers.tick(30000);
+assert.equal(replies.length,0);
+wake(false);
+const unmounted=verificationSample();
+stopHost();
+assert.equal(await unmounted,undefined);
+replies.shift()("",3);
+await settle();
+assert.equal(samples.at(-1)[0],undefined);
+// A damaged entry can still restore its link. Invalidate its tickets without polling.
+const offlineEvents=[];
+const offlineWatch=restored.watchHost("work",()=>{},()=>offlineEvents.push("invalidate"),false);
+window.dispatchEvent(new Event("focus"));
+peer.postMessage(null);
+await settle();
+assert.deepEqual(offlineEvents,["invalidate","invalidate"]);
+assert.equal(replies.length,0);
+offlineWatch.stop();
+const Channels=globalThis.BroadcastChannel;
+globalThis.BroadcastChannel=undefined;
+const isolated=[];
+const isolatedWatch=restored.watchHost("work",s=>isolated.push(s?.revision),()=>{});
+replies.shift()("",4);
+await settle();
+isolatedWatch.afterFailure();
+assert.deepEqual(isolated,[4,undefined]);
+assert.equal(replies.length,1);
+replies.shift()("",5);
+await settle();
+assert.deepEqual(isolated,[4,undefined,5]);
+isolatedWatch.stop();
+globalThis.BroadcastChannel=Channels;
+let wakes=0;
+peer.onmessage=()=>wakes++;
+unrelated.onmessage=()=>assert.fail("unrelated environment woke");
+const subjectRead={kind:"host",name:"work",phase:"before"};
+globalThis.fetch=async()=>Response.json({error:"busy"},{status:409});
+await assert.rejects(restored.api("accept/read",subjectRead),/busy/);
+await assert.rejects(restored.api("accept/current",subjectRead),/busy/);
+globalThis.fetch=async()=>Response.json({error:"drift",changed:true},{status:409});
+await assert.rejects(restored.api("accept/read",{...subjectRead,kind:"vm"}),/drift/);
+await assert.rejects(restored.api("accept/read",subjectRead),/drift/);
+await settle();
+assert.equal(wakes,1);
+await assert.rejects(restored.api("accept/current",subjectRead),/drift/);
+globalThis.fetch=async()=>Response.json({changed:true});
+await restored.api("accept/read",subjectRead);
+globalThis.fetch=async()=>Response.json({});
+await restored.api("accept/read",subjectRead);
+await settle();
+assert.equal(wakes,3);
+peer.close();
+unrelated.close();
 delete globalThis.window;
 
 mock.timers.reset();
@@ -588,7 +800,15 @@ for (const side of ["host_maintenance","vm_maintenance"]) {
 for (const missing of ["ticket","summary","ports","mounts","requires_maintenance"])
   assert.throws(()=>vmAction({...vmPlan,[missing]:undefined}));
 const hostPlan = {ticket:"test", maintenance:false, action:"publish"};
+assert.equal(preferExisting({listeners:[],notice:""}),false);
+assert.equal(preferExisting({listeners:[{value:"local"}],notice:""}),true);
+assert.equal(preferExisting({listeners:[],notice:"使用自定义脚本"}),true);
+assert.equal(shouldMeasure(true,false),false);
+assert.equal(shouldMeasure(true,true),true);
+assert.equal(shouldMeasure(false,false),true);
 assert.equal(hostAction(hostPlan),"deploy");
+assert.equal(hostAction({...hostPlan,action:"reserve"}),"reserve");
+assert.throws(()=>hostAction({...hostPlan,action:"reserve",maintenance:true}));
 assert.equal(hostAction({...hostPlan,action:"listener",maintenance:true}),"maintenance");
 assert.equal(hostAction({...hostPlan,action:"install",package:"demo"}),"install");
 assert.equal(hostAction({action:"reload",maintenance:false}),"reload");
@@ -605,6 +825,11 @@ for (const [key,value] of Object.entries({
 })) fields.set(key,value);
 const request = await deploymentRequest(fields);
 assert.equal(request.subscription,"current");
+for (const create of [true,false]) {
+  fields.set("create",String(create));
+  assert.deepEqual(await deploymentRequest(fields),{...request,create});
+}
+fields.delete("create");
 for (const client of ["party","flclash"]) {
   fields.set("client",client);
   fields.set("controller-choice","fixture");
@@ -692,6 +917,12 @@ pair.set("first-tls","on");
 const manual = await deploymentRequest(pair);
 assert.deepEqual(manual.first_hop,{type:"socks5",server:"first-relay.example",port:1080,password:"first-demo",tls:true});
 assert.deepEqual(manual.landing,{type:"socks5",server:"relay.example",port:1080,password:"demo",tls:false});
+pair.set("protocol","vless");
+pair.set("pbk","demo");
+pair.set("vision","on");
+pair.delete("password");
+assert.deepEqual((await deploymentRequest(pair)).landing,{type:"vless",server:"relay.example",port:1080,tls:true,
+  "reality-opts":{"public-key":"demo","short-id":""},"client-fingerprint":"chrome",flow:"xtls-rprx-vision"});
 console.log("PASS · separate first and landing VPS credentials, links, file import and manual fields");
 fields.set("landing-link","bad");
 await assert.rejects(deploymentRequest(fields),/未能识别/);
@@ -713,3 +944,217 @@ console.log("PASS · authorization, instance isolation, stop confirmation, readi
 import {execFileSync} from "node:child_process";
 import {fileURLToPath} from "node:url";
 execFileSync(process.execPath,[fileURLToPath(new URL("./check-simulation.mjs",import.meta.url))],{stdio:"inherit"});
+const installedHost = {...staleDefault,ready:true,default:false,checks:{cli:true,app:true}};
+for (const last of [{state:'failed'},{state:'action_required'},{state:'running'},{state:'idle',record_error:true}]) {
+  assert.equal(canChangeHostHandler({...installedHost,last}),false);
+  assert.equal(canChangeHostHandler({...installedHost,last,ready:false,default:true}),true);
+}
+for (const state of ['idle','complete']) assert.ok(canChangeHostHandler({...installedHost,last:{state}}));
+
+const repairable = {...installedHost,ready:false,saved:true,resume:true,installHint:"离线修复",last:{state:"complete"}};
+assert.equal(hostNeedsDeployment(repairable),false);
+assert.equal(hostNeedsDeployment({...repairable,missing:["Claude Code"]}),true);
+assert.equal(hostNeedsDeployment({...repairable,last:{state:"failed"}}),true);
+assert.equal(hostNeedsDeployment({...repairable,retired:true,last:{state:"failed"}}),false);
+assert.equal(hostNeedsDeployment({...repairable,missing:["Chrome"],last:{record_error:true}}),false);
+assert.equal(hostNeedsDeployment({...repairable,saved:false}),true);
+
+const work = {...installedHost,saved:true,launcher:"/example/claude-work",last:{state:"complete"}};
+const proof = {revision:0,problem:"",items:[...localChecks, ...["主机应用与命令","专用入口","专用资料与账号目录"].map(title=>({title,state:"pass"})),
+  {title:"Chrome 实际启动参数",state:"untested"}],
+  checks:Object.fromEntries("account app cli entry network listener group mode reject tun ipv6 webrtc".split(" ").map(key=>[key,true]))};
+assert.equal(hostLaunchIssue(work,proof),"");
+assert.equal(hostLaunchIssue({...work,last:{state:"idle"}},{...proof,checks:{...proof.checks,core_file:null,dns_ipv6:null}}),"");
+for (const change of [{launcher:" "},{launcher:undefined},{saved:false},{ready:false},{kind:"ny"},{retired:true},
+  {last:{state:"failed"}},{last:{state:"action_required"}},{last:{state:"complete",record_error:true}}])
+  assert.ok(hostLaunchIssue({...work,...change},proof));
+for (const key of Object.keys(proof.checks)) for (const value of [false,null,undefined])
+  assert.ok(hostLaunchIssue(work,{...proof,checks:{...proof.checks,[key]:value}}),key);
+for (const item of proof.items) for (const state of ["unknown","fail",undefined])
+  assert.ok(hostLaunchIssue(work,{...proof,items:proof.items.flatMap(i=>i!==item?[i]:state?[{...i,state}]:[])}),item.title);
+for (const bad of [undefined,{},previousExit("host/work"),{...proof,revision:undefined},{...proof,problem:"drift"}])
+  assert.ok(hostLaunchIssue(work,bad));
+assert.equal(hostNeedsDeployment({...repairable,missing:["Claude Code"],installHint:"请核对 CLAUDE_BIN"}),false);
+assert.match(hostExitStatus(undefined,previousExit("host/work")),/历史/);
+assert.match(hostExitStatus({ipv4State:"fail"}),/IPv4 未通过/);
+assert.match(hostExitStatus({ipv4State:"pass",ipv6State:"unknown"}),/IPv6 无法确认/);
+assert.match(hostExitStatus({ipv4State:"pass",ipv6State:"fail"}),/IPv6 可达/);
+assert.match(hostExitStatus({ipv4State:"pass",location_mismatch:true}),/地区查询 IP 不符/);
+assert.match(hostExitStatus({ipv4State:"pass",ipv6State:"observed",online:true}),/本次实测/);
+
+// Verify NY read-only priority, coexistence switching, return-to-selection and isolation invariants.
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const localSource = readFileSync(new URL("./Local.tsx", import.meta.url), "utf8");
+assert.match(localSource,/readAt:latest.revision===revision && !error \? latest.readAt : ""/);
+assert.match(localSource,/const showing = .*&& !!readAt;/);
+assert.match(localSource,/showing && current && <Detail key=\{current.kind\+":"\+current.name\}/);
+const consoleCss = readFileSync(new URL("./Console.module.css", import.meta.url), "utf8");
+assert.ok(!localSource.includes("css.original"), "NY must render as a full host home instead of a collapsed details block");
+assert.ok(!/^\.original\b/m.test(consoleCss), "Remove legacy collapsed .original details styles");
+assert.ok(!html.includes("Console-module_original"), "Rebuilt panel must not keep legacy collapsed NY details styling");
+assert.ok(!localSource.includes("css.hostRow") && !localSource.includes("css.hostSwitcher") && !localSource.includes("css.hostPicker"), "Host multi-environment entry must use unified environment cards instead of list or pill switcher");
+assert.ok(!/^\.(?:hostSwitcher|switcherItem|hostPicker|hostPickerList|rowTag|hostCardFoot|hostCardFootNote|hostCardActiveDot)\b/m.test(consoleCss), "Remove obsolete host switcher, list and duplicate footnote styles");
+assert.ok(/^\.hostRow\b/m.test(consoleCss), "Shared .hostRow styles for other pages must remain intact");
+assert.ok(!html.includes("Console-module_hostSwitcher") && !html.includes("Console-module_hostPicker") && !html.includes("Console-module_hostCardFootNote"), "Rebuilt panel must not keep obsolete switcher, list or duplicate footnote styles");
+assert.ok(html.includes("Console-module_nyOverview") && html.includes("Console-module_hostDeck") && html.includes("Console-module_hostCard"), "Rebuilt panel must include NY home view and unified host card styles");
+assert.equal((localSource.match(/<HostCards\b/g) || []).length, 1, "Local must mount one unified HostCards selector");
+const stateMatch = localSource.match(/const state = \(h: Host\) =>[\s\S]*?;\n/);
+const scrollMatch = localSource.match(/export const shouldResetHostScroll = [^\n]+/);
+const helperMatch = localSource.match(/export function resolveHostView[\s\S]*?\n\}(?=\n)/);
+const cardHelperMatch = localSource.match(/export function describeHostCard\(h: Host\)[\s\S]*?\n\}(?=\n)/);
+assert.ok(stateMatch && scrollMatch && helperMatch && cardHelperMatch, "Host state, scroll reset, view and card helpers must exist in Local.tsx");
+const helperDir = mkdtempSync(join(tmpdir(), "asvm-local-check-"));
+const panelUrl = pathToFileURL(fileURLToPath(new URL("./panel.js", import.meta.url))).href;
+let resolveHostView, describeHostCard, shouldResetHostScroll;
+try {
+  const helperFile = join(helperDir, "hostHelpers.ts");
+  writeFileSync(helperFile, [
+    `import { hostDeploymentComplete, hostNeedsDeployment } from ${JSON.stringify(panelUrl)};`,
+    "type Host = any;",
+    stateMatch[0],
+    scrollMatch[0],
+    cardHelperMatch[0],
+    helperMatch[0],
+  ].join("\n\n") + "\n");
+  ({ resolveHostView, describeHostCard, shouldResetHostScroll } = await import(pathToFileURL(helperFile).href));
+} finally {
+  rmSync(helperDir, { recursive: true, force: true });
+}
+
+const nyReady = {kind:"ny", name:"ny", saved:true, ready:true, resume:false, default:false, online:null, checks:{}};
+const nyUnready = {...nyReady, ready:false};
+const nyUnsaved = {...nyReady, saved:false, ready:false};
+const workReady = {kind:"managed", name:"work", saved:true, ready:true, resume:true, default:false, online:null, checks:{}, last:{state:"complete"}};
+const workPending = {...workReady, name:"work-2", ready:false, last:{state:"failed"}};
+const view = (hosts, options = {}) => resolveHostView(hosts, {
+  selected:"", statusName:undefined, running:false, editing:false, adding:false, needsDeployment:hostNeedsDeployment, ...options
+});
+
+assert.equal(view(undefined).configuring, false);
+assert.equal(view([]).creating, true);
+assert.equal(view([]).configuring, true);
+
+const nyOnly = view([nyReady]);
+assert.equal(nyOnly.current, nyReady);
+assert.equal(nyOnly.creating, false);
+assert.equal(nyOnly.configuring, false);
+assert.deepEqual(nyOnly.ordered, [nyReady]);
+
+const nyAdding = view([nyReady], {adding:true});
+assert.equal(nyAdding.creating, true);
+assert.equal(nyAdding.configuring, true);
+assert.equal(nyAdding.current, nyReady);
+assert.equal(view([nyReady], {editing:true}).configuring, false);
+
+const coexist = view([nyReady, workReady]);
+assert.equal(coexist.current, workReady);
+assert.deepEqual(coexist.ordered, [workReady, nyReady]);
+assert.equal(coexist.configuring, false);
+
+const switchedToNy = view([nyReady, workReady], {selected:"ny"});
+assert.equal(switchedToNy.current, nyReady);
+assert.equal(switchedToNy.configuring, false);
+assert.equal(view([nyReady, workReady], {selected:"ny", adding:true}).current, nyReady);
+assert.equal(view([nyReady, workReady], {selected:"ny", editing:true}).configuring, false);
+assert.equal(view([nyReady, workReady], {selected:"missing"}).current, workReady);
+
+const resumePriority = view([nyReady, workReady, workPending], {statusName:"work-2"});
+assert.equal(resumePriority.current, workPending);
+assert.equal(view([nyReady, workReady, workPending], {statusName:"work-2", editing:true}).configuring, true);
+assert.equal(view([nyReady, workReady, workPending], {statusName:"work-2", editing:true}).creating, false);
+assert.equal(view([nyReady, workReady, workPending]).current, undefined);
+assert.deepEqual(view([nyReady, workReady, workPending]).ordered, [workReady, workPending, nyReady]);
+assert.equal(view([nyReady, workReady, workPending], {selected:"ny", statusName:"work-2"}).current, nyReady);
+
+for (const hosts of [[], [nyReady], [nyReady, workPending]]) {
+  assert.equal(view(hosts, {running:true, adding:true, editing:true, statusName:"work-2"}).configuring, false);
+}
+for (const ny of [nyReady, nyUnready, nyUnsaved]) {
+  assert.equal(canChangeHostHandler(ny), false);
+  assert.equal(hostNeedsDeployment(ny), false);
+  assert.ok(hostLaunchIssue(ny, proof));
+}
+assert.equal(shouldResetHostScroll(false, true), true);
+assert.equal(shouldResetHostScroll(true, true), false);
+assert.equal(shouldResetHostScroll(false, false), false);
+assert.equal(shouldResetHostScroll(true, false), false);
+
+const longName = "team-production-us-east-alpha-01";
+assert.equal(longName.length, 32);
+const nyCard = describeHostCard({...nyReady, launcher:"/secret/path/ny", port:42123, exit:{egress_ip:"198.51.100.7"}});
+assert.equal(nyCard.title, "原装 NY");
+assert.equal(nyCard.kindLabel, "原装环境");
+assert.equal(nyCard.readonly, true);
+assert.equal(nyCard.isDefault, false);
+assert.equal(nyCard.tone, "ready");
+assert.equal(nyCard.attention, false);
+assert.equal(nyCard.status, "已识别入口");
+assert.equal("footNote" in nyCard, false);
+assert.equal(describeHostCard(nyUnready).attention, true);
+assert.equal(describeHostCard(nyUnready).status, "入口待核对");
+assert.equal(describeHostCard(nyUnsaved).attention, true);
+assert.equal(describeHostCard(nyUnsaved).status, "配置待核对");
+
+const readyCard = describeHostCard({...workReady, name:longName, default:true, launcher:"/Users/secret/bin/claude", port:42888});
+assert.equal(readyCard.title, longName);
+assert.equal(readyCard.kindLabel, "受管环境");
+assert.equal(readyCard.readonly, false);
+assert.equal(readyCard.isDefault, true);
+assert.equal(readyCard.tone, "ready");
+assert.equal(readyCard.attention, false);
+assert.equal(readyCard.status, "上次部署完成");
+assert.equal(readyCard.actionLabel, "进入查看");
+assert.ok(!/支持启动|可启动/.test(readyCard.summary + " " + readyCard.actionLabel), "Ready card must not promise launch without live foreground proof");
+assert.match(describeHostCard({...workReady, external:true}).summary, /引用已有专用代理/);
+
+const pendingCard = describeHostCard(workPending);
+assert.equal(pendingCard.tone, "attention");
+assert.equal(pendingCard.attention, true);
+assert.equal(pendingCard.status, "部署未完成");
+assert.equal(pendingCard.actionLabel, "查看并继续");
+
+const blockedPending = describeHostCard({...workPending, resume:false});
+assert.equal(blockedPending.tone, "attention");
+assert.equal(blockedPending.actionLabel, "查看详情");
+assert.ok(!/继续/.test(blockedPending.summary + " " + blockedPending.actionLabel), "Non-resumable incomplete host must not promise resume");
+
+const blockedUnsaved = describeHostCard({...workReady, name:"draft-blocked", saved:false, ready:false, resume:false, last:{state:"idle"}});
+assert.equal(blockedUnsaved.status, "待继续");
+assert.equal(blockedUnsaved.actionLabel, "查看详情");
+assert.ok(!/继续/.test(blockedUnsaved.summary + " " + blockedUnsaved.actionLabel), "Non-resumable unsaved host must not promise resume");
+
+const blockedUnready = describeHostCard({...workReady, name:"check-only", ready:false, installHint:"请在维护中离线修复"});
+assert.equal(blockedUnready.status, "入口待核对");
+assert.equal(blockedUnready.actionLabel, "查看核对项");
+assert.ok(!/继续/.test(blockedUnready.summary + " " + blockedUnready.actionLabel), "Non-resumable unready host must not promise resume");
+
+const recordErrCard = describeHostCard({...workReady, name:"broken", ready:false, last:{state:"idle", record_error:true}});
+assert.equal(recordErrCard.tone, "error");
+assert.equal(recordErrCard.attention, true);
+assert.equal(recordErrCard.status, "部署记录异常");
+assert.ok(!/继续/.test(recordErrCard.summary + " " + recordErrCard.actionLabel));
+
+const retiredCard = describeHostCard({...workReady, name:"old", ready:false, retired:true, last:{state:"idle"}});
+assert.equal(retiredCard.tone, "retired");
+assert.equal(retiredCard.attention, false);
+assert.equal(retiredCard.status, "入口已移除");
+assert.ok(!/可恢复|离线恢复/.test(retiredCard.summary + " " + retiredCard.actionLabel), "Retired card must not guarantee recovery");
+
+const unsavedCard = describeHostCard({...workReady, name:"draft", saved:false, ready:false, last:{state:"idle"}});
+assert.equal(unsavedCard.tone, "attention");
+assert.equal(unsavedCard.attention, true);
+assert.equal(unsavedCard.status, "待继续");
+assert.equal(unsavedCard.actionLabel, "查看并继续");
+
+for (const card of [nyCard, readyCard, pendingCard, blockedPending, blockedUnsaved, blockedUnready, recordErrCard, retiredCard, unsavedCard]) {
+  const joined = [card.title, card.kindLabel, card.status, card.summary, card.actionLabel].join(" ");
+  assert.ok(!/\/secret\/|\/Users\/|42123|42888|198\.51\.100|在线|已联网|纽约|东京|支持启动/.test(joined), "Card copy must never leak paths/ports/IPs, promise launch, or fabricate online/geo state");
+}
+
+rememberExit("host/ny", {egress_ip:"198.51.100.7", timezone:"America/New_York", meta:{country:"US", city:"New York"}}, "上次实测");
+assert.equal(previousExit("host/ny").egress_ip, "198.51.100.7");
+assert.equal(previousExit("host/work").egress_ip, "192.0.2.1");
+console.log("PASS · host launch proof, focus invalidation, incomplete installs, historical IP, NY home view, unified host cards and isolation");

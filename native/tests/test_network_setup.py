@@ -66,7 +66,7 @@ class NetworkSetupTest(unittest.TestCase):
         (self.root / 'profiles').mkdir()
         self.write('profiles.yaml', REGISTRY)
         self.write('profiles/first.yaml', SUBSCRIPTION)
-        self.write('profiles/shared.yaml', OVERLAY)
+        self.write('profiles/shared.yaml', OVERLAY.split('listeners:')[0] + 'listeners: []\n')
         self.write('config.yaml', 'mixed-port: 28602\nmode: rule\n')
         self.mihomo.write_text('''#!/usr/bin/ruby
 require 'yaml'
@@ -100,6 +100,7 @@ abort unless config['dns']['nameserver'] == ['https://example.invalid/dns-query'
         return {str(path.relative_to(self.root)): path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
 
     def private_merge(self):
+        self.write('profiles/shared.yaml', OVERLAY)
         self.write('profiles.yaml', REGISTRY.replace('option: {merge: shared}', 'option: {}'))
 
     def test_shared_merge_backup_and_idempotency(self):
@@ -169,16 +170,21 @@ abort unless config['dns']['nameserver'] == ['https://example.invalid/dns-query'
                 self.apply(plan)
         self.assertEqual(target.read_text(), OVERLAY + '# latest edit\n')
 
-    def test_new_private_overlay_preserves_global_merge(self):
+    def test_inherited_listeners_are_not_frozen_into_a_private_overlay(self):
+        self.write('profiles/shared.yaml', OVERLAY)
+        with self.assertRaisesRegex(network.SetupError, '共享扩展'):
+            self.preview()
+        self.write('profiles/shared.yaml', OVERLAY.replace('proxy: DIRECT', 'proxy: 选择组'))
+        self.assertFalse(self.preview(port=28601).changed)
         self.write('profiles.yaml', REGISTRY.replace('merge: shared', 'merge: Merge').replace('uid: shared', 'uid: Merge'))
         original = (self.root / 'profiles/shared.yaml').read_bytes()
-        plan = self.preview()
-        self.assertIn('继承', plan.summary)
-        self.apply(plan)
+        with self.assertRaisesRegex(network.SetupError, '原来源手动添加'):
+            self.preview()
         self.assertEqual((self.root / 'profiles/shared.yaml').read_bytes(), original)
-        self.assertFalse(self.preview().changed)
+        self.assertFalse(self.backup.exists())
 
     def test_group_missing_port_conflict_and_invalid_syntax_never_write(self):
+        self.private_merge()
         original = self.capture()
         with self.assertRaisesRegex(network.SetupError, '指定代理组'):
             self.preview(group='missing')

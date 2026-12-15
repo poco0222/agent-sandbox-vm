@@ -53,10 +53,21 @@ class Host:
         if info.st_mode & 0o077 or info.st_size > 512:
             raise ValueError
         data = json.loads(self.owner.read_bytes())
-        if (data.get('name') != self.name or type(data['port']) is not int or not 41000 <= data['port'] < 49000
+        if 'external' in data:
+            if (not re.fullmatch('[a-f0-9]{64}', data['external']) or 'manual' in data
+                    or not isinstance(data.get('egress'), str)):
+                raise ValueError
+            rt.proxy_settings(str(data['port']), data['egress'])
+            valid = 1024 <= data['port'] <= 65535
+        else:
+            valid = 41000 <= data['port'] < 49000
+        if (data.get('name') != self.name or type(data['port']) is not int or not valid
                 or not re.fullmatch('[a-f0-9]{64}', data['choice'])):
             raise ValueError
         return data
+
+    def external(self):
+        return (self.ownership() or {}).get('external') if self.kind == 'managed' else None
 
     def registered(self):
         if not install.inspect_app(self.app, Path.home().resolve(), self.bundle):
@@ -80,13 +91,15 @@ class Host:
             parts.append(path.read_bytes())
         settings = json.loads(parts[0])
         if (sha256(b''.join(parts)).hexdigest() != release.name or settings.get('name') != self.name
-                or settings.get('launcher') != str(self.launcher) or settings.get('config') != str(self.config)):
+                or settings.get('launcher') != str(self.launcher) or settings.get('config') != str(self.config)
+                or settings.get('external') != self.external()):
             raise ValueError
         for tool in ('open', 'osascript'):
             helper = release / 'terminal-tools' / tool
             if (not rt.own_path(helper, False) or not os.access(helper, os.X_OK) or
                     helper.read_bytes() != install.helper_script(release, tool)):
                 raise ValueError
+        return parts
 
     def inspect(self):
         home = Path.home().resolve()
@@ -106,7 +119,8 @@ class Host:
                 raise rt.SetupError('独立目录已被占用，无法安全认领')
             if owned and rt.file_stat(self.config):
                 data = self.data()
-                if data[3] != owned['port'] or choice_digest(data[5]) != owned['choice']:
+                if (data[3] != owned['port'] or choice_digest(data[5]) != owned['choice']
+                        or 'external' in owned and str(data[4]) != owned['egress']):
                     raise ValueError
             if rt.own_path(self.entry, False):
                 self.verify_release()
@@ -114,7 +128,7 @@ class Host:
                 raise ValueError
             exists = install.inspect_app(app, home, self.bundle)
             if exists and (app / 'Contents/MacOS/launch').read_bytes() != install.app_script(self.entry):
-                raise ValueError
+                raise install.AppMismatch()
         else:
             if not rt.own_path(self.launcher, False) or not rt.own_path(self.entry, False):
                 return False
@@ -188,7 +202,7 @@ def publish(host, tools, port, expected, group):
     for directory in (profile, account):
         install.private_dir(directory, home).mkdir(mode=0o700, parents=True, exist_ok=True)
     rt.webrtc(profile, seed=True)
-    install.publish_entry(home, host.entry, host.state, host.config, tools, name=host.name)
+    install.publish_entry(home, host.entry, host.state, host.config, tools, name=host.name, external=host.external())
     install.write_file(host.launcher, install.launcher_script(host.entry), 0o700)
 
 
@@ -219,9 +233,16 @@ def install_handler(host, tools):
                            check=True, capture_output=True, timeout=25)
             install.write_file(receipt, handler_digest(staged), 0o600)
             staged.rename(app)
-    if not rt.own_path(receipt, False) or receipt.read_bytes() != handler_digest(app):
-        raise ValueError
+    verify_handler(host)
     subprocess.run([tools['lsregister'], '-f', str(app)], check=True, capture_output=True, timeout=15)
+
+
+def verify_handler(host):
+    receipt = host.state / 'handler.sha256'
+    info = rt.own_path(receipt, False)
+    if (not info or info.st_mode & 0o077 or not rt.own_path(host.handler, True)
+            or receipt.read_bytes() != handler_digest(host.handler)):
+        raise ValueError
 
 
 def handler_digest(path):

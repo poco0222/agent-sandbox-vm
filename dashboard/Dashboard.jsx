@@ -1,6 +1,7 @@
 import {GlassButton} from "./liquid-glass/glass-button";
 import React, {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -214,7 +215,7 @@ function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
     </section>
   );
 }
-function Lifecycle({ state, closeConfirm }) {
+function Lifecycle({ state, closeConfirm, blocked }) {
   const {
     activeOperation,
     opRunning,
@@ -276,7 +277,7 @@ function Lifecycle({ state, closeConfirm }) {
           </GlassDialogDescription>
           <GlassDialogFooter>
             <GlassDialogClose id="cancel-stop">取消</GlassDialogClose>
-            <GlassButton id="confirm-stop" material="tinted" size="lg" className="confirm-stop" pull={false}
+            <GlassButton id="confirm-stop" disabled={blocked} material="tinted" size="lg" className="confirm-stop" pull={false}
               onClick={() => state.startVmOperation("vm_stop")}>确认停止</GlassButton>
           </GlassDialogFooter>
         </GlassDialogContent>
@@ -284,8 +285,8 @@ function Lifecycle({ state, closeConfirm }) {
     </>
   );
 }
-/** @param {{env?:string, item?:import("./api").Instance, change?:React.ReactNode, refreshInstances?:()=>void}} props */
-export default function Dashboard({env = "", item, change, refreshInstances}) {
+/** @param {{env?:string, item?:import("./api").Instance, blocked?:boolean, onBusy?:(busy:boolean)=>void, refreshInstances?:()=>void}} props */
+export default function Dashboard({env = "", item, blocked, onBusy, refreshInstances}) {
   const home = Boolean(env);
   const [launching, setLaunching] = useState(false);
   const [panel] = useState(() => createPanel(env, !home));
@@ -325,6 +326,10 @@ export default function Dashboard({env = "", item, change, refreshInstances}) {
   const busy = Boolean(
     launching || state.inspection?.running || state.busy || state.opRunning || state.opSubmitting || confirmingStop,
   );
+  useLayoutEffect(()=>{
+    onBusy?.(busy);
+    return ()=>onBusy?.(false);
+  }, [busy,onBusy]);
   const disabled = busy || Boolean(localError) || c.vm?.status !== "pass";
   const issues = local
     ? allCheckIds.filter((id) => isIssueStatus(c[id]?.status || "unknown"))
@@ -426,7 +431,7 @@ export default function Dashboard({env = "", item, change, refreshInstances}) {
                 ref={power}
                 id="vm-action"
                 className={stopped ? "primary" : "power"}
-                disabled={busy && !confirmingStop}
+                disabled={blocked || (busy && !confirmingStop)}
                 title={stopped ? "随 VM 一并启动反向隧道" : undefined}
                 onClick={() =>
                   stopped ? state.startVmOperation("vm_start") : askStop()
@@ -458,7 +463,7 @@ export default function Dashboard({env = "", item, change, refreshInstances}) {
             </span>
           </div>
         )}
-        <Lifecycle state={state} closeConfirm={closeConfirm} />
+        <Lifecycle state={state} closeConfirm={closeConfirm} blocked={blocked} />
         {!home && issue && !localError && (!stopped || c[issue]?.status === "fail") && (
           <div className="incident">
             <Icon name="alert" />
@@ -491,8 +496,8 @@ export default function Dashboard({env = "", item, change, refreshInstances}) {
             close={close}
           />
         )}
-        {home ? <VMHome env={env} initial={item} state={state} refresh={refresh} busy={busy}
-          setLaunching={setLaunching} change={change} refreshInstances={refreshInstances}/> :
+        {home ? <VMHome env={env} initial={item} state={state} refresh={refresh} busy={busy || blocked}
+          setLaunching={setLaunching} refreshInstances={refreshInstances}/> :
         <Checks
           report={report}
           state={state}

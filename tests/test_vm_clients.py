@@ -125,6 +125,15 @@ class ClientTests(ConsoleTestCase):
         return dict(env="demo", client=key, node=response["nodes"][0]["value"], mounts=[],
                     landing=dict(type="http", server=IP, port=443, username="fixture", password=self.key))
 
+    def test_create_proof_cannot_be_reused_for_another_intent_or_name(self):
+        req = dict(self.authorize("party"), create=True)
+        seen = self.post("measure", req)
+        seen.pop("meta")
+        self.post("prepare", dict(req, env="elsewhere", seen_exit=seen), expected=409)
+        self.post("prepare", dict(req, create=False, seen_exit=seen), expected=409)
+        del req["create"]
+        self.post("prepare", dict(req, seen_exit=seen), expected=409)
+
     def test_both_clients_measure_preview_run_and_recheck(self):
         self.assertEqual({c["value"] for c in self.post("clients")["clients"]}, set(self.apps))
         for key in self.apps:
@@ -284,6 +293,44 @@ class ClientTests(ConsoleTestCase):
             proc.wait.return_value = 1
             proc.stdout = [header, listen, accepted]
             with self.assertRaisesRegex(panel.ClientError, "归属"):
+                self.ownership(core, 9090, 50101)
+
+    def test_nettop_requires_empty_success_and_server_side_socket_in_same_sample(self):
+        core = self.apps["party"]
+        header = b",state,\nCore X.42,,\n"
+        listen = b"tcp4 127.0.0.1:9090<->*:*,Listen,\n"
+        accepted = b"tcp4 127.0.0.1:9090<->127.0.0.1:50101,Established,\n"
+        reverse = b"tcp4 127.0.0.1:50101<->127.0.0.1:9090,Established,\n"
+        table = header + listen + accepted
+        with patch.object(panel, "_executable", return_value=core[1]) as executable, \
+                patch.object(subprocess, "Popen") as popen, patch.object(subprocess, "check_output") as sample:
+            proc = popen.return_value.__enter__.return_value
+            for code, rows in ((1, []), (0, ["\n"]), (0, ["broken"])):
+                proc.wait.return_value, proc.stdout = code, rows
+                with self.assertRaises(panel.ClientError):
+                    self.ownership(core, 9090, 50101)
+            sample.assert_not_called()
+            proc.wait.return_value, proc.stdout = 0, []
+            sample.return_value = header + listen
+            self.ownership(core, 9090)
+            self.assertEqual(sample.call_args.args[0][0], "/usr/bin/nettop")
+            self.assertEqual(sample.call_args.kwargs["timeout"], 3)
+            sample.return_value = table + b"client.71,,\n" + reverse
+            self.ownership(core, 9090, 50101)
+            for bad in (b"", table[:-1], table + accepted, table + listen, table + b"bad\n",
+                        table + listen.replace(b"127.0.0.1", b"*"), table + b"tcp6 ::1.9090<->*.*,Listen,\n",
+                        header + listen + reverse, header + listen + b"other.77,,\n" + accepted,
+                        header + accepted, table.replace(b"50101", b"50102"), table.replace(b"42", b"0")):
+                sample.return_value = bad
+                with self.assertRaises(panel.ClientError):
+                    self.ownership(core, 9090, 50101)
+            sample.side_effect = subprocess.TimeoutExpired("nettop", 3)
+            with self.assertRaises(panel.ClientError):
+                self.ownership(core, 9090)
+            sample.side_effect = None
+            sample.return_value = table
+            executable.return_value = Path("/tmp/changed")
+            with self.assertRaises(panel.ClientError):
                 self.ownership(core, 9090, 50101)
 
     def test_app_and_listener_ownership(self):

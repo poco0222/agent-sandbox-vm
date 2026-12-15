@@ -104,6 +104,41 @@ def resolve(node, first=None):
     return pinned
 
 
+def manual_guidance(original, measured):
+    # Only pinned DNS results and fixed protocol literals may leave the private route.
+    hints = []
+    for key, label in (("first_hop", "首跳"), ("landing", "落地")):
+        if key not in original:
+            hints.append("首跳沿用所选订阅节点的全部参数，只修改名称。")
+            continue
+        source, node = original[key], measured[key]
+        parts = ["server 填原 IPv4" if source["server"] == node["server"]
+                 else "server: " + public(node["server"])]
+        for option in ("tls", "udp"):
+            if type(node.get(option)) is bool:
+                parts.append(option + (": true" if node[option] else ": false"))
+        for option in ("sni", "servername"):
+            if option in node:
+                parts.append(option + (" 填原值" if source.get(option) else " 填原域名（小写）"))
+        for option, value in (("alterId", 0), ("cipher", "auto"), ("client-fingerprint", "chrome"),
+                              ("flow", "xtls-rprx-vision"), ("network", "ws"), ("network", "grpc")):
+            if type(node.get(option)) is type(value) and node[option] == value:
+                parts.append(f"{option}: {value}")
+        reality = node.get("reality-opts")
+        if isinstance(reality, dict):
+            parts.append("reality-opts 中 public-key 填原公钥")
+            if "short-id" in reality:
+                parts.append('short-id: ""' if reality["short-id"] == "" else "short-id 填原值")
+        if "ws-opts" in node:
+            parts.append("ws-opts 保留 path（默认 /）及原有 headers.Host")
+        if "grpc-opts" in node:
+            parts.append('grpc-opts 保留 grpc-service-name（默认 ""）')
+        if "alpn" in node:
+            parts.append("alpn 按原顺序填列表")
+        hints.append(label + " · " + "，".join(parts))
+    return hints
+
+
 def location(report):
     meta = {}
     country = report.get("country")
