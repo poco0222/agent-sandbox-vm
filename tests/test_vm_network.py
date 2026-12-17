@@ -212,6 +212,104 @@ class VMNetworkTest(unittest.TestCase):
                                     landing=dict(type='hysteria2',server='1.1.1.1',port=443,password='demo')))
             fetch.assert_not_called()
 
+    def test_host_script_static_proof_and_replay(self):
+        self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
+        self.write('profiles.yaml', 'current: fixture\nitems:\n- {uid: fixture, type: remote, file: fixture.yaml}\n'
+                   '- {uid: Script, type: script, file: custom.js}\n')
+        protected = network.runtime.required_rules()
+        pin = f'IP-CIDR,{LANDING_IP}/32,{NODE},no-resolve'
+        base = dict(SUBSCRIPTION, proxies=SUBSCRIPTION['proxies'][:1],
+                    rules=['DOMAIN,example.org,DIRECT', *protected, pin, 'MATCH,DIRECT'])
+        self.fixture(**base)
+        sites = ['GEOSITE,' + s + ',Global Choice' for s in ('google', 'google-gemini', 'youtube')]
+        effective = dict(base, rules=sites + ['DOMAIN,example.org,Global Choice', *protected, pin, 'MATCH,DIRECT'])
+        self.write('clash-verge.yaml', effective)
+        source = r'''function main(config) {
+          const target = "Global Choice";
+          if (!config["proxy-groups"]?.some(group => group.name === target) || !Array.isArray(config.rules)) {
+            return config;
+          }
+          const googleKeywords = /^(abc|xyz)$/i;
+          const googleDomain = /(?:^|\.)(?:abc[a-z0-9-]*|xyz[0-3])\.|(?:^|\.)(?:example\.org|example\.net)$/i;
+          const otherGoogleDomains = new Set(`
+            example.edu example.test
+          `.trim().split(/\s+/));
+          const siteRules = ["google", "google-gemini", "youtube"].map(site => `GEOSITE,${site},${target}`);
+          const rules = config.rules.map(rule => {
+            const parts = rule.split(",");
+            const [type, value, policy] = parts.map(part => part.trim());
+            const googleRule = policy === "Other" ||
+              (type === "DOMAIN-KEYWORD" && googleKeywords.test(value)) ||
+              ((type === "DOMAIN" || type === "DOMAIN-SUFFIX") &&
+                (googleDomain.test(value) || otherGoogleDomains.has(value.toLowerCase()))) ||
+              (type === "IP-CIDR" && ["192.0.0.0/16", "198.51.0.0/16"].includes(value));
+            if (googleRule && policy !== target) { parts[2] = target; return parts.join(","); }
+            return rule;
+          });
+          config.rules = siteRules.concat(rules.filter(rule => !siteRules.includes(rule)));
+          return config;
+        }'''
+        path = self.write('profiles/custom.js', source)
+        request = dict(self.request, source_digest=network.node_digest(base['proxies'][0]))
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+        def validate(root, stage, providers, core):
+            candidate = network.helper('parse', (stage / 'candidate.yaml').read_bytes())
+            self.assertEqual(candidate['rules'][:3], sites)
+            self.assertTrue(network.runtime.protected_rules(candidate['rules']))
+            self.assertIn('DOMAIN,example.org,Global Choice', candidate['rules'])
+        self.start_patch(patch.object(network.clash, 'offline_validate', side_effect=validate))
+        plan = network._plan(request, host_port=41788)[0]
+        self.assertFalse(hosts.access(self.home)[0])
+        self.assertTrue(plan.changed)
+        with self.assertRaises(hosts.Problem):
+            hosts.group_options()
+        with self.assertRaisesRegex(ActionRequired, '自定义覆写脚本'):
+            network._plan(self.request)
+        for bad in (source.replace('const target', 'if(config.listeners) config.proxies=[]; const target'),
+                    source.replace('example.edu', '${config.listeners=[]}'),
+                    source.replace('example.edu', 'claude.ai'), source.replace('"Other"', '"REJECT"'),
+                    source.replace('return rule;', 'return rule;\n// x\u2028config.listeners = [];'),
+                    source.replace('!siteRules.includes(rule)', 'false')):
+            path.write_text(bad)
+            self.assertTrue(hosts.access(self.home)[0])
+            with self.assertRaises(ActionRequired):
+                network._plan(request, host_port=41788)
+        path.write_text(source.replace('"Other"', f'"{NODE}"'))
+        self.assertFalse(hosts.route_options(self.root)['compatible'])
+        with self.assertRaises(network.clash.SetupError):
+            network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
+        path.write_text(source)
+        self.write('clash-verge.yaml', dict(effective, proxies=[]))
+        self.assertTrue(hosts.access(self.home)[0])
+        with self.assertRaises(network.clash.SetupError):
+            network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
+        self.write('clash-verge.yaml', effective)
+        network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
+        self.assertFalse(network._plan(request, host_port=41788)[0].changed)
+
+    def test_host_script_literal_prefixes_and_profile_scope(self):
+        self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
+        self.write('profiles.yaml', 'current: fixture\nitems:\n'
+                   '- {uid: fixture, type: remote, file: fixture.yaml, option: {script: local}}\n'
+                   '- {uid: Script, type: script, file: global.js}\n'
+                   '- {uid: local, type: script, file: local.js}\n')
+        global_script = self.write('profiles/global.js', 'function main(config) { return config; }')
+        self.fixture(proxies=SUBSCRIPTION['proxies'][:1])
+        site = 'GEOSITE,google,Global Choice'
+        effective = dict(SUBSCRIPTION, proxies=SUBSCRIPTION['proxies'][:1], rules=[site, 'MATCH,Global Choice'])
+        self.write('clash-verge.yaml', effective)
+        request = dict(self.request, source_digest=network.node_digest(SUBSCRIPTION['proxies'][0]))
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        for expression in (f'config.rules.unshift("{site}")', f'config.rules = ["{site}", ...config.rules]',
+                           f'config.rules = ["{site}"].concat(config.rules)'):
+            self.write('profiles/local.js', 'function main(config) { ' + expression + '; return config; }')
+            self.assertFalse(hosts.access(self.home)[0])
+            self.assertTrue(network._plan(request, host_port=41788)[0].changed)
+        global_script.write_text('function main(config){ if (config.listeners) config.proxies=[]; return config; }')
+        self.assertTrue(hosts.access(self.home)[0])
+        with self.assertRaises(ActionRequired):
+            network._plan(request, host_port=41788)
+
     def test_host_route_is_private_pinned_idempotent_and_protected(self):
         self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})
         self.fixture(proxies=SUBSCRIPTION['proxies'][:1])

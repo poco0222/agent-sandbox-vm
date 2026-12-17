@@ -167,9 +167,92 @@ class LocalTests(HostCase):
         self.assertEqual(verify.call_args.kwargs['route']['proxies']['dialer-proxy'], verify.call_args.args[5]['name'])
         self.assertNotIn('fixture', json.dumps(self.post('local/status')))
 
+    def compatible_script_request(self, *, reserved, rewrite=False):
+        from vmsetup import network
+        script = 'function main(c) {return c}'
+        if rewrite:
+            site = 'GEOSITE,google,示例出口'
+            script = 'function main(config) { config.rules.unshift("' + site + '"); return config; }'
+            self.network['rules'].insert(0, site)
+            self.effective()
+        self.mac.write(self.mac.subscription.with_name('custom.js'), script)
+        self.mac.write(self.mac.registry, self.mac.registry.read_text() +
+                       '- {uid: Script, type: script, file: custom.js}\n')
+        node = self.network['proxies'][0]
+        body = dict(env='work', landing=dict(server='192.0.2.10', port=443, type='socks5'),
+                    resume=False, subscription=network.catalog()[0]['id'], node=node['name'], mounts=[])
+        self.mock(patch.object(web.egress, 'measure', side_effect=lambda req: dict(
+            req, source_digest=network.node_digest(node), egress_ip='203.0.113.8', timezone='Europe/Paris')))
+        self.mock(patch.object(network.clash, 'offline_validate'))
+        self.assertFalse(self.post('local/access')['notice'])
+        if not reserved:
+            return body
+        with patch.object(hosts, 'route_options', side_effect=lambda root: network.helper('host-options', b'', root)):
+            old = self.post('local/prepare', body)
+            self.assertEqual(old['action'], 'reserve')
+            self.assertTrue(self.run_stage(old)['reload_required'])
+        return dict(body, resume=True)
+
+    def test_legacy_reservation_refuses_changed_profile_before_write(self):
+        body = self.compatible_script_request(reserved=True)
+        plan = self.post('local/prepare', body)
+        self.assertEqual(plan['action'], 'listener')
+        self.mac.write(self.mac.subscription.with_name('user-edit.yaml'), 'rules: []')
+        before = snapshot(self.mac.effective.parent)
+        self.assertEqual(self.run_stage(plan)['state'], 'action_required')
+        self.assertEqual(self.post('local/prepare', body)['action'], 'reload')
+        self.assertEqual(snapshot(self.mac.effective.parent), before)
+
+    def test_compatible_script_resumes_only_untouched_legacy_reservation(self):
+        from vmsetup import network
+        body = self.compatible_script_request(reserved=True, rewrite=True)
+        host = hosts.envs.managed(self.mac.home, 'work')
+        original = host.owner.read_bytes()
+        with patch.object(hosts, 'available', return_value=False):
+            self.assertEqual(self.post('local/prepare', body)['action'], 'reload')
+        self.post('local/prepare', dict(body, landing=dict(body['landing'], port=444)), expected=422)
+        plan = self.post('local/prepare', body)
+        self.assertEqual(plan['action'], 'listener')
+        self.assertEqual(plan['port'], host.ownership()['port'])
+        self.assertTrue(plan['maintenance'])
+        self.assertTrue(self.run_stage(plan)['reload_required'])
+        before = snapshot(self.mac.effective.parent)
+        pending = self.post('local/prepare', body)
+        self.assertEqual(pending['action'], 'reload')
+        self.assertFalse({'manual', 'needs', 'differences', 'ticket'} & pending.keys())
+        self.assertEqual(snapshot(self.mac.effective.parent), before)
+        self.assertEqual(host.owner.read_bytes(), original)
+        candidate = hosts.route_options(self.mac.effective.parent)['candidate']
+        self.assertEqual(candidate['rules'][0], 'GEOSITE,google,示例出口')
+        self.network['listeners'].append(dict(candidate['listeners'][0], proxy='DIRECT'))
+        self.effective()
+        self.assertIn('监听', self.post('local/prepare', body)['needs'])
+        self.network.update(candidate)
+        self.effective()
+        ready = self.post('local/prepare', body)
+        self.assertEqual(ready['action'], 'publish')
+        with patch.object(network, 'verify_connection') as verify:
+            self.assertEqual(self.run_stage(ready)['state'], 'complete')
+            verify.assert_called_once()
+        self.assertEqual(host.owner.read_bytes(), original)
+
+    def test_script_auto_write_requires_reload_and_does_not_rewrite(self):
+        from vmsetup import network
+        body = self.compatible_script_request(reserved=False)
+        plan = self.post('local/prepare', body)
+        self.assertEqual(plan['action'], 'listener')
+        self.assertTrue(self.run_stage(plan)['reload_required'])
+        body['resume'] = True
+        pending = self.post('local/prepare', body)
+        self.assertEqual(pending['action'], 'reload')
+        self.assertNotIn('manual', pending)
+        self.network.update(network.helper('host-options', b'', self.mac.effective.parent)['candidate'])
+        self.effective()
+        self.assertEqual(self.post('local/prepare', body)['action'], 'publish')
+
     def test_manual_parameters_require_reservation_and_explicit_request(self):
         from vmsetup import network, network_probe
-        self.mac.write(self.mac.subscription.with_name('custom.js'), 'function main(c) {return c}')
+        self.mac.write(self.mac.subscription.with_name('custom.js'), 'function main(c) { c.listeners = []; return c }')
         self.mac.write(self.mac.registry, self.mac.registry.read_text() +
                        '- {uid: Script, type: script, file: custom.js}\n')
         body = dict(env='work', resume=False, mounts=[],
@@ -652,7 +735,7 @@ class LocalTests(HostCase):
     def reserve_manual(self, name='work'):
         from vmsetup import network
         if name == 'work':
-            self.mac.write(self.mac.subscription.with_name('custom.js'), 'function main(c) {return c}')
+            self.mac.write(self.mac.subscription.with_name('custom.js'), 'function main(c) { c.listeners = []; return c }')
             self.mac.write(self.mac.registry, self.mac.registry.read_text() +
                            '- {uid: Script, type: script, file: custom.js}\n')
         self.assertTrue(self.post('local/access')['notice'])

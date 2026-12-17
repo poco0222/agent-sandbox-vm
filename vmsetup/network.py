@@ -192,6 +192,8 @@ def _plan(request, *, host_port=None):
         with tempfile.TemporaryDirectory(prefix='asvm-clash-vm-') as directory:
             stage = Path(directory).resolve()
             metadata = helper('plan', json.dumps(payload, ensure_ascii=False).encode(), root, stage, cwd=stage)
+            if 'script_rules' in metadata and not runtime.protected_rules(metadata['script_rules']):
+                raise ActionRequired('覆写后无法保证防直连规则生效，请手动接入。')
             snapshots = dict(metadata['snapshots'])
             for path, checksum in source_snapshots:
                 if snapshots.setdefault(path, checksum) != checksum:

@@ -210,11 +210,15 @@ def external_options(data, claimed):
     return options
 
 
+def route_options(root):
+    return catalog.helper('host-route', json.dumps(runtime.required_rules()).encode(), root)
+
+
 def access(home):
     notice = ''
     try:
-        info = catalog.helper('host-options', b'', clash.clash_root(home / runtime.CLASH_DIR))
-        if info['custom']:
+        info = route_options(clash.clash_root(home / runtime.CLASH_DIR))
+        if info['custom'] and not (info['compatible'] and info['aligned']):
             notice = '当前订阅使用自定义脚本'
         elif info['inherited']:
             notice = '已有监听来自订阅、全局配置或共享扩展'
@@ -247,7 +251,7 @@ def recover(home, host, owner):
     return matches[0], fingerprint
 
 
-def select(request):
+def select(request, *, untouched=None):
     home = Path.home().resolve()
     host = envs.managed(home, request['name'])
     try:
@@ -285,14 +289,17 @@ def select(request):
                     '只读找回原连接', None)
         if route or saved:
             root = clash.clash_root(home / runtime.CLASH_DIR)
-            info = catalog.helper('host-options', b'', root)
+            info = route_options(root)
             data = info['candidate']
             fingerprint = sha256(repr(info['snapshots']).encode()).digest()
-            if info['custom']:
+            # After writing the extensions, the generated configuration lags until reload.
+            pending = info['custom'] and owner and not owner.get('manual') and route and any(
+                row.get('name') == network.route_name(route, host=True) for row in data.get('proxy-groups', []))
+            if info['custom'] and not (route and info['compatible'] and (info['aligned'] or pending)):
                 manual = '当前订阅使用自定义脚本'
             elif info['inherited']:
                 manual = '当前监听由订阅、全局配置或共享扩展提供，写入会遮住上游更新'
-            elif owner and owner.get('manual'):
+            elif owner and owner.get('manual') and not (route and not saved and untouched and untouched(host, owner)):
                 manual = '此环境已预留手动接入端口'
         else:
             options, data, fingerprint = group_options(new_listener=not owner)

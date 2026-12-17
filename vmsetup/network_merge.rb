@@ -1,6 +1,162 @@
 require_relative '../native/network_merge'
 require 'ipaddr'
 
+# Only recognize complete, side-effect-free rule templates. Never load JavaScript.
+require 'strscan'
+require 'set'
+
+module HostRules
+  SITES = %w[google google-gemini youtube].freeze
+  TOKEN = %r{[a-zA-Z_]\w*|[0-9]+|===|!==|=>|\?\.|\|\||&&|[.,;=(){}\[\]!]|
+             "[^"\\\n]*"|'[^'\\\n]*'|`[^`\\]*`|/[^/\n]+/i?}x
+  DOMAIN_PART = /(?:[a-z0-9-]|\\\.|\[0-3\])+/
+  LABEL = /(?:#{DOMAIN_PART}|(?:#{DOMAIN_PART})?\[a-z0-9-\]\*(?:#{DOMAIN_PART})?)/
+  BRANCH = /\(\?:\^\|\\\.\)\(\?:#{LABEL}(?:\|#{LABEL})*\)/
+  DOMAIN = /\A#{BRANCH}\\\.\|#{BRANCH}\$\z/
+  KEYWORDS = /\A\^\((?:\?:)?#{DOMAIN_PART}(?:\|#{DOMAIN_PART})*\)\$\z/
+
+  def self.tokens(text)
+    return unless text.valid_encoding? && text.bytesize <= 128 * 1024
+    scanner = StringScanner.new(text.gsub(/\r\n?|[\u2028\u2029]/, "\n"))
+    result = []
+    until scanner.eos?
+      gap = scanner.scan(%r{(?:[ \t\n]+|//[^\n]*|/\*.*?\*/)*}m)
+      break if scanner.eos?
+      token = scanner.scan(TOKEN)
+      return unless token && !(gap.include?("\n") && (result.last == 'return' || token == '=>'))
+      token = '"' + token[1...-1] + '"' if token.start_with?("'")
+      result << token
+    end
+    result
+  end
+
+  # Placeholders are individual tokens. A literal cannot consume adjacent code.
+  TEMPLATE = tokens(<<~'JS')
+    const target = TARGET;
+    if (!config["proxy-groups"]?.some(group => group.name === target) || !Array.isArray(config.rules)) {
+      return config;
+    }
+    const googleKeywords = KEYWORDS;
+    const googleDomain = DOMAIN;
+    const otherGoogleDomains = new Set(DOMAINS.trim().split(/\s+/));
+    const siteRules = [A, B, C].map(site => `GEOSITE,${site},${target}`);
+    const rules = config.rules.map(rule => {
+      const parts = rule.split(",");
+      const [type, value, policy] = parts.map(part => part.trim());
+      const googleRule = policy === POLICY ||
+        (type === "DOMAIN-KEYWORD" && googleKeywords.test(value)) ||
+        ((type === "DOMAIN" || type === "DOMAIN-SUFFIX") &&
+          (googleDomain.test(value) || otherGoogleDomains.has(value.toLowerCase()))) ||
+        (type === "IP-CIDR" && [NET1, NET2].includes(value));
+      if (googleRule && policy !== target) { parts[2] = target; return parts.join(","); }
+      return rule;
+    });
+    config.rules = siteRules.concat(rules.filter(rule => !siteRules.includes(rule)));
+  JS
+
+  def self.literal(token)
+    token[1...-1] if token && token.match?(/\A"[^"\x00-\x1f]+"\z/)
+  end
+
+  def self.prepend(body, rules, groups)
+    if body.first(6) == %w[config . rules . unshift (]
+      body.shift(6)
+      return unless body.pop(2) == [')', ';']
+    elsif body.shift(5) == ['config', '.', 'rules', '=', '[']
+      if body.last(2) == [']', ';']
+        return unless body.pop(9) == [',', '.', '.', '.', 'config', '.', 'rules', ']', ';']
+      else
+        return unless body.pop(9) == [']', '.', 'concat', '(', 'config', '.', 'rules', ')', ';']
+      end
+    else
+      return
+    end
+    added = []
+    body.each_slice(2) do |token, comma|
+      rule = literal(token)
+      return unless rule && (!comma || comma == ',')
+      kind, site, target, extra = rule.split(',', -1)
+      return unless kind == 'GEOSITE' && SITES.include?(site) && target && !extra &&
+                    (groups.count(target) == 1 || %w[DIRECT REJECT REJECT-DROP].include?(target))
+      added << rule
+    end
+    added + rules unless added.empty?
+  end
+
+  def self.mapped(body, rules, groups, protected)
+    values = {}
+    return unless body.size == TEMPLATE.size
+    TEMPLATE.zip(body).each do |key, value|
+      if key.match?(/\A[A-Z][A-Z0-9]*\z/)
+        values[key] = value
+      elsif key != value
+        return
+      end
+    end
+    target, policy, a, b, c, net1, net2 = values.values_at('TARGET', 'POLICY', 'A', 'B', 'C', 'NET1', 'NET2').map { |v| literal(v) }
+    return unless target && !target.include?(',') && groups.count(target) == 1 &&
+                  policy && !%w[REJECT REJECT-DROP].include?(policy) && [a, b, c].compact.sort == SITES.sort
+    nets = [net1, net2]
+    return unless nets.all? { |net| net && net.match?(%r{\A[0-9.]+/16\z}) && IPAddr.new(net).ipv4? }
+    domains = values['DOMAINS']
+    return unless domains.match?(/\A`[a-zA-Z0-9.\- \t\n]+`\z/)
+    other = domains[1...-1].split.to_set
+    # Only literal alternatives, anchored boundaries and one bounded-alphabet wildcard per label.
+    keyword, domain = values.values_at('KEYWORDS', 'DOMAIN').map do |token|
+      return unless token.start_with?('/') && token.end_with?('/i') && token.bytesize <= 8192
+      token[1...-2]
+    end
+    return unless KEYWORDS.match?(keyword) && DOMAIN.match?(domain)
+    keywords = Regexp.new(keyword, Regexp::IGNORECASE)
+    suffix = Regexp.new(domain, Regexp::IGNORECASE)
+    rewrite = proc do |rule|
+      parts = rule.split(',', -1)
+      type, value, action = parts.map(&:strip)
+      next rule unless value && action
+      if action != target && (action == policy || (type == 'DOMAIN-KEYWORD' && keywords.match?(value)) ||
+         (%w[DOMAIN DOMAIN-SUFFIX].include?(type) && (suffix.match?(value) || other.include?(value.downcase))) ||
+         (type == 'IP-CIDR' && nets.include?(value)))
+        # Never reinterpret a VM pin or an existing denial as an ordinary policy.
+        return if %w[REJECT REJECT-DROP].include?(action) || (type == 'IP-CIDR' && value.end_with?('/32'))
+        parts[2] = target
+      end
+      parts.join(',')
+    end
+    sites = [a, b, c].map { |site| "GEOSITE,#{site},#{target}" }
+    return unless protected.map(&rewrite) == protected
+    sites + (rules.map(&rewrite) - sites)
+  end
+
+  def self.apply(scripts, candidate, protected)
+    groups = sequence(candidate['proxy-groups']).map { |row| mapping(row)['name'] }
+    rules = candidate.fetch('rules', [])
+    return unless rules.is_a?(Array) && rules.all? { |rule| rule.is_a?(String) }
+    changed = false
+    scripts.each do |script|
+      body = tokens(script)
+      return unless body
+      next if body.empty?
+      return unless body.shift(3) == %w[function main (]
+      arg = body.shift
+      return unless %w[config c].include?(arg)
+      body.shift(2) if body.first(2) == [',', 'profileName']
+      body.pop if body.last == ';'
+      return unless body.shift(2) == [')', '{'] && body.pop == '}'
+      body.pop if body.last == ';'
+      return unless body.pop(2) == ['return', arg]
+      next if body.empty?
+      return unless arg == 'config' && !changed && candidate.key?('rules')
+      changed = true
+      rules = body.first == 'const' ? mapped(body, rules, groups, protected) : prepend(body, rules, groups)
+      return unless rules
+    end
+    rules
+  rescue RegexpError, IPAddr::Error
+    nil
+  end
+end
+
+
 def bounded_tree(value, remaining = [100_000, 16 * 1024 * 1024], depth = 0)
   remaining[0] -= 1
   remaining[1] -= value.bytesize if value.is_a?(String)
@@ -160,11 +316,14 @@ run_merge do
     JSON.generate(names.select { |name| include_pattern.match?(name) && !exclude_pattern&.match?(name) })
   when 'host-options'
     build_plan(root, nil, nil, nil, options_only: true)
+  when 'host-route'
+    build_plan(root, nil, nil, nil, options_only: true, host_policy: JSON.parse(STDIN.read))
   when 'plan'
     request = JSON.parse(STDIN.read)
     pins = nil
     bindings = request.fetch('bindings', [])
-    build_plan(root, stage, nil, nil, vm: lambda do |config, uid, prefix|
+    policy = request['protect'] if request['route']
+    build_plan(root, stage, nil, nil, host_policy: policy, vm: lambda do |config, uid, prefix|
       changes, result = route_plan(config, uid, request, prefix)
       if pins
         require_config((pins - vm_pins(config, bindings)).empty?,

@@ -90,6 +90,18 @@ def reservation_snapshot(home, port):
     return sha256(repr((info["snapshots"], digest, [(p.name, stamp(p)) for p in sorted(files)])).encode()).hexdigest()
 
 
+def untouched_reservation(host, owner):
+    home, state = paths()
+    try:
+        ledger = install.private_dir(state / "web" / host.name, home)
+        return (owner.get("manual") is True and owner.get("reservation") and "egress" in owner
+                and not runtime.file_stat(host.config) and set(host.state.iterdir()) == {host.owner}
+                and set(ledger.iterdir()) == {ledger / "status.json"} and hosts.available(owner["port"])
+                and owner["reservation"] == reservation_snapshot(home, owner["port"]))
+    except hosts.INVALID + (Problem,):
+        return False
+
+
 def reservation_plan(host):
     home, state = paths()
     host.inspect()
@@ -97,11 +109,8 @@ def reservation_plan(host):
     ledger = install.private_dir(state / "web" / host.name, home)
     named = ledger / "status.json"
     current = ledger.parent / "status.json"
-    if (not owner or owner.get("manual") is not True or not owner.get("reservation")
-            or runtime.file_stat(host.config) or set(host.state.iterdir()) != {host.owner}
-            or set(ledger.iterdir()) != {named} or not hosts.available(owner["port"])
-            or owner["port"] in hosts.reserved() | hosts.reservations_for(home, host)[0]
-            or owner["reservation"] != reservation_snapshot(home, owner["port"])):
+    if (not owner or not untouched_reservation(host, owner)
+            or owner["port"] in hosts.reserved() | hosts.reservations_for(home, host)[0]):
         raise Problem("不能确认仍为纯预留。已保留名称、端口和记录，可以另名新建。")
     with os.fdopen(engine._open_private(named, os.O_RDONLY), "rb") as handle:
         record = json.loads(handle.read(4097))
@@ -129,7 +138,7 @@ def dependencies():
             for name, (source, _) in deps.DOWNLOADS.items() if name in missing]
 
 
-def manual_route(home, request, port, group, public, reason):
+def manual_route(home, host, request, port, group, public, reason):
     payload, landing, _ = routes.route_input(request["route"], port)
     route = payload["route"]
     first = dict(payload["node"], name=payload["alias"])
@@ -138,14 +147,17 @@ def manual_route(home, request, port, group, public, reason):
     missing, differences = [], []
     safe_fields = routes.COMMON_PROXY_OPTIONS | set().union(*routes.PROXY_OPTIONS.values()) | {
         "dialer-proxy", "proxy", "proxies", "listen"}
-    for key, entry, label in (("proxies", first, "首跳"), ("proxies", route["proxies"], "落地"),
-                              ("proxy-groups", route["proxy-groups"], "专用组"), ("listeners", route["listeners"], "监听")):
+    entries = (("proxies", first, "首跳"), ("proxies", route["proxies"], "落地"),
+               ("proxy-groups", route["proxy-groups"], "专用组"), ("listeners", route["listeners"], "监听"))
+    conflict = False
+    for key, entry, label in entries:
         rows = config.get(key)
         matches = [row for row in rows if isinstance(row, dict) and row.get("name") == entry["name"]] \
             if isinstance(rows, list) else []
         if matches == [entry]:
             continue
         missing.append(label)
+        conflict = conflict or bool(matches)
         if len(matches) != 1:
             differences.append(label + ("名称重复" if matches else "未找到指定名称"))
             continue
@@ -158,6 +170,17 @@ def manual_route(home, request, port, group, public, reason):
         differences.append(label + "需核对 " + "、".join(names))
     if not runtime.protected_rules(config.get("rules")):
         missing.append("防直连规则")
+    owner = host.ownership() if missing and request["resume"] and not conflict else None
+    if owner and owner.get("manual") is True and owner.get("reservation"):
+        # A legacy reservation keeps its manual owner after the extensions have been written.
+        info = hosts.route_options(root)
+        disk = info["candidate"]
+        if (info["compatible"] and not info["inherited"] and port not in hosts.claimed_ports(config)
+                and runtime.protected_rules(disk.get("rules"))
+                and all([row for row in disk.get(key, []) if row.get("name") == entry["name"]] == [entry]
+                        for key, entry, _ in entries)):
+            public.update(action="reload")
+            return None
     if missing or not request["resume"]:
         public.update(action="reload" if request["resume"] else "reserve", manual=reason,
                       group=group, first=first["name"], needs=missing, differences=differences)
@@ -176,7 +199,8 @@ def plan(request):
             raise Problem("所需应用均已安装，请刷新后继续。")
         return InstallOnly({"action": "install", "missing": missing, "maintenance": False,
                             "package": missing[0]["name"]}), None
-    host, profile, app, port, expected, group, subscription, manual, external = hosts.select(request)
+    host, profile, app, port, expected, group, subscription, manual, external = hosts.select(
+        request, untouched=untouched_reservation)
     exists = install.inspect_app(app, home, host.bundle)
     missing = dependencies()
     public = {"name": host.name, "port": port, "new_app": not exists, "missing": missing,
@@ -190,7 +214,7 @@ def plan(request):
         tools = install.installed_tools(home)
         try:
             if manual and request.get("route"):
-                probe = manual_route(home, request, port, group, public, manual)
+                probe = manual_route(home, host, request, port, group, public, manual)
                 if not probe:
                     raise runtime.ListenerMissing()
             elif request.get("route"):
@@ -220,7 +244,7 @@ def plan(request):
             raise Problem(str(error)) from None
         except runtime.ListenerMissing:
             if manual:
-                if not public.get("manual"):
+                if public["action"] not in ("reserve", "reload"):
                     raise Problem(manual + "。请在原配置恢复专用监听并重载后重试，本工具不会改写。") from None
             else:
                 try:

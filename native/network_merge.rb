@@ -182,7 +182,7 @@ def update_fields(source, changes)
   source
 end
 
-def build_plan(root, stage, port, group, vm: nil, options_only: false, overrides: nil, snapshots: {})
+def build_plan(root, stage, port, group, vm: nil, options_only: false, host_policy: nil, overrides: nil, snapshots: {})
 
   read = lambda do |relative, required = false|
     next overrides[relative] if overrides && overrides.key?(relative)
@@ -224,7 +224,7 @@ def build_plan(root, stage, port, group, vm: nil, options_only: false, overrides
     identity = script.gsub(/\r\n?|[\u2028\u2029]/, "\n").lines.reject { |line| line.lstrip.start_with?('//') }.join.strip
     !identity.empty? && !identity.match?(/\Afunction\s+main\s*\(\s*config\s*,\s*profileName\s*\)\s*\{\s*return[ \t]+config\s*;\s*\}\z/)
   end
-  require_config(!custom || options_only, '当前订阅使用自定义覆写脚本，无法安全自动写入。请手动配置后重载，或切回无脚本的订阅')
+  require_config(!custom || options_only || host_policy, '当前订阅使用自定义覆写脚本，无法安全自动写入。请手动配置后重载，或切回无脚本的订阅')
   raw = {}
   extensions = {}
   SEQUENCES.each do |field, type|
@@ -271,11 +271,27 @@ def build_plan(root, stage, port, group, vm: nil, options_only: false, overrides
   end
   inherited = !sequence(candidate['listeners']).empty? &&
     (!overlay.key?('listeners') || shared_extension.call('merge', merge_id))
+  compatible = false
+  if custom && host_policy
+    rules = HostRules.apply(scripts, candidate, host_policy)
+    require_config(rules || options_only, '当前订阅使用无法安全验证的自定义覆写脚本，请手动接入')
+    if rules
+      candidate['rules'] = rules
+      compatible = true
+      unless overrides
+        generated = Document.new(read.call('clash-verge.yaml') || '').value
+        aligned = %w[proxies proxy-groups listeners rules].all? do |key|
+          sequence(candidate[key]) == sequence(generated[key])
+        end
+      end
+    end
+  end
   if options_only
     keys = %w[rules proxy-groups proxies proxy-providers mixed-port port socks-port redir-port tproxy-port
               external-controller external-controller-tls dns listeners]
     return JSON.generate(active: Digest::SHA256.hexdigest(uid), snapshots: snapshots,
-                         custom: custom, inherited: inherited, candidate: bounded_tree(candidate.select { |k, _| keys.include?(k) }))
+                         custom: custom, compatible: compatible, aligned: aligned, inherited: inherited,
+                         candidate: bounded_tree(candidate.select { |k, _| keys.include?(k) }))
   end
   if vm
     rules_masked = [settings, global, overlay].any? { |layer| layer.key?('rules') }
@@ -307,6 +323,7 @@ def build_plan(root, stage, port, group, vm: nil, options_only: false, overrides
   cloned = false
   new_list = false
   unless changes.empty?
+    require_config(!compatible || aligned, '脚本生成结果与当前订阅不一致，请重载后重试或手动接入')
     registry = profiles
     changes.each do |field, rows|
       type = SEQUENCES[field] || 'merge'
@@ -366,7 +383,8 @@ def build_plan(root, stage, port, group, vm: nil, options_only: false, overrides
     end
     files << ['profiles.yaml', registry.edit] unless registry.equal?(profiles)
     # Re-read our proposed files in Verge order, including the implicit first selector update.
-    candidate, checked = build_plan(root, nil, port, group, vm: vm, overrides: files.to_h, snapshots: snapshots)
+    candidate, checked = build_plan(root, nil, port, group, vm: vm, host_policy: host_policy,
+                                    overrides: files.to_h, snapshots: snapshots)
     if vm
       require_config(checked.values_at(:chain, :port) == vm_result.values_at(:chain, :port),
                      '扩展改变了专用链路，请核对首跳和监听')
@@ -376,6 +394,7 @@ def build_plan(root, stage, port, group, vm: nil, options_only: false, overrides
       FileUtils.mkdir_p(File.dirname(dest), mode: 0700)
       File.write(dest, contents, perm: 0600)
     end
+    vm_result[:script_rules] = candidate['rules'] if compatible
     paths = %w[proxy-providers rule-providers].flat_map do |key|
       mapping(candidate[key]).values.map { |provider| mapping(provider)['path'] }.compact
     end
