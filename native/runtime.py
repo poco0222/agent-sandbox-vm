@@ -998,7 +998,8 @@ def isolated_main(settings, args):
     tools = settings['tools']
     chrome = args[:2] == ['chrome', 'open'] and len(args) <= 3
     status = args in (['status'], ['status', '--no-network'], ['cc', 'check'])
-    if not chrome and not status and args[:1] != ['cc']:
+    usage = args == ['usage-proxy']
+    if not usage and not chrome and not status and args[:1] != ['cc']:
         raise SetupError('使用 chrome open [URL]、cc 或 status [--no-network]')
     offline = args == ['status', '--no-network'] or args[1:] in (['--help'], ['-h'], ['--version'], ['-v'])
     env = isolated_env(port)
@@ -1023,7 +1024,7 @@ def isolated_main(settings, args):
     network = check_listener(home, port, tools['ruby'], group, tools['nc'], external=external)
     identity = network.require()
     notice = network_notice(network.checks)
-    if notice:
+    if notice and not usage:
         print(notice, file=sys.stderr)
 
     if args == ['cc', 'env']:
@@ -1041,6 +1042,13 @@ def isolated_main(settings, args):
 
     if not offline:
         check_proxy(port, expected, tools)
+    if usage:
+        recheck()
+        info = own_path(account, directory=True)
+        if not info or info.st_mode & 0o077:
+            raise SetupError('专用账号目录不可用')
+        print(json.dumps({'configDir': str(account), 'port': port}))
+        return
     if status:
         check_cli(tools)
         if not offline:

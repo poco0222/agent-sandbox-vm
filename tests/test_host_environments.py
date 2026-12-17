@@ -1,6 +1,9 @@
 """Isolated Mac deployment exercises. No system handlers, personal profiles or public network."""
 from hashlib import sha256
 import ipaddress
+import io
+import tempfile
+from contextlib import redirect_stdout, redirect_stderr
 import json
 import os
 import plistlib
@@ -17,6 +20,33 @@ from vmsetup import engine, hosts, local
 
 
 MIHOMO = os.environ.get('ASVM_TEST_MIHOMO')
+
+
+class UsageProxyTests(unittest.TestCase):
+    def test_usage_requires_verified_egress_and_stable_listener_without_cli(self):
+        settings = {'name': 'fixture', 'config': 'fixture', 'tools': {'ruby': '', 'nc': ''}}
+        with tempfile.TemporaryDirectory() as root, patch.object(runtime, 'isolated_config') as config, \
+                patch.object(runtime, 'check_listener') as listener, patch.object(runtime, 'check_proxy') as verify, \
+                patch.object(runtime, 'network_notice', return_value='notice'), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            account = Path(root) / 'account'
+            config.return_value = (None, account, None, 3210, None, 'fixture')
+            query = lambda: runtime.isolated_main(settings, ['usage-proxy'])
+            with self.assertRaises(runtime.SetupError):
+                query()
+            self.assertFalse(account.exists())
+            account.mkdir(mode=0o700)
+            verify.side_effect = runtime.SetupError('denied')
+            with self.assertRaises(runtime.SetupError):
+                query()
+            verify.side_effect = None
+            listener.return_value.require.side_effect = [1, 2, 3, 3]
+            with self.assertRaises(runtime.SetupError):
+                query()
+            self.assertEqual(out.getvalue(), '')
+            query()
+            self.assertEqual(json.loads(out.getvalue()), {'configDir': str(account), 'port': 3210})
+            self.assertEqual(err.getvalue(), '')
 
 
 class HostCase(ConsoleTestCase):
