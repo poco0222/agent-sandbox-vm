@@ -124,6 +124,47 @@ def active():
     return match[1].decode()
 
 
+RELEASE_DIRS = sorted({parent for name in FILES for parent in Path(name).parents},
+                      key=lambda path: len(path.parts))
+
+
+def managed_release(folder):
+    allowed = set(RELEASE_DIRS) | {Path(name) for name in FILES}
+    for relative in RELEASE_DIRS:
+        path = folder / relative
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022 or path.is_mount()):
+            return False
+        if any(child.relative_to(folder) not in allowed for child in path.iterdir()):
+            return False
+    for name in FILES:
+        regular(folder / name)
+    with (folder / 'VERSION').open('rb') as stream:
+        return stream.read(32) == (folder.name + '\n').encode()
+
+
+def prune(version):
+    # Caller holds install.lock. Cleanup must never undo a successful switch.
+    try:
+        number(version)
+        releases = directory(root() / 'releases')
+        if active() != version or not managed_release(releases / version):
+            return
+        for folder in releases.iterdir():
+            try:
+                if number(folder.name) < number(version) and managed_release(folder):
+                    # Never recursively remove unexpected files added after validation.
+                    for name in FILES:
+                        (folder / name).unlink()
+                    for relative in reversed(RELEASE_DIRS):
+                        (folder / relative).rmdir()
+            except (Error, OSError):
+                continue
+    except (Error, OSError):
+        pass
+
+
 def publish(manifest, previous):
     version = manifest['version']
     if previous and number(version) <= number(previous):
@@ -171,6 +212,8 @@ def publish(manifest, previous):
         except BaseException:
             target.rename(stage)
             raise
+    if previous:
+        prune(version)
 
 
 def install():

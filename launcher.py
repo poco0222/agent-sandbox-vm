@@ -63,6 +63,13 @@ def serve():
         listener = threading.Thread(target=server.serve_forever, daemon=True)
         listener.start()
         try:
+            # Older updaters leave previous releases for the new console.
+            if web.maintenance.version():
+                try:
+                    with release.lock('install.lock'):
+                        release.prune(ROOT.name)
+                except (release.Error, OSError):
+                    pass
             while True:
                 with server.lock:
                     now = time.monotonic()

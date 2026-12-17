@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -72,8 +73,8 @@ def child(args, **kwargs):
 launcher.subprocess.Popen = child
 print(launcher.connect())
 '''
-        def start():
-            return subprocess.check_output([sys.executable, '-I', '-B', '-c', client, current],
+        def start(path=current):
+            return subprocess.check_output([sys.executable, '-I', '-B', '-c', client, path],
                                            cwd='/', env=env, timeout=15)
         first = start()
         self.assertTrue(first.startswith(b'http://127.0.0.1:'))
@@ -94,14 +95,67 @@ print(launcher.connect())
             self.assets[self.version] = b'bad digest'
             self.post('maintenance/apply', dict(ticket=ticket, confirmed=True), expected=409)
             self.assertEqual(release.active(), '1.0.0')
+            self.assertTrue(current.is_dir())
+            older = self.copy_release(current, '0.9.9')
             self.assets[self.version] = clean
             ticket = self.post('maintenance/preview', body)['ticket']
             self.post('maintenance/apply', dict(ticket=ticket, confirmed=True))
             self.assertEqual(release.active(), '1.0.1')
             self.assertTrue(self.server.stopping)
-            self.assertTrue(current.is_dir())
+            self.assertFalse(current.exists())
+            self.assertFalse(older.exists())
             self.assertEqual((folder / 'keep').read_bytes(), b'user data')
         self.assertIn(b'1.0.1', subprocess.check_output(['asvm', 'status'], cwd='/', env=env, timeout=8))
+
+        # Simulate the leftovers of a successful upgrade by a pre-cleanup updater.
+        for _ in range(70):
+            if not ipc.exists():
+                break
+            time.sleep(.1)
+        updated = current.parent / self.version
+        self.copy_release(updated, current.name)
+        self.assertTrue(start(updated).startswith(b'http://127.0.0.1:'))
+        self.assertFalse(current.exists())
+
+    def copy_release(self, source, version):
+        folder = shutil.copytree(source, source.parent / version)
+        (folder / 'VERSION').write_text(version + '\n')
+        return folder
+
+    def test_upgrade_preserves_unrecognized_entries_and_tolerates_cleanup_failure(self):
+        self.install()
+        current = release.root() / 'releases/1.0.0'
+        extra, wrong, missing, linked, empty, newer = [
+            self.copy_release(current, name)
+            for name in ('0.1.0', '0.1.1', '0.1.2', '0.1.3', '0.1.4', '2.0.0')]
+        (extra / 'host/notes').write_bytes(b'keep')
+        (wrong / 'VERSION').write_text('0.0.0\n')
+        (missing / 'LICENSE').unlink()
+        (linked / 'LICENSE').unlink()
+        (linked / 'LICENSE').symlink_to(extra / 'LICENSE')
+        (empty / 'empty').mkdir()
+        link = current.parent / '0.1.5'
+        link.symlink_to(extra)
+        real = Path.unlink
+
+        def remove(path, *args, **kwargs):
+            if current in path.parents:
+                raise PermissionError
+            return real(path, *args, **kwargs)
+
+        self.version = '1.0.1'
+        with patch.object(Path, 'unlink', remove):
+            release.publish(release.latest(), current.name)
+        self.assertEqual(release.active(), self.version)
+        self.assertTrue(current.exists())
+        with release.lock('install.lock'):
+            release.prune(self.version)
+        self.assertFalse(current.exists())
+        for path in (extra, wrong, missing, linked, empty, newer):
+            self.assertTrue(path.is_dir(), path)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((linked / 'LICENSE').is_symlink())
+        self.assertEqual((extra / 'host/notes').read_bytes(), b'keep')
 
     def test_conflicts_and_unsafe_bundle(self):
         self.home.chmod(0o700)
