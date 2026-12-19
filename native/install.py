@@ -158,9 +158,20 @@ def app_receipt(app, state):
     launch = app / 'Contents/MacOS/launch'
     app_stat = app.stat()
     key = sha256(os.fsencode(app)).hexdigest()
-    registration = (f'{app_stat.st_dev}:{app_stat.st_ino}:{launch.stat().st_ino}\n'.encode()
+    # macOS may renumber devices on reboot. Bind to the bundle's creation time instead.
+    identity = app_stat.st_dev
+    if hasattr(app_stat, 'st_birthtime') and app_stat.st_dev == state.stat().st_dev:
+        identity = f'birth={app_stat.st_birthtime}'
+    registration = (f'{identity}:{app_stat.st_ino}:{launch.stat().st_ino}\n'.encode()
                     + sha256(launch.read_bytes() + (app / 'Contents/Info.plist').read_bytes()).hexdigest().encode())
     return state / f'registered-{key}', registration
+
+
+def registration_matches(app, recorded, expected):
+    if recorded == expected:
+        return True
+    # Legacy receipts must still match the original device until re-registration.
+    return recorded == str(app.stat().st_dev).encode() + b':' + expected.split(b':', 1)[1]
 
 
 def publish_app(app, entry, state, tools, exists, metadata):

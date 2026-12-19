@@ -505,6 +505,33 @@ class EnvironmentTests(HostCase):
             self.post('local/link',dict(ticket=ticket,confirmed=True))
             remove.assert_called_once_with(host.handler,local.install.LSREGISTER)
 
+    @unittest.skipUnless(hasattr(os.stat_result, 'st_birthtime'), 'macOS birth time')
+    def test_registration_survives_device_renumbering_but_not_replacement(self):
+        host = self.deploy('work')
+        receipt, original = local.install.app_receipt(host.app, host.state)
+        stat = Path.stat
+
+        def renumber(path, *args, **kwargs):
+            info = stat(path, *args, **kwargs)
+            return unittest.mock.Mock(wraps=info, st_dev=info.st_dev + 2, st_ino=info.st_ino,
+                                      st_birthtime=info.st_birthtime) if path in (host.app, host.state) else info
+
+        with patch.object(Path, 'stat', renumber):
+            self.assertEqual(local.install.app_receipt(host.app, host.state)[1], original)
+        legacy = str(host.app.stat().st_dev).encode() + b':' + original.split(b':', 1)[1]
+        receipt.write_bytes(legacy)
+        self.assertTrue(host.registered())
+        with patch.object(Path, 'stat', renumber):
+            expected = local.install.app_receipt(host.app, host.state)[1]
+            self.assertFalse(local.install.registration_matches(host.app, legacy, expected))
+        receipt.write_bytes(original)
+        launch = host.app / 'Contents/MacOS/launch'
+        saved = host.state / 'saved-launch'
+        launch.rename(saved)
+        self.mac.write(launch, saved.read_text(), 0o700)
+        self.assertFalse(host.registered())
+        self.assertEqual(receipt.read_bytes(), original)
+
     def test_modified_application_is_never_adopted(self):
         host = self.deploy('foreign')
         receipt, _ = local.install.app_receipt(host.app,host.state)

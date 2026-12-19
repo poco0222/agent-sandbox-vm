@@ -174,7 +174,8 @@ def host_plan(name, remove, archived_receipt=None):
             receipt, expected = install.app_receipt(host.app, host.state)
             if archived_receipt and runtime.file_stat(receipt):
                 raise Problem(DRIFT)
-            if release.regular(archived_receipt or receipt).read_bytes() != expected:
+            recorded = release.regular(archived_receipt or receipt).read_bytes()
+            if not install.registration_matches(host.app, recorded, expected):
                 raise Problem(UNOWNED)
             tools = (install.executable('lsregister', install.LSREGISTER, 'LSREGISTER_BIN'),
                      receipt, local.stamp(receipt))

@@ -73,7 +73,8 @@ class Host:
         if not install.inspect_app(self.app, Path.home().resolve(), self.bundle):
             return False
         receipt, stamp = install.app_receipt(self.app, self.state)
-        return bool(rt.own_path(receipt, False) and receipt.read_bytes() == stamp)
+        return bool(rt.own_path(receipt, False) and
+                    install.registration_matches(self.app, receipt.read_bytes(), stamp))
 
     def verify_release(self):
         script = self.entry.read_bytes()
