@@ -1,13 +1,14 @@
+import {useNavigationLock} from "./Care";
 import {GlassButton} from "./liquid-glass/glass-button";
 import {createInputController} from "@ui-sdk/react/input";
 import { useLayoutEffect, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
-import { ArrowRight, Check, ChevronRight, CircleAlert, CirclePause, Link2, LoaderCircle, RefreshCw } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronRight, CircleAlert, CirclePause, Link2, LoaderCircle, RefreshCw } from "lucide-react";
 import { api, simulation, stages, type DeploymentState, type Progress } from "./api";
 import {demoEnv, firstExample, landingExample} from "./simulation.js";
 import { useExitProbe, type Exit, type ExitProbe } from "./useExitProbe";
 import { exitRegion, rememberExit } from "./panel.js";
-import { suggestVM, vmNameError, canRebind, nodeFileError, vmAction } from "./request";
+import { routePrompt, routeExit, suggestVM, vmNameError, canRebind, nodeFileError, vmAction } from "./request";
 import Picker from "./Picker";
 import { parseLandingInput } from "./landing";
 import {action} from "./Glass";
@@ -40,7 +41,7 @@ const protocols = [
 const ciphers = ["aes-128-gcm","aes-256-gcm","chacha20-ietf-poly1305","2022-blake3-aes-128-gcm","2022-blake3-aes-256-gcm"]
   .map(value => ({value, label:value}));
 
-const fieldOptics = {shadow:.42, shadowSoftness:1.35, shadowOffset:.7, saturation:1.2};
+export const fieldOptics = {shadow:.42, shadowSoftness:1.35, shadowOffset:.7, saturation:1.2};
 // The canvas checkbox expects a resolved CSS color, not a var() expression.
 const checkboxColor = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
 
@@ -51,12 +52,20 @@ function Field({label, name, ...props}: GlassInputProps & {label:string; name:st
   </div>;
 }
 
-export function RouteSummary({probe, result, saved, disabled, hint}: {
+export function PracticeLink({host=false}:{host?:boolean}) {
+  return <a className={css.practice} href={host ? "/simulation#host" : "/simulation"} target="_blank"
+    rel="noopener noreferrer" aria-label={"用示例演练"+(host ? "主机" : "VM")+"部署（新标签页）"}>
+    用示例演练<ArrowUpRight aria-hidden="true"/>
+  </a>;
+}
+
+export function RouteSummary({probe, result, saved, disabled, hint, prompt}: {
+  prompt?:string;
   probe:ExitProbe; result?:Partial<Exit>; saved?:boolean; disabled:boolean; hint?:string;
 }) {
-  const exit = result?.egress_ip ? result : probe.result;
+  const exit = routeExit<Partial<Exit>>(result, probe.result);
   const {checking, failure} = probe;
-  const status = checking ? "正在检测…" : failure ? "检测未通过" : saved ? "沿用原出口" : hint ? "尚未实测" : "等待节点";
+  const status = checking ? "正在检测…" : failure ? "检测未通过" : saved ? "沿用原出口" : prompt || "尚未实测";
   return <aside className={css.route} aria-label="公网出口">
     <div className={css.destination}><Globe meta={exit?.meta} historical={false} illustration /></div>
     <div className={css.outlet} data-phase={failure ? "failed" : checking ? "checking" : exit ? "measured" : "idle"}>
@@ -75,13 +84,13 @@ export function RouteSummary({probe, result, saved, disabled, hint}: {
   </aside>;
 }
 
-export function DeployAction({host=false, disabled, submitting, text, probe, onDeploy}: {
-  host?:boolean; disabled:boolean; submitting:boolean; text:string; probe?:ExitProbe; onDeploy:()=>void;
+export function DeployAction({host=false, disabled, submitting, text, probe, onDeploy, hint}: {
+  hint:string; host?:boolean; disabled:boolean; submitting:boolean; text:string; probe?:ExitProbe; onDeploy:()=>void;
 }) {
   const pending = submitting || !!probe?.checking;
   const blocked = disabled || (!!probe && !probe.ready);
   return <div className={css.routeActions}>
-    <button id={host ? "host-deploy" : "deploy"} type="button" data-glass-host="" disabled={blocked}
+    <button id={host ? "host-deploy" : "deploy"} type="button" aria-describedby={host ? "host-next" : "vm-next"} data-glass-host="" disabled={blocked}
       aria-busy={pending} onClick={()=>{
         if (!probe || probe.form.current?.reportValidity()) onDeploy();
       }}>
@@ -91,6 +100,8 @@ export function DeployAction({host=false, disabled, submitting, text, probe, onD
         {pending ? <LoaderCircle className={css.spinner}/> : <ArrowRight/>}
       </span>
     </button>
+    <p id={host ? "host-next" : "vm-next"} className={css.routeHint} role="status">{pending ?
+      "正在核对当前配置，请稍候。" : hint}</p>
   </div>;
 }
 
@@ -139,7 +150,7 @@ function Sample({first=false,value}:{first?:boolean;value:string}) {
 export function ExampleLanding({server,first,setServer,setFirst,invalidate}:{
   server:string;first:string|null;setServer:(value:string)=>void;setFirst:(value:string)=>void;invalidate:()=>void;
 }) {
-  return <section className={css.card}>
+  return <section className={css.card+" "+css.demoLanding}>
     <Sample value={server}/>
     <button type="button" className="quiet" onClick={()=>{
       invalidate();
@@ -174,7 +185,7 @@ export function Landing({first=false, onServer, invalidate}: {
   const [protocol,setProtocol] = useState("socks5");
   const [cipher,setCipher] = useState(ciphers[0].value);
   const [tls,setTls] = useState(false);
-  const [vision,setVision] = useState(true);
+  const [vision,setVision] = useState(false);
   const basic = ["socks5","http"].includes(protocol);
   const uuid = ["vless","vmess"].includes(protocol);
   return <Container className={first ? css.firstFields : css.card} data-paste={mode==="粘贴解析"} role="group" aria-label={title}>
@@ -186,6 +197,7 @@ export function Landing({first=false, onServer, invalidate}: {
           if (!next || mode===next) return;
           invalidate();
           link.clear();
+          setVision(false);
           setMode(next);
           setFeedback("");
           onServer("");
@@ -213,7 +225,7 @@ export function Landing({first=false, onServer, invalidate}: {
       </p>
     </> : mode==="手动填写" ? <div className={css.fields}>
       <Picker label="代理协议" name={field("protocol")} value={protocol} options={protocols}
-        onSelect={value => { invalidate(); setProtocol(value); }} />
+        onSelect={value => { invalidate(); setVision(false); setProtocol(value); }} />
       <Field label="连接地址" name={field("server")} required maxLength={253} placeholder="域名或 IPv4" onValueChange={value => onServer(value.trim())} />
       <Field label="端口" name={field("port")} type="number" min="1" max="65535" placeholder="443" required />
       {basic && <Field label="用户名（可选）" name={field("username")} maxLength={512} />}
@@ -226,11 +238,11 @@ export function Landing({first=false, onServer, invalidate}: {
         : <Field key="password" label={basic ? "密码（可选）" : "密码"} name={field("password")} type="password" autoComplete="new-password" maxLength={4096} required={!basic} />}
       {protocol === "ss" && <Picker label="加密方式" name={field("cipher")} options={ciphers} value={cipher}
         onSelect={value => { invalidate(); setCipher(value); }} />}
-      {(basic || uuid) && <div className={css.option}><Checkbox name={field("tls")} label="启用 TLS" checked={tls} color={checkboxColor} onChange={value=>{invalidate();setTls(value);}}/></div>}
-      {protocol==="vless" && tls && <details><summary>Reality / XTLS</summary>
-        <Field label="Reality 公钥" name={field("pbk")} /><Field label="Short ID" name={field("sid")} />
+      {(basic || uuid) && <div className={css.option}><Checkbox name={field("tls")} label="启用 TLS" checked={tls} color={checkboxColor} onChange={value=>{invalidate();setVision(false);setTls(value);}}/></div>}
+      {protocol==="vless" && tls && <><details><summary>Reality（可选）</summary>
+        <Field label="Reality 公钥" name={field("pbk")} /><Field label="Short ID" name={field("sid")} /></details>
         <div className={css.option}><Checkbox name={field("vision")} label="XTLS Vision" checked={vision} color={checkboxColor} onChange={value=>{invalidate();setVision(value);}}/></div>
-      </details>}
+      </>}
       {(protocol === "trojan" || protocol==="hysteria2" || (tls && (basic || uuid))) &&
         <Field label="服务器名称（SNI，可选）" name={field("sni")} maxLength={253} />}
     </div> : <>
@@ -277,6 +289,7 @@ function Configuration({env, active, rebind, run, inspect, names=[], blocked, on
   const probe = useExitProbe(active && !nameError && !blocked && server ? selected : "");
   const [gate,setGate] = useState("");
   const [busy,setBusy] = useState("");
+  useNavigationLock(busy==="run");
   const [preview,setPreview] = useState<Preview>();
   const [error,setError] = useState("");
   useLayoutEffect(()=>{
@@ -313,10 +326,14 @@ function Configuration({env, active, rebind, run, inspect, names=[], blocked, on
       const {clients} = await api<{clients:Choice[]}>("clients",{},signal);
       setClients(clients);
       const key = preferred || (clients.length>1 ? "" : clients[0]?.value ?? (rebind ? "" : "verge"));
+      if (key && key!=="verge" && !clients.some(item=>item.value===key)) {
+        setClient("");
+        setGate("所选代理已退出。请重新打开后检测，或选择其他客户端。");
+        return;
+      }
       setClient(key);
       if (!key) { setGate(clients.length ? "检测到多个客户端，请选择一个。" : "请启动之前的客户端后重新检测，或手动选择 Clash Verge。"); return; }
       if (key!=="verge") {
-        if (!clients.some(item=>item.value===key)) { setGate("之前选择的代理未运行，请重新打开或选择其他客户端。"); return; }
         const {nodes} = await api<{nodes:Choice[]}>("clients/nodes",{client:key,...auth},signal);
         setNodes(nodes);
         setNode(!rebind && nodes.length===1 ? nodes[0].value : "");
@@ -386,11 +403,19 @@ function Configuration({env, active, rebind, run, inspect, names=[], blocked, on
     finally { setBusy(""); }
   }
   return <div className={css.layout+" "+css.setup} hidden={!active}>
-    <div className={css.editor}>
+    <div className={css.editor} data-confirming={!!preview}>
+    {env && <div className={css.setupBack}>
+      {rebind && simulation && !busy && !preview && <Link className={css.link} to="/" state={{deployed:env}}><ArrowLeft/>返回 VM 首页</Link>}
+      <button className={css.link} type="button" disabled={Boolean(busy)} onClick={()=>inspect(env)}>
+        {!(rebind && simulation && !busy && !preview) && <ArrowLeft/>}返回部署进度
+      </button>
+    </div>}
     <header>
       <h1>{rebind ? "重新选择首跳" : env ? "继续部署 VM 环境" : "部署 Claude Code 环境"}{(env || simulation) && <small>{name}</small>}</h1>
-      <p>{simulation ? "选择虚拟客户端和节点，或切换到首跳 VPS。填入示例，体验约 20 秒的模拟部署。" :
-        rebind ? "请选择具体节点并重新填写落地。出口复测后确认维护，保留原磁盘和只读挂载，更新隧道并重新验收。" : "在独立虚拟机里运行，用内置的 Firefox 登录。"}</p>
+      <p className={css.setupIntro}>{simulation ? "选择示例节点或首跳 VPS，再填入示例出口。" :
+        rebind ? "请选择具体节点并重新填写落地。出口复测后确认维护，保留原磁盘和只读挂载，更新隧道并重新验收。" : "在独立虚拟机里运行，用内置的 Firefox 登录。"}
+        {!simulation && !env && !names.length && !preview && <PracticeLink/>}
+      </p>
     </header>
     <form id="configuration" ref={probe.form} method="post" autoComplete="off" spellCheck={false} onSubmit={e=>e.preventDefault()} onChange={edited}>
       <fieldset hidden={!!preview} disabled={Boolean(busy) || !active || blocked}>
@@ -402,15 +427,15 @@ function Configuration({env, active, rebind, run, inspect, names=[], blocked, on
         </section>}
         {rebind && <input type="hidden" name="rebind" value="true"/>}
         <FirstHop first={first} setFirst={setFirst} invalidate={edited} vmClient>
-          {(rebind || clients.length > 0 || external) && <Picker label="本机代理" name="proxy-app" value={client}
+          {(rebind || clients.length > 0 || external || (!client && !busy)) && <Picker label="本机代理" name="proxy-app" value={client}
             placeholder="选择正在运行的客户端" options={[...clients,{value:"verge",label:"Clash Verge"}]}
             onSelect={value=>detect(value)}/>}
           {external && <>
             <input type="hidden" name="client" value={client}/>
-            <p className={css.gate}>{simulation ? "已模拟授权，仅显示示例节点。" : "仅支持公网 IPv4 的 TCP 落地。首次测量将下载并校验 Mac 检测工具。"}</p>
+            <p className={simulation ? undefined : css.gate}>{simulation ? "已模拟授权，仅显示示例节点。" : "仅支持公网 IPv4 的 TCP 落地。首次测量将下载并校验 Mac 检测工具。"}</p>
             {nodes.length > 0 && <Picker label="首跳节点" name="node" value={node} searchable
               placeholder="搜索或选择节点" options={nodes} onSelect={value=>{edited(); setNode(value);}}/>}
-            {!simulation && <details key={client} open={!nodes.length && !busy}>
+            {!simulation && <details key={client} open={!nodes.length}>
               <summary>授权读取本机代理</summary>
               <p>在{client==="party" ? " Clash Party " : " FlClash 的常规设置"}中启用外部控制器，使用规则模式，关闭局域网访问。
                 只允许本机回环监听，并设置独立密钥。授权后密钥只保存在本机用户专属目录，供启动和诊断复查。</p>
@@ -435,7 +460,9 @@ function Configuration({env, active, rebind, run, inspect, names=[], blocked, on
               <p>保存并重载客户端配置后，刷新节点并重新选择。控制台会自动复检。</p>
             </div>}
           </>}
-          {!count && <p role="status" className={css.gate}>{gate}</p>}
+          {!count && <p role="status" className={css.gate}>{gate}
+            {!simulation && !busy && !rebind && client==="verge" && " 也可切换到「首跳 VPS」。"}
+          </p>}
           {!external && subscriptions.length > 0 && <>
             {subscriptions.length > 1 && <Picker label="订阅来源" name="subscription" value={subscription} placeholder="搜索或选择订阅来源" searchable
               options={subscriptions.map(item => ({value:item.id, label:item.label}))}
@@ -451,7 +478,6 @@ function Configuration({env, active, rebind, run, inspect, names=[], blocked, on
           : <Landing onServer={setServer} invalidate={edited}/>}
       </fieldset>
     </form>
-      {env && <button className={css.link} type="button" disabled={Boolean(busy)} onClick={()=>inspect(env)}>返回部署进度</button>}
       {error && !preview && <p role="alert" className="incident">{error}</p>}
       {preview && <section className={css.card} id="preview">
         <h2 tabIndex={-1} ref={previewTitle}>部署需要维护网络</h2>
@@ -475,8 +501,13 @@ function Configuration({env, active, rebind, run, inspect, names=[], blocked, on
         </div>
       </section>}
     </div>
-    <RouteSummary probe={probe} result={preview} disabled={!!busy || !active || blocked || !!nameError}/>
+    <RouteSummary probe={probe} prompt={routePrompt(selected,server,probe.invalid)} result={preview} disabled={!!busy || !active || blocked || !!nameError}/>
     {!preview && <DeployAction probe={probe} disabled={!!busy || !active || blocked || !!nameError} onDeploy={prepare}
+      hint={blocked ? "请等待其他部署完成，或刷新环境状态。" : nameError ? "请先修改环境名称。" :
+        !selected ? "请先选择首跳节点，或填写首跳 VPS。" : !server ? "填好出口 VPS 后会自动检测出口。" :
+        probe.invalid ? probe.invalid : probe.failure ? "请核对配置，在公网出口处重新检测。" : !probe.ready ? "出口检测通过后即可继续。" :
+        simulation ? rebind ? "先预览维护影响，确认后开始模拟部署。" : "模拟部署约需 20 秒，可逐步查看进度。" : rebind ? "先查看网络变更，确认后再执行。" :
+        "将复核公网出口和时区。如需维护网络，会先请你确认。"}
       submitting={busy==="preview" || busy==="run"}
       text={busy === "preview" ? "正在复核出口…" : busy === "run" ? "正在提交…" : rebind ? "预览网络维护" : env ? "继续部署" : "一键部署 VM 环境"} />}
   </div>;
@@ -630,11 +661,11 @@ function Workflow({env,followOnOpen,...options}: VMOptions & {env: string; follo
         if (next.env !== env) throw new Error("无法确认当前 VM 的进度，请刷新重试。");
         setStatus({...next,readAt:new Date().toLocaleTimeString("zh-CN",{hour12:false})});
         setError("");
-        if (fromHome.current && canRebind(next) && !options.blocked) {
-          fromHome.current = false;
+        const requested = fromHome.current;
+        fromHome.current = false;
+        if (requested && canRebind(next) && !options.blocked) {
           edit(true);
         } else if (next.state === "running") {
-          fromHome.current = false;
           follow.current = true;
           timer = window.setTimeout(load,1400);
         } else if (next.state === "complete" && next.deployed && follow.current) {

@@ -18,6 +18,17 @@ from vmsetup import guest, release, maintenance, engine
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class ConnectTests(unittest.TestCase):
+    def test_retry_during_upgrade_without_launching_duplicate(self):
+        import launcher
+        link = "http://127.0.0.1:1234/#write=" + "x"*43
+        with patch.object(launcher.socket, "socket") as sock, patch.object(launcher.subprocess, "Popen") as spawn:
+            client = sock.return_value.__enter__.return_value
+            client.recv.side_effect = [ConnectionResetError(), BrokenPipeError(), TimeoutError(), launcher.socket.timeout(), b"", link.encode()]
+            self.assertEqual(launcher.connect(), link)
+            spawn.assert_not_called()
+
+
 class ReleaseTests(ConsoleTestCase):
     def setUp(self):
         super().setUp()

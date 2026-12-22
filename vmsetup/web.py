@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -374,7 +375,7 @@ class Server(ThreadingHTTPServer):
         self.early_jobs = {}
         self.terminal_flags = None
         self.next_terminal = 0
-        self.checking = self.maintaining = False
+        self.verifying = self.checking = self.maintaining = False
         self.pending_online = None
         self.ny_guide = None
         self.last_activity = time.monotonic()
@@ -552,12 +553,12 @@ class Server(ThreadingHTTPServer):
                 identity = json.dumps([request["env"], request.get("create"), rebind, measured["source_digest"], measured["landing"]], sort_keys=True)
                 observation["proof"] = hmac.digest(self.route_key, identity.encode(), "sha256").hex()
                 if not measure_only and seen != observation:
-                    raise RequestError("客户端、节点、落地或出口已变化，请重新检测。", 409)
+                    raise RequestError("客户端、节点、落地或出口已变化，请重新检测。", 409, changed=True)
             meta = measured.pop("meta", {})
             if measure_only:
                 return {**observation, "meta": meta}
             if seen is not None and seen != observation:
-                raise RequestError("公网出口或时区已变化，请重新检测后再部署。", 409)
+                raise RequestError("公网出口或时区已变化，请重新检测后再部署。", 409, changed=True)
             if host:
                 _, result = self.prepare_local({"name": measured["env"], "resume": resume,
                                                 "route": measured, "egress_ip": measured["egress_ip"]})
@@ -765,11 +766,15 @@ class Server(ThreadingHTTPServer):
                 return hosts.inspect(host, hosts.current_handler())
             result = {}
             with self.lock:
+                if self.stopping or self.busy():
+                    raise RequestError("请等待当前操作完成后再检测出口。", 409)
+                self.verifying = True
                 revision = self.host_epoch[name]
             try:
                 result = acceptance.verify_exit(host, location=body.get("location") is True)
             finally:
                 with self.lock:
+                    self.verifying = False
                     if result.get("online") is not True:
                         self.invalidate_evidence("host", name, online_only=result.get("online") is False)
                     elif revision != self.host_epoch[name]:
@@ -777,8 +782,10 @@ class Server(ThreadingHTTPServer):
                     result["revision"] = self.host_epoch[name]
             return result
         with self.lock:
-            if self.stopping or self.maintaining or self.checking or self.thread and self.thread.is_alive():
+            if self.stopping or self.maintaining or self.checking or self.verifying or self.thread and self.thread.is_alive():
                 raise RequestError("请等待当前部署结束。", 409)
+            self.maintaining = "link"
+        try:
             if path == "/api/local/link-preview":
                 fields(body, ("name", "restore"), ("name", "restore"))
                 if type(body["restore"]) is not bool:
@@ -786,16 +793,21 @@ class Server(ThreadingHTTPServer):
                 host = hosts.envs.managed(Path.home().resolve(), instance(body["name"]))
                 plan = hosts.link_preview(host, body["restore"])
                 before, after, _ = plan
-                ticket = self.issue("link", host, body["restore"], plan)
+                with self.lock:
+                    ticket = self.issue("link", host, body["restore"], plan)
                 return {"ticket": ticket, "before": Path(before[0]).stem if before else "未设置",
                         "after": (Path(after[0]).stem if after else "取消登记") if body["restore"] else host.name}
             fields(body, ("ticket", "confirmed"), ("ticket", "confirmed"))
-            pending = self.lookup("link", body["ticket"])
-            if body["confirmed"] is not True:
-                raise RequestError("链接切换需单独确认，请重新预览。", 409)
-            self.discard(body["ticket"])
+            with self.lock:
+                pending = self.lookup("link", body["ticket"])
+                if body["confirmed"] is not True:
+                    raise RequestError("链接切换需单独确认，请重新预览。", 409)
+                self.discard(body["ticket"])
             hosts.update_link(*pending[2:])
             return {"verified": True}
+        finally:
+            with self.lock:
+                self.maintaining = False
 
     def local_api(self, path, body):
         if path in ("/api/local/access", "/api/local/connect", "/api/local/policy", "/api/local/checks", "/api/local/list", "/api/local/options", "/api/local/verify",
@@ -813,10 +825,14 @@ class Server(ThreadingHTTPServer):
                 result = local.status()
                 if job.get("running") and result["state"] != "running":
                     return 200, {"state": "running", "step": "正在执行部署"}
+                if job.get("error") and (job["base_status"] != result or
+                                         job.get("package") and local.deps.installed(job["package"])):
+                    job.pop("error")
                 if result.get("record_error"):
                     return 200, result
                 if job.get("error") and result["state"] != "running":
-                    return 200, {"state": "failed", "step": "读取本机状态", "message": job["error"]}
+                    return 200, {"state": "failed", "step": "读取本机状态", "message": job["error"],
+                                 **({"name": job["name"], "early": True} if job.get("name") else {})}
                 return 200, result
         if path == "/api/local/run":
             return 202, self.start_local(body)
@@ -847,7 +863,7 @@ class Server(ThreadingHTTPServer):
                 raise RequestError("控制台正在关闭。", 503)
             if self.local_job and self.local_job["ticket"] == ticket:
                 return {}
-            if self.maintaining or self.checking or self.thread and self.thread.is_alive():
+            if self.maintaining or self.checking or self.verifying or self.thread and self.thread.is_alive():
                 raise RequestError("已有任务正在部署，请等待完成。", 409)
             if self.active_controls or any(controller.running() for controller in self.panels.values()):
                 raise RequestError("VM 正在操作或检查，请稍后再部署主机。", 409)
@@ -860,7 +876,9 @@ class Server(ThreadingHTTPServer):
             self.discard(ticket)
             if plan.host:
                 self.invalidate_evidence("host", plan.host.name)
-            self.local_job = {"ticket": ticket, "running": True}
+            self.local_job = {"ticket": ticket, "running": True, "name": plan.host.name if plan.host else None}
+            if plan.public.get("action") == "install":
+                self.local_job["package"] = plan.public["package"]
             self.thread = threading.Thread(target=self.run_local, args=(request, plan), name="host-deployment")
             try:
                 self.thread.start()
@@ -879,6 +897,12 @@ class Server(ThreadingHTTPServer):
             message = "无法执行主机部署，请检查安装目录权限并重新预览。"
         with self.lock:
             self.local_job.update(running=False, error=message)
+            if message:
+                self.local_job["base_status"] = local.status()
+
+    def clear_host_error(self, name):
+        if self.local_job and self.local_job.get("name") == name:
+            self.local_job.pop("error", None)
 
     def start(self, body):
         fields(body, ("ticket", "maintenance"), ("ticket", "maintenance"))
@@ -891,7 +915,7 @@ class Server(ThreadingHTTPServer):
                 raise RequestError("控制台正在关闭。", 503)
             if self.job and self.job["ticket"] == ticket:
                 return {"env": self.job["env"]}
-            if self.maintaining or self.checking or self.thread and self.thread.is_alive():
+            if self.maintaining or self.checking or self.verifying or self.thread and self.thread.is_alive():
                 raise RequestError("已有任务正在部署。请查看当前任务。", 409)
             preview = self.lookup("vm", ticket)
             _, _, request, plan = preview
@@ -928,6 +952,12 @@ class Server(ThreadingHTTPServer):
             outcome = {"error": public_text(str(error), "部署中断。请修正后重新预览。")}
         except Exception:
             outcome = {"error": "部署中断。请检查下方步骤，修正后重新预览。"}
+        if "error" in outcome:
+            try:
+                outcome["base_record"] = public_record(self.engine.status(request["env"]))
+            except Exception:
+                # A repaired ledger supersedes an attempt we could not read.
+                outcome["base_record"] = None
         if outcome and request.get("rebind"):
             outcome["rebind"] = True
         with self.lock:
@@ -1014,8 +1044,10 @@ class Server(ThreadingHTTPServer):
         with self.lock:
             job = dict(self.job) if self.job else {}
             env = env or job.get("env")
+            active_job = self.job
+            attempt_record = self.early_jobs.get(env)
             if env != job.get("env"):
-                job = self.early_jobs.get(env, {})
+                job = attempt_record or {}
         if not env:
             return {"env": "", "state": "idle", "steps": []}
         try:
@@ -1033,7 +1065,16 @@ class Server(ThreadingHTTPServer):
                     "readiness": "unverified", "login": "unverified"}
         except Exception:
             raise RequestError("当前无法读取部署进度。请稍后重新查询。", 503) from None
-        early = job.get("early_result") if record == job.get("base_record") else None
+        if "base_record" in job and record != job["base_record"]:
+            with self.lock:
+                # Only expire this attempt, never a newer run started during the read.
+                if self.early_jobs.get(env) is attempt_record:
+                    self.early_jobs.pop(env, None)
+                if self.job is active_job and active_job and active_job["env"] == env:
+                    for key in ("error", "early_result", "base_record", "rebind"):
+                        active_job.pop(key, None)
+            job = {}
+        early = job.get("early_result")
         rebind_error = ""
         # Keep the installed VM usable. Only the progress view follows the failed attempt.
         if job.get("rebind") and record["state"] == "complete" and (early or job.get("error")):
@@ -1098,7 +1139,7 @@ class Server(ThreadingHTTPServer):
                 raise RequestError("host_deployment_in_progress", 409)
             if not passive and self.job and self.job.get("running") and self.job["env"] != env:
                 raise RequestError("另一台 VM 正在部署，完成后再操作当前环境。", 409)
-            if self.maintaining and not (self.maintaining in ("project", "terminal") and passive or
+            if self.maintaining and not (self.maintaining in ("project", "terminal", "checkup", "link") and passive or
                                          self.maintaining == "terminal" and path == "/api/accept/current"):
                 raise RequestError("正在执行维护，请稍后操作。", 409)
             targets, _ = instances.discover()
@@ -1201,7 +1242,7 @@ class Server(ThreadingHTTPServer):
         return {"readiness": readiness, "checked_at": checked_at}
 
     def busy(self):
-        return (self.maintaining or self.checking or bool(self.thread and self.thread.is_alive()) or any(self.in_use.values())
+        return (self.maintaining or self.checking or self.verifying or bool(self.thread and self.thread.is_alive()) or self.active_controls > 0
                 or any(controller.running() for controller in self.panels.values()))
 
     def terminal(self, body):
@@ -1258,6 +1299,8 @@ class Server(ThreadingHTTPServer):
             pending = self.lookup("maintenance", body["ticket"])
             if self.stopping or self.busy() or body["confirmed"] is not True:
                 raise RequestError("请等待其他任务结束并确认维护。", 409)
+            if pending[2] == "vm" and self.in_use[pending[3]]:
+                raise RequestError("正在读取此 VM 的状态，请稍后重试。", 409)
             self.maintaining = pending[2]
             self.discard(body["ticket"])
             kind, name = pending[2:4]
@@ -1265,6 +1308,8 @@ class Server(ThreadingHTTPServer):
         try:
             maintenance.apply(*pending[2:])
             with self.lock:
+                if kind in ("host", "reservation"):
+                    self.clear_host_error(name)
                 if kind == "project":
                     self.stopping = True
                     self.tickets.clear()
@@ -1280,20 +1325,24 @@ class Server(ThreadingHTTPServer):
 
     def scan(self):
         data = checkup.scan(self.terminal_flags)
-        ticket = self.issue("scan", data)
+        with self.lock:
+            ticket = self.issue("scan", data)
         return {**data[0], "scan": ticket}
 
     def cleanup(self, path, body):
         with self.lock:
             if self.stopping or self.busy():
                 raise RequestError("请等待部署和实例操作结束。", 409)
+            self.maintaining = "checkup"
+        try:
             if path == "/api/checkup/scan":
                 fields(body, ())
                 return self.scan()
             if path == "/api/checkup/preview":
                 keys = ("scan", "action", "name", "selected", "backup")
                 fields(body, keys, keys)
-                scan = self.lookup("scan", body["scan"])
+                with self.lock:
+                    scan = self.lookup("scan", body["scan"])
                 name = instance(body["name"]) if body["name"] != "" else ""
                 selected = body["selected"]
                 if (not isinstance(selected, list) or any(not isinstance(k, str) for k in selected)
@@ -1301,16 +1350,27 @@ class Server(ThreadingHTTPServer):
                     raise RequestError("请重新选择处理项目。")
                 args = body["action"], name, selected, body["backup"]
                 plan = checkup.plan(scan[2], *args)
-                ticket = self.issue("cleanup", scan[2], args, plan, ttl=180)
+                with self.lock:
+                    ticket = self.issue("cleanup", scan[2], args, plan, ttl=180)
                 return {"ticket":ticket, "name":plan[0], "changes":[checkup.LABELS[k] for k in plan[1]]}
             fields(body, ("ticket", "confirmed"), ("ticket", "confirmed"))
-            pending = self.lookup("cleanup", body["ticket"])
-            if body["confirmed"] is not True:
-                raise RequestError(checkup.DRIFT, 409)
-            self.discard(body["ticket"])
-            self.invalidate_evidence("host", pending[3][1])
+            with self.lock:
+                pending = self.lookup("cleanup", body["ticket"])
+                if body["confirmed"] is not True:
+                    raise RequestError(checkup.DRIFT, 409)
+                self.discard(body["ticket"])
+                # Restore requests carry only a backup id. The verified plan resolves its owner.
+                target = pending[4][0]
+                if target:
+                    self.invalidate_evidence("host", target)
             checkup.apply(*pending[2:])
+            if target:
+                with self.lock:
+                    self.clear_host_error(target)
             return self.scan()
+        finally:
+            with self.lock:
+                self.maintaining = False
 
     def accept(self, path, body):
         if path == "/api/accept/guide":
@@ -1328,21 +1388,47 @@ class Server(ThreadingHTTPServer):
             raise RequestError("请选择验收环境与阶段。")
         subject = (kind, name, phase)
         snapshot = None
-        with self.lock:
+
+        def check_access():
             blocked = self.maintaining and not (verify and self.maintaining == "terminal")
             if self.stopping or blocked or (not verify and (self.checking or self.thread and self.thread.is_alive())):
                 raise RequestError("请等待部署或检查完成。", 409)
-            if online or verify:
+
+        if online or verify:
+            with self.lock:
+                check_access()
                 prior = self.lookup("accept", body["ticket"])
                 if subject != prior[2]:
                     raise RequestError("验收对象或阶段不匹配。", 409)
-                try:
-                    current = acceptance.context(kind, name)
-                except hosts.INVALID + (hosts.Problem,):
-                    if kind == "host":
-                        self.invalidate_evidence(kind, name)
-                        raise RequestError(acceptance.DRIFT, 409, changed=True) from None
+                if online and (body["confirmed"] is not True or prior[4] or prior[3] is None):
+                    raise RequestError("请先检查环境并单独确认联网。", 409)
+                if kind == "host":
+                    epoch = self.host_epoch[name]
+                    pending = self.pending_online
+            # Reading the browser, network or VM state can involve slow system calls.
+            # Revalidate the lease before acting on either success or failure.
+            unavailable = False
+            try:
+                current = acceptance.context(kind, name)
+            except hosts.INVALID + (hosts.Problem,):
+                if kind != "host":
                     raise
+                unavailable = True
+        with self.lock:
+            check_access()
+            if online or verify:
+                if self.lookup("accept", body["ticket"]) is not prior:
+                    raise RequestError(acceptance.DRIFT, 409)
+                if kind == "host":
+                    # An obsolete read must not invalidate a newer browser observation.
+                    active = self.pending_online
+                    if epoch != self.host_epoch[name] or (active is not pending and
+                            any(p and p[:2] == subject[:2] for p in (pending, active))):
+                        self.discard(body["ticket"], "对应环境已变化")
+                        raise RequestError(acceptance.DRIFT, 409)
+                    if unavailable:
+                        self.invalidate_evidence(kind, name)
+                        raise RequestError(acceptance.DRIFT, 409, changed=True)
                 if current != prior[3]:
                     if kind == "host":
                         self.revoke_host_drift(name, current)
@@ -1351,8 +1437,6 @@ class Server(ThreadingHTTPServer):
                         self.discard(body["ticket"], "对应环境已变化")
                     raise RequestError(acceptance.DRIFT, 409, changed=kind == "host")
                 snapshot = prior[5]
-                if online and (body["confirmed"] is not True or prior[4] or prior[3] is None):
-                    raise RequestError("请先检查环境并单独确认联网。", 409)
             if not verify:
                 self.checking = True
                 if online:
@@ -1374,6 +1458,7 @@ class Server(ThreadingHTTPServer):
                         self.discard(body["ticket"], "对应环境已变化")
                     raise
             with self.lock:
+                check_access()
                 self.lookup("accept", body["ticket"])
             return {"current":True}
         try:
@@ -1417,7 +1502,8 @@ class Server(ThreadingHTTPServer):
                     observation["context"] = context
                     changed = self.observe_host(name, observation)["changed"]
                 ticket = self.issue("accept", subject, context, online, snapshot, ttl=180)
-            return {"items":items, "ticket":ticket, **({"changed":True} if changed else {})}
+            return {"items":items, "ticket":ticket, **({"changed":True} if changed else {}),
+                    **({"can_measure": observation.get("can_measure") is True} if kind == "host" and not online else {})}
         except hosts.INVALID + (hosts.Problem,) as error:
             if kind != "host":
                 raise
@@ -1462,6 +1548,8 @@ class Server(ThreadingHTTPServer):
                 fields(body, ("name",), ("name",))
             try:
                 return 200, self.maintain(path, body)
+            except RequestError:
+                raise
             except (hosts.Problem, release.Error, local.install.AppMismatch) as error:
                 raise RequestError(str(error), 409) from None
             except Exception:
@@ -1599,7 +1687,7 @@ class Handler(BaseHTTPRequestHandler):
                 data["changed"] = True
             if isinstance(error, ControlUnavailable):
                 data["control_blocked"] = True
-        except (TimeoutError, UnicodeError, RecursionError, ValueError):
+        except (TimeoutError, socket.timeout, UnicodeError, RecursionError, ValueError):
             code, data = 400, {"error": "请求 JSON 无效。"}
         except Exception:
             code, data = 503, {"error": "控制台暂时无法完成请求。"}

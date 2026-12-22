@@ -269,9 +269,12 @@ def host_report(name, online, guide=None, sampled=None, *, observation=None):
     icedetail = '点击「联网检测」后采样。'
     wireguard = False
     dns = '最终解析器未确认。代理收到域名也不能排除本地解析。'
+    can_measure = bool(inspected['ready'] and isolated and (ny or contract)
+                       and all(checks.get(k) is True for k in ('webrtc','network')))
+    if observation is not None:
+        observation['can_measure'] = can_measure
     if online:
-        if (not inspected['ready'] or not isolated or not (ny or contract)
-                or not all(checks.get(k) is True for k in ('webrtc','network'))):
+        if not can_measure:
             raise hosts.Problem('入口、隔离或网络配置未通过。请先完成本机检查，修复后再测。')
         if not before[-1] or before != host_snapshot(host):
             raise hosts.Problem(DRIFT)

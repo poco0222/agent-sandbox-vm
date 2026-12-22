@@ -23,7 +23,7 @@ export default function Picker({searchable, onSelect, ...props}: PickerProps) {
   };
   return searchable
     ? <SearchPicker {...props} commit={commit}/>
-    : <GlassSelect {...props} className={css.field} onValueChange={commit}/>;
+    : <GlassSelect {...props} value={props.value || null} className={css.field} onValueChange={commit}/>;
 }
 
 // The field filters the list. Only a committed option belongs in the deployment request.

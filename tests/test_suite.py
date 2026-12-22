@@ -783,6 +783,42 @@ def test_stop_failure_semantics():
         (state_dir / "env.sh").write_text(env_text, encoding="utf-8")
         return state_dir, call_log, lc_state, make_isolated_env(fake_home, fake_bin)
 
+    for enabled in (False, True):
+        with tempfile.TemporaryDirectory(prefix="asvm-bootstrap-") as td:
+            state, _, _, env = setup_sandbox(Path(td), "running_stop_fail")
+            flag = state / ".tunnel-enabled"
+            if enabled:
+                flag.touch()
+            launch = Path(td) / "bin/launchctl"
+            launch.write_text("#!/bin/sh\nexit 17\n")
+            result = run([str(state / "ctl.sh"), "tunnel-start"], env=env)
+            assert result.returncode == 17 and flag.exists() == enabled
+
+    # Stub guest SSH and the deadline in a disposable controller. Never call real SSH.
+    for prior in ("new", "enabled", "running"):
+        with tempfile.TemporaryDirectory(prefix="asvm-tunnel-") as td:
+            tmp = Path(td)
+            state, log, _, env = setup_sandbox(tmp, "running_stop_fail",
+                loaded_agents=("local.test-iso.proxy-tunnel",) if prior == "running" else ())
+            cfg = tmp / "home/.lima/test-iso/ssh.config"
+            cfg.parent.mkdir(parents=True)
+            cfg.touch()
+            flag = state / ".tunnel-enabled"
+            if prior == "enabled":
+                flag.touch()
+            ctl = state / "ctl.sh"
+            source = ctl.read_text().replace("/usr/bin/ssh -nT", "mock-ssh -nT").replace(
+                "deadline=$(($(date +%s) + 30))", "deadline=0")
+            assert "/usr/bin/ssh -nT" not in source and "mock-ssh -nT" in source
+            ctl.write_text(source)
+            ssh = tmp / "bin/mock-ssh"
+            ssh.write_text('#!/bin/sh\nfor arg do :; done\n[ "$arg" = true ]\n')
+            ssh.chmod(0o700)
+            result = run([str(ctl), "vm-start"], env=env)
+            assert result.returncode == 1 and "Timed out waiting for the VM reverse tunnel" in result.stderr, result.stderr
+            assert flag.exists() == (prior != "new")
+            assert ("launchctl bootout" in log.read_text()) == (prior == "new")
+
     # Case A: vm-stop cuts tunnel strictly BEFORE limactl stop, continues vm bootout after stop fails, returns rc=1
     with tempfile.TemporaryDirectory(prefix="agent-sandbox-stopA-") as td:
         state_dir, call_log, lc_state, iso_env = setup_sandbox(

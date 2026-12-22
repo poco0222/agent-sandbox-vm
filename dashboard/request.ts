@@ -14,6 +14,13 @@ export function vmNameError(name: string, names: string[]) {
   return names.includes(name) ? "已有同名 VM，请换个名称，或返回原环境继续部署。" : "";
 }
 
+export function hostNameError(name:string, names:string[] = []) {
+  if (names.includes(name)) return "已有同名主机环境，请换一个名称，或返回原环境继续部署。";
+  if (["env","ny","kit","legacy","custom","installers","example"].includes(name))
+    return "这个名称已保留，请换一个环境名称。";
+  return vmNameError(name, []).replace("example 为保留名称。", "");
+}
+
 export function canDeploy(probe:{result?:{egress_ip:string;timezone:string}; checking?:boolean; failure?:string}) {
   return !!probe.result?.egress_ip && !!probe.result.timezone && !probe.checking && !probe.failure;
 }
@@ -77,12 +84,13 @@ async function readNode(fields: FormData, body: Record<string, unknown>, key: "f
       if (get(key)) landing[key] = get(key);
     }
     if (["http","socks5","vless","vmess"].includes(type)) landing.tls = get("tls") !== null;
+    if (type==="vless" && value("sid") && !value("pbk")) throw new Error("填写 Short ID 时，请同时填写 Reality 公钥。");
     if (type==="vless" && value("pbk")) {
       landing.tls = true;
       landing["reality-opts"] = {"public-key":value("pbk"),"short-id":value("sid")};
       landing["client-fingerprint"] = "chrome";
-      if (get("vision") !== null) landing.flow = "xtls-rprx-vision";
     }
+    if (type==="vless" && landing.tls && get("vision") !== null) landing.flow = "xtls-rprx-vision";
     if (value("sni")) landing[["vmess","vless"].includes(type) ? "servername" : "sni"] = value("sni");
     if (type === "vmess") Object.assign(landing, {alterId:0, cipher:"auto"});
     body[key] = landing;
@@ -109,6 +117,15 @@ export function preferExisting(data:{listeners:unknown[]; notice:string}) {
 
 export function shouldMeasure(host:boolean, explicit:boolean) {
   return !host || explicit;
+}
+
+// A reload plan keeps the instructions, but only a fresh probe describes the route.
+export function routePrompt(selected:string, server:string, invalid?:string) {
+  return !selected ? "等待选择首跳" : !server ? "等待填写出口 VPS" : invalid ? "请检查出口配置" : "尚未实测";
+}
+
+export function routeExit<T extends {egress_ip?:string}>(plan:(T & {action?:string}) | undefined, measured:T | undefined) {
+  return plan?.action !== "reload" && plan?.egress_ip ? plan : measured;
 }
 
 export function hostAction(plan: {action:string; maintenance:boolean; ticket?:string; package?:string}) {

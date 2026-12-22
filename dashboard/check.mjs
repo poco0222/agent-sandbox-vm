@@ -3,17 +3,31 @@ import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { readFileSync } from "node:fs";
 import { parseLanding, parseLandingInput } from "./landing.ts";
-import { suggestVM, vmNameError, canDeploy, canRebind, deploymentRequest, ruleAddress, vmAction, hostAction, preferExisting, shouldMeasure } from "./request.ts";
+import { routePrompt, routeExit, hostNameError, suggestVM, vmNameError, canDeploy, canRebind, deploymentRequest, ruleAddress, vmAction, hostAction, preferExisting, shouldMeasure } from "./request.ts";
 
 // Keep secrets and diagnostics out of the wallpaper captured by Liquid Glass.
 const html = readFileSync(new URL("../host/status-panel.html", import.meta.url), "utf8");
 assert.ok(html.includes('</div><div id="root" data-glass-skip="">'), "Exclude the app from glass backdrop sampling");
 assert.ok(html.includes('<meta property="csp-nonce" nonce="__PANEL_NONCE__">'), "UI SDK styles need the panel nonce");
 
+assert.match(hostNameError("studio",["studio"]),/同名主机/);
+assert.equal(hostNameError("studio",["other"]),"");
+for (const name of ["env","ny","kit","legacy","custom","installers","example","work--2","A"]) assert.ok(hostNameError(name));
+assert.equal(hostNameError("work-2"),"");
 assert.equal(suggestVM([]),"sandbox");
 assert.equal(suggestVM(["sandbox","sandbox-2","sandbox-4"]),"sandbox-3");
 for (const name of ["","example","sandbox","test-","1abc","a--b","A","z".repeat(33)]) assert.ok(vmNameError(name,["sandbox"]));
 assert.equal(vmNameError("sandbox-2",["sandbox"]),"");
+assert.equal(routePrompt("",""),"等待选择首跳");
+assert.equal(routePrompt("node",""),"等待填写出口 VPS");
+assert.equal(routePrompt("node","server","端口无效"),"请检查出口配置");
+assert.equal(routePrompt("node","server"),"尚未实测");
+const reloadPlan = {action:"reload",egress_ip:"192.0.2.7",timezone:"UTC"};
+assert.equal(routeExit(reloadPlan,undefined),undefined,"retry in progress or failed must hide old exit");
+for (const exit of [{egress_ip:"192.0.2.7",timezone:"Asia/Tokyo"},{egress_ip:"192.0.2.8",timezone:"UTC"}])
+  assert.equal(routeExit(reloadPlan,exit),exit);
+const confirmedPlan={...reloadPlan,action:"publish"};
+assert.equal(routeExit(confirmedPlan,undefined),confirmedPlan);
 const measured = {result:{egress_ip:"192.0.2.1", timezone:"Asia/Tokyo"}};
 assert.equal(canDeploy(measured), true);
 for (const result of [{}, {egress_ip:"192.0.2.1"}, {timezone:"UTC"}]) assert.equal(canDeploy({result}), false);
@@ -39,7 +53,7 @@ globalThis.document = {
     return {content: name.includes("panel-mode") ? mode : "nonce", remove() {}};
   }
 };
-const { createPanel, exitMatches, showVMCommand, hostCheckState, hostGroupIssue, restrictedCoreItem, hostCommandChecked, hostLaunchIssue, hostExitStatus, canChangeHostHandler, hostNeedsDeployment, timezoneState, previousExit, rememberExit } = await import("./panel.js");
+const { buildCheckDetails, counts, reportedChecks, gatedRuntimeIds, allCheckIds, createPanel, exitMatches, showVMCommand, hostCheckState, hostGroupIssue, restrictedCoreItem, hostCommandChecked, hostLaunchIssue, hostExitStatus, canChangeHostHandler, hostNeedsDeployment, timezoneState, previousExit, rememberExit } = await import("./panel.js");
 rememberExit("host/work", {...measured.result, meta:{city:"Tokyo",loc:"0,0"}, ticket:"private"}, "部署前实测");
 assert.equal(previousExit("vm/work"), undefined);
 assert.equal(previousExit("host/work").meta.city, "Tokyo");
@@ -61,10 +75,10 @@ for (const state of ["failed","action_required"]) {
 }
 for (const change of [{state:"running"}, {deployed:false}, {control_blocked:true}, {record_error:true}])
   assert.equal(canRebind({...launchable,...change}),false);
-const readyHome = {local:{checks:{vm:{status:"pass"},claude_binary:{status:"pass"}}}, readiness:{item:launchable}};
+const readyHome = {local:{checks:{vm:{status:"pass"},claude_binary:{status:"pass"}}}, readiness:{item:launchable,canVerify:true}};
 assert.equal(showVMCommand(readyHome), true);
 for (const change of [{managed:false}, {state:"failed"}, {control_blocked:true}, {readiness:"failed"}])
-  assert.ok(!showVMCommand({...readyHome, readiness:{item:{...launchable,...change}}}));
+  assert.ok(!showVMCommand({...readyHome, readiness:{item:{...launchable,...change},canVerify:true}}));
 for (const change of [{opRunning:true}, {isolationWarning:true}, {localError:"stale"},
   {local:{checks:{vm:{status:"stopped"}}}}, {local:{checks:{vm:{status:"pass"}, firewall:{status:"fail"}}}}])
   assert.ok(!showVMCommand({...readyHome, ...change}));
@@ -196,6 +210,7 @@ for (const change of [{expired:true}, {vm:"Stopped"}, {vm:"unknown"}, {vm:"Broke
 
 mock.timers.enable({apis:["setTimeout","setInterval"]});
 const settle = () => new Promise(resolve => setImmediate(resolve));
+let broken = false;
 let generation = 1, running = true, locked = false, readiness = "ready", requests = 0;
 let finish, readySignal;
 const panel = createPanel("legacy");
@@ -204,8 +219,8 @@ globalThis.fetch = async (path, {signal}) => {
   if (path === "/api/instances")
     return Response.json({instances:[{env:"legacy", deployed:true, state:"idle", readiness}]});
   if (path === "/api/panel/status")
-    return Response.json({checks:{vm:{status:running ? "pass" : "stopped"}}, panel:{writable:true, generation}});
-  if (path === "/api/panel/summary") return Response.json({...summary, readiness});
+    return Response.json({checks:{vm:broken ? {status:"fail",value:"Broken"} : {status:running ? "pass" : "stopped"}}, panel:{writable:true, generation}});
+  if (path === "/api/panel/summary") return Response.json({...summary, vm:broken ? "Broken" : running ? "Running" : "Stopped", readiness});
   if (path === "/api/panel/operation")
     return Response.json({generation, external_lock:locked});
   if (path === "/api/ready") {
@@ -256,6 +271,20 @@ await restart;
 await settle();
 assert.equal(snapshot().item.readiness, "unverified");
 assert.equal(snapshot().canVerify, true);
+broken=true;
+mock.timers.tick(5000);
+await settle();
+assert.equal(panel.getSnapshot().local.checks.vm.value,"Broken");
+assert.equal(snapshot().canVerify,false);
+broken=false;
+running=false;
+mock.timers.tick(5000);
+await settle();
+assert.equal(panel.getSnapshot().local.checks.vm.status,"stopped");
+running=true;
+mock.timers.tick(5000);
+await settle();
+assert.equal(snapshot().canVerify,true);
 const external = snapshot().verify();
 locked = true;
 finish();
@@ -378,7 +407,15 @@ route.dispose();
   for (const checked_at of [undefined, "invalid", new Date(Date.now()-301000).toISOString()])
     assert.ok(!exitMatches({...matching,checked_at},{checks:local}));
   const hit = [], statuses = [];
-  let mismatch = false, conflict;
+  const stoppedBinary=buildCheckDetails("claude_binary",{checks:{vm:{status:"stopped"},claude_binary:{status:"not_run"}}});
+  assert.equal(stoppedBinary.glance,"");
+  assert.equal(stoppedBinary.rows[0][1],"VM 已停止");
+  for (const status of ["pass","fail","unknown",undefined]) {
+    const checks = status ? {claude_binary:{status}} : {};
+    for (const ids of [gatedRuntimeIds,allCheckIds])
+      assert.equal(reportedChecks(ids,checks).includes("claude_binary"), !!status);
+  }
+  let mismatch = false, conflict, outage;
   globalThis.fetch = async (path,{body})=>{
     if (path!=="/api/instances") assert.deepEqual(JSON.parse(body),{env});
     const checked_at = new Date().toISOString();
@@ -396,6 +433,8 @@ route.dispose();
     if (path==="/api/panel/operation") return Response.json({generation:epoch});
     if (path==="/api/panel/summary") return Response.json({...summary,...verification});
     hit.push(path);
+    if (path===outage) return Response.json({error:path.endsWith("egress") ? "collector_unavailable" : "timeout"},
+      {status:path.endsWith("egress") ? 503 : 504});
     if (path===conflict) return Response.json({error:"host_deployment_in_progress"},{status:409});
     if (path==="/api/ready") {
       stamp = checked_at;
@@ -407,7 +446,7 @@ route.dispose();
         stamp=undefined; // observe_panel clears the server readiness stamp on an exit failure.
         return Response.json({status:"fail",actual:{...valid,ip:"192.0.2.8"},expected:valid,checked_at,generation:epoch});
       }
-      return Response.json({status:actual ? "pass" : "fail",actual,expected:valid,checked_at,generation:epoch});
+      return Response.json({status:actual ? "pass" : "fail",reason:actual ? "matched" : "ip_mismatch",actual,expected:valid,checked_at,generation:epoch});
     }
     if (path==="/api/panel/firefox-audit-stun") return Response.json({mode:"stun",status:"ok",
       webrtc:{state:rtcState},invocation_id:"same",generation:epoch,checked_at});
@@ -424,6 +463,15 @@ route.dispose();
   await tab.refresh(); await other.refresh(); await settle();
   assert.deepEqual(hit,[]);
   assert.equal(showVMCommand(view()),true);
+  const goodFetch=globalThis.fetch;
+  globalThis.fetch=async(path,options)=>path==="/api/instances" ?
+    Response.json({error:"读取失败"},{status:503}) : goodFetch(path,options);
+  await tab.refresh(); await settle();
+  assert.equal(showVMCommand(view()),false);
+  mock.timers.tick(5000);
+  await settle();
+  assert.equal(showVMCommand(view()),false,"a passive poll cannot restore an older deployment");
+  globalThis.fetch=goodFetch;
   local.claude_binary.status="unknown";
   await tab.refresh(); await settle();
   assert.equal(showVMCommand(view()),false);
@@ -434,6 +482,34 @@ route.dispose();
   assert.equal(showVMCommand(view()),false,"older collectors cannot prove the CLI version");
   local.claude_binary={status:"pass"};
   assert.equal((await run()).tone,"pass");
+  local.guest_tz.system_tz="";
+  const incompleteZone=await run();
+  assert.equal(incompleteZone.tone,"unknown");
+  assert.match(incompleteZone.note,/出口未确认匹配/);
+  assert.equal(hit.at(-1),"/api/panel/egress");
+  local.guest_tz.system_tz=valid.timezone;
+  const previous=view().lastSample;
+  globalThis.fetch=async()=>Response.json({error:"正在执行维护，请稍后操作。"},{status:409});
+  await view().probe();
+  assert.equal(view().lastSample,previous);
+  assert.match(view().probeError,/维护/);
+  globalThis.fetch=async()=>{throw new TypeError("disconnected");};
+  await view().probe();
+  assert.match(view().probeError,/asvm/);
+  assert.equal(view().lastSample,previous);
+  globalThis.fetch=goodFetch;
+  outage="/api/panel/egress";
+  const noExit=await run();
+  assert.equal(noExit.exit.reason,"collector_unavailable");
+  assert.deepEqual(noExit.exit.expected,valid);
+  assert.equal(noExit.exit.actual,undefined);
+  assert.match(noExit.note,/无法获取状态/);
+  assert.equal(hit.at(-1),outage);
+  outage="/api/panel/firefox-audit-stun";
+  const noAudit=await run();
+  assert.equal(noAudit.audit.reason,"timeout");
+  assert.match(noAudit.note,/超时/);
+  outage=undefined;
   for (conflict of ["/api/ready","/api/panel/egress","/api/panel/firefox-audit-stun"]) {
     const {lastSample, firefoxAudit}=view();
     const blocked=await run();
@@ -567,6 +643,7 @@ route.dispose();
 }
 
 globalThis.window = Object.assign(new EventTarget(), {setTimeout, clearTimeout, setInterval, clearInterval});
+globalThis.document = Object.assign(new EventTarget(), {hidden:false,querySelector:document.querySelector});
 let completeValidation;
 let validations = 0;
 const invalid = [];
@@ -593,6 +670,20 @@ cancel();
 completeValidation();
 await settle();
 assert.equal(invalid.length,1);
+for (const source of ["focus","visibilitychange"]) {
+  let finish, calls=0, expired=false;
+  globalThis.fetch=async()=>++calls===1 ? new Promise(resolve=>{finish=resolve;}) : Response.json({current:false});
+  const end=restored.watchAcceptance({},Date.now()+180000,()=>{expired=true;});
+  const target=source==="focus" ? window : document;
+  target.dispatchEvent(new Event(source));
+  target.dispatchEvent(new Event(source));
+  assert.equal(calls,1);
+  finish(Response.json({current:true}));
+  await settle();
+  assert.equal(calls,2);
+  assert.equal(expired,true);
+  end();
+}
 const watched = {kind:"vm",name:"demo",ticket:"watched"};
 const observed = [];
 globalThis.fetch = async (path, {body}) => {
@@ -634,7 +725,11 @@ const peer=restored.evidenceChannel({name:"work"});
 const unrelated=restored.evidenceChannel({name:"elsewhere"});
 unrelated.postMessage(null);
 await settle();
-assert.equal(samples.at(-1)[0],0);
+assert.equal(samples.at(-1)[0],undefined,"a pre-focus response must not display a launch command");
+replies.shift()();
+await settle();
+assert.deepEqual(samples.at(-1),[0,true]);
+window.dispatchEvent(new Event("focus"));
 peer.postMessage(null);
 await settle();
 assert.equal(samples.at(-1)[0],undefined);
@@ -923,6 +1018,13 @@ pair.set("vision","on");
 pair.delete("password");
 assert.deepEqual((await deploymentRequest(pair)).landing,{type:"vless",server:"relay.example",port:1080,tls:true,
   "reality-opts":{"public-key":"demo","short-id":""},"client-fingerprint":"chrome",flow:"xtls-rprx-vision"});
+pair.delete("pbk");
+pair.set("tls","on");
+assert.equal((await deploymentRequest(pair)).landing.flow,"xtls-rprx-vision");
+pair.delete("vision");
+assert.equal((await deploymentRequest(pair)).landing.flow,undefined);
+pair.set("sid","12");
+await assert.rejects(deploymentRequest(pair),/Reality 公钥/);
 console.log("PASS · separate first and landing VPS credentials, links, file import and manual fields");
 fields.set("landing-link","bad");
 await assert.rejects(deploymentRequest(fields),/未能识别/);
@@ -1059,7 +1161,12 @@ assert.equal(switchedToNy.current, nyReady);
 assert.equal(switchedToNy.configuring, false);
 assert.equal(view([nyReady, workReady], {selected:"ny", adding:true}).current, nyReady);
 assert.equal(view([nyReady, workReady], {selected:"ny", editing:true}).configuring, false);
-assert.equal(view([nyReady, workReady], {selected:"missing"}).current, workReady);
+assert.equal(view([nyReady, workReady], {selected:"missing"}).current, undefined);
+for (const hosts of [[],[workPending],[nyReady,workPending]]) {
+  const missing=view(hosts,{selected:"missing",editing:true,statusName:"work-2"});
+  assert.equal(missing.current,undefined);
+  assert.equal(missing.configuring,false);
+}
 
 const resumePriority = view([nyReady, workReady, workPending], {statusName:"work-2"});
 assert.equal(resumePriority.current, workPending);
@@ -1158,3 +1265,20 @@ rememberExit("host/ny", {egress_ip:"198.51.100.7", timezone:"America/New_York", 
 assert.equal(previousExit("host/ny").egress_ip, "198.51.100.7");
 assert.equal(previousExit("host/work").egress_ip, "192.0.2.1");
 console.log("PASS · host launch proof, focus invalidation, incomplete installs, historical IP, NY home view, unified host cards and isolation");
+
+const offlineChecks={vm:{status:"stopped"},vm_agent:{status:"info"},tunnel_agent:{status:"info"}};
+assert.equal(counts(offlineChecks,Object.keys(offlineChecks)), "0 / 3 项通过 · 3 项未检测");
+assert.match(counts(offlineChecks,["absent"]),/1 项未知/);
+
+// Revocation changes module state, so exercise it after all writable cases.
+globalThis.fetch=async path=>path.endsWith("/status")
+  ? Response.json({environment:"revoked",checks:{vm:{status:"pass"}},panel:{writable:true}})
+  : Response.json({error:"write_forbidden"},{status:403});
+const revoked=createPanel("revoked",false);
+await revoked.refresh();
+assert.equal(revoked.getSnapshot().canControl,true);
+await revoked.getSnapshot().setAutoEgress(true);
+assert.equal(revoked.getSnapshot().probeError,"write_forbidden");
+assert.equal(revoked.getSnapshot().canControl,false);
+revoked.dispose();
+console.log("PASS · stopped check counts and control revocation");

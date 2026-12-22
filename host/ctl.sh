@@ -151,9 +151,15 @@ client_probe() {
 
 tunnel_start() {
   client_probe
+  created_flag=0
+  [ -e "$tunnel_flag" ] || created_flag=1
   (umask 077 && : >"$tunnel_flag")
   if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
-    launchctl bootstrap "$domain" "$plist"
+    launchctl bootstrap "$domain" "$plist" || {
+      bootstrap_rc=$?
+      if [ "$created_flag" -eq 1 ]; then rm -f "$tunnel_flag"; fi
+      return "$bootstrap_rc"
+    }
   fi
   if ! agent_status "$label" >/dev/null 2>&1; then
     launchctl kickstart "$domain/$label" >/dev/null 2>&1 || true
@@ -1734,10 +1740,18 @@ os.execve(cli[1], [cli[0]], os.environ)'"
       sleep 1
     done
 
+    # A retry must not tear down a tunnel that was already enabled or running.
+    new_tunnel=1
+    if [ -e "$tunnel_flag" ] || agent_status "$label" >/dev/null 2>&1; then
+      new_tunnel=0
+    fi
     tunnel_start
     deadline=$(($(date +%s) + 30))
     until agent_status "$label" >/dev/null && tunnel_listening >/dev/null 2>&1; do
       if [ "$(date +%s)" -ge "$deadline" ]; then
+        if [ "$new_tunnel" -eq 1 ]; then
+          tunnel_stop || printf 'Could not unload the new tunnel. Run tunnel-stop again.\n' >&2
+        fi
         printf 'Timed out waiting for the VM reverse tunnel on 127.0.0.1:%s.\n' "$vm_tunnel_port" >&2
         exit 1
       fi

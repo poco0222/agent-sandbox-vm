@@ -31,6 +31,22 @@ class CheckTests(ConsoleTestCase):
         self.source = self.home / '.claude/stats-cache.json'
         self.notes = self.home / '.claude/cache/changelog.md'
 
+    def test_scan_releases_lock_but_excludes_writes(self):
+        scan = checkup.scan
+        def inspect(flags):
+            acquired = []
+            def probe():
+                with self.server.lock:
+                    acquired.append(self.server.busy())
+            thread = Thread(target=probe)
+            thread.start()
+            thread.join(2)
+            self.assertEqual(acquired, ["checkup"])
+            return scan(flags)
+        with patch.object(checkup, "scan", side_effect=inspect):
+            self.post("checkup/scan")
+        self.assertFalse(self.server.busy())
+
     def prepare(self, selected=('stats',)):
         scan = self.post('checkup/scan')
         return dict(scan=scan['scan'], action='cache',name='',selected=list(selected),backup='')
@@ -296,7 +312,12 @@ class ResetTests(HostCase):
         self.assertTrue(runtime.webrtc(self.profile))
         self.assertFalse((self.profile/'fixture').exists())
         restore=self.post('checkup/preview',dict(scan=data['scan'],action='restore',name='',selected=[],backup=data['backups'][0]['id']))
+        with self.server.lock:
+            old = self.server.issue('accept', ('host', 'work'), None, True, None)
+            other = self.server.issue('accept', ('host', 'other'), None, True, None)
         self.post('checkup/apply',dict(ticket=restore['ticket'],confirmed=True))
+        self.assertNotIn(old, self.server.tickets)
+        self.assertIn(other, self.server.tickets)
         self.assertEqual((self.profile/'fixture').read_bytes(),b'previous')
 
     def test_reset_recheck_rollback(self):

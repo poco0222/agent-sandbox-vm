@@ -252,7 +252,7 @@ export function ExitReport({ state }) {
       </>
     ) : s.purity.status === "scored" ? "此记录未保存来源，可重新检测" : "未取得来源明细";
   }
-  const history = expired(s) || state.opRunning || state.busy === "probe";
+  const history = expired(s) || state.localError || state.local?.checks?.vm?.status === "stopped" || state.opRunning || state.busy === "probe";
   const source =
     s.status === "not_run"
       ? "Lima"
@@ -358,7 +358,7 @@ export function FirefoxArea({ state, disabled, open }) {
     pending = state.busy.startsWith("firefox-");
   const stopped = state.local?.checks?.vm?.status === "stopped",
     old = Boolean(
-      a && (a.stale || pending || state.opRunning || state.localError),
+      a && (a.stale || pending || stopped || state.opRunning || state.localError),
     );
   const mode = a?.mode === "stun" ? "含公网 STUN" : "仅本地采样";
   const hits = v.signals.filter(
@@ -538,7 +538,7 @@ export function FirefoxReport({ state }) {
     dev = a.device || {},
     env = extractEnvChecksMap(a);
   const historical =
-    a.stale || state.busy.startsWith("firefox-") || state.opRunning || state.localError;
+    a.stale || state.local?.checks?.vm?.status === "stopped" || state.busy.startsWith("firefox-") || state.opRunning || state.localError;
   const mode = a.mode === "stun" ? "含公网 STUN" : "仅本地";
   const summary = v.error
     ? v.reason
@@ -549,13 +549,15 @@ export function FirefoxReport({ state }) {
     <>
       <p className="report-summary">
         {historical ? "上次样本 · " : ""}
+        {a.webrtc?.state==="fail" && <><strong className="problem">WebRTC 发现 IP 候选，隔离检查未通过。</strong><br/></>}
         {mode} · {summary} · {time(a.checked_at)}
       </p>
       {!v.error && (
         <>
           <div className="report-columns">
             <div>
-              <h3>加权环境信号</h3>
+              <h3>加权环境信号 <small className="signal-hint">左右滑动查看全部列</small></h3>
+              <div className="signal-scroll" role="region" aria-label="加权环境信号" tabIndex={0}>
               <table className="signals">
                 <thead>
                   <tr>
@@ -582,13 +584,14 @@ export function FirefoxReport({ state }) {
                             : "—"}
                         </td>
                         <td className={st === "hit" ? "problem" : ""}>
-                          {st === "unknown" && /^webrtc/i.test(sig.id) ? "不计分" : signalBadgeInfo(st)[0]}
+                          {st === "unknown" && /^webrtc/i.test(sig.id) ? (a.webrtc?.state === "pass" ? "不计分" : "无法确认") : signalBadgeInfo(st)[0]}
                         </td>
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
+              </div>
             </div>
             <div>
               <h3>自动化特征 · 不计分</h3>

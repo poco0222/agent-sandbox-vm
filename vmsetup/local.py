@@ -334,6 +334,8 @@ def status(name=None):
             if not isinstance(record, dict) or (name and record.get("name") != name):
                 raise ValueError
             result = progress(record)
+            if record["code"] == "quit":
+                result["quit_required"] = True
             if record["code"] in ("reload", "reopen", "manual"):
                 result["reload_required"] = True
             # Older unnamed progress predates managed environments.
@@ -350,8 +352,10 @@ def status(name=None):
                 result.update(state="action_required", message=MESSAGES["interrupted"])
             if "action" in record:  # Older ledgers only identify the current operation.
                 result["steps"] = progress_steps(record, result)
-            if idle and record.get("dependencies") and result["state"] == "action_required":
-                package = deps.CLI if record["code"] == "installed" else record["code"]
+            if idle and record.get("dependencies") and result["state"] in ("action_required", "failed"):
+                package = record.get("package") or (deps.CLI if record["code"] == "installed" else record["code"])
+                if package not in deps.DOWNLOADS and all(deps.installed(k) for k in deps.DOWNLOADS):
+                    return {"state": "idle"}
                 if package in deps.DOWNLOADS and deps.installed(package):
                     return {"state": "idle"}
             if not idle and not name and result["state"] != "running":
@@ -379,6 +383,8 @@ def run(request, expected_signature):
         require_records(host.name if host else None)
         record = {"name": host.name} if host else {"dependencies": True}
         record["action"] = expected_signature.public["action"]
+        if record["action"] == "install":
+            record["package"] = expected_signature.public["package"]
 
         def save(step, state="running", code=None):
             record.update(step=step, state=state, code=code or step)

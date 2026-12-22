@@ -22,6 +22,7 @@
   font-weight:480;
   padding-inline:1rem;
 }
+.field button[role=combobox] [data-placeholder] { color:var(--muted); }
 .control { padding-right:.3rem; }
 .control:focus-within { outline:2px solid var(--focus); outline-offset:2px; }
 /* A growing menu fades out its trigger. The search field is still editable while open. */

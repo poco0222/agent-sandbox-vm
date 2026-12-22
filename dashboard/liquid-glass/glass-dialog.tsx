@@ -62,6 +62,8 @@ export type GlassDialogTriggerProps = {
   Omit<ComponentProps<typeof DialogTrigger>, 'children' | 'className' | 'render'>
 
 export type GlassDialogContentProps = {
+  /** Use an opaque surface for text panels, available before the first glass capture. */
+  solid?: boolean
   children?: ReactNode
   className?: string
   /** How dark the page goes behind the dialog, 0–1 (default 0.3). `0` leaves it as it is, and so does `modal={false}`. */
@@ -103,6 +105,9 @@ const PANE_DARK = { tintColor: '#000000', borderColor: '#ffffff', borderAlpha: 0
  * while it fades up. Out: it sinks to 97% and goes, in a quarter of the time.
  */
 // (One literal: Tailwind reads class names from the source as they are written.)
+// Reading surfaces must occlude text behind them even during the opening frame.
+const SOLID_MOTION =
+  'transition-[scale] duration-150 ease-out data-[starting-style]:scale-[0.98] data-[ending-style]:scale-[0.98] motion-reduce:transition-none motion-reduce:scale-100!'
 const MOTION =
   '[transition:opacity_.2s_ease-out,scale_.6s_linear(0,0.094,0.303,0.54,0.752,0.914,1.02,1.076,1.094,1.089,1.07,1.048,1.027,1.011,1,0.993,0.991,0.991,0.993,0.995,1)] data-[starting-style]:scale-[0.92] data-[starting-style]:opacity-0 data-[ending-style]:scale-[0.97] data-[ending-style]:opacity-0 data-[ending-style]:[transition:opacity_.15s_cubic-bezier(0.23,1,0.32,1),scale_.15s_cubic-bezier(0.23,1,0.32,1)] motion-reduce:scale-100!'
 /**
@@ -169,7 +174,7 @@ export function GlassDialogTrigger({ children, asChild = false, className, mater
  * 28rem wide at most (20rem for an alert); it is never a scroll box itself (the glass is drawn a little past its
  * edge), so long content scrolls in an element of its own inside (`min-h-0 overflow-y-auto`).
  */
-export function GlassDialogContent({ children, className = '', dim = DIM, tint = TINT, blur = BLUR, optics, inline = false, onKeyDown, ...rest }: GlassDialogContentProps) {
+export function GlassDialogContent({ solid = false, children, className = '', dim = DIM, tint = TINT, blur = BLUR, optics, inline = false, onKeyDown, ...rest }: GlassDialogContentProps) {
   const modal = useContext(Modal)
   const parts = useContext(Parts)
   const { Backdrop: DialogBackdrop, Content: DialogContent } = parts
@@ -180,6 +185,7 @@ export function GlassDialogContent({ children, className = '', dim = DIM, tint =
   )
   const place = inline ? 'absolute z-50' : 'fixed'
   const within = inline ? 'max-h-[calc(100%-2rem)]' : 'max-h-[calc(100dvh-2rem)]'
+  const surface = `group/glass ${place} inset-0 m-auto flex h-fit ${within} ${WIDTH[parts === ALERT ? 'alert' : 'dialog']} ${PANE_LAYOUT} overflow-visible! text-[15px] outline-none ${solid ? SOLID_MOTION : MOTION} ${className}`
   return (
     <>
       {modal !== false && dim > 0 && (
@@ -201,12 +207,12 @@ export function GlassDialogContent({ children, className = '', dim = DIM, tint =
           }
           onKeyDown?.(event)
         }}
-        render={
+        render={solid ? <div className={surface}/> :
           <GlassCard
             tint={tint}
             blur={blur}
             optics={glass}
-            className={`group/glass ${place} inset-0 m-auto flex h-fit ${within} ${WIDTH[parts === ALERT ? 'alert' : 'dialog']} ${PANE_LAYOUT} overflow-visible! text-[15px] outline-none ${MOTION} ${className}`}
+            className={surface}
           />
         }
         {...rest}

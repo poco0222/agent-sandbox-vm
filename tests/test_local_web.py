@@ -18,6 +18,24 @@ class LocalTests(HostCase):
         super().setUp()
         self.directory = self.mac.state / "web"
 
+    def test_local_error_expires_when_record_changes(self):
+        self.server.local_job = {"ticket": "fixture", "running": True}
+        with patch.object(local, "run", side_effect=local.Problem("部署失败")), \
+                patch.object(local, "status", return_value={"state": "idle"}) as status:
+            self.server.run_local({}, None)
+            self.assertEqual(self.post("local/status")["message"], "部署失败")
+            status.return_value = {"state": "complete", "name": "work"}
+            self.assertEqual(self.post("local/status"), status.return_value)
+            status.return_value = {"state": "idle"}
+            self.assertEqual(self.post("local/status"), status.return_value)
+
+    def test_named_early_failure_identifies_target(self):
+        self.server.local_job = dict(name="studio", running=False, error="中断", base_status={"state":"idle"})
+        with patch.object(local, "status", return_value={"state":"idle"}):
+            result = self.post("local/status")
+        self.assertEqual(result["name"], "studio")
+        self.assertTrue(result["early"])
+
     def test_terminal_uses_managed_launcher_and_private_workspace(self):
         host = self.deploy("work")
         body = dict(kind="host", name="work", confirmed=True)
@@ -235,6 +253,19 @@ class LocalTests(HostCase):
             self.assertEqual(self.run_stage(ready)['state'], 'complete')
             verify.assert_called_once()
         self.assertEqual(host.owner.read_bytes(), original)
+
+    def test_quit_before_write_requires_fresh_maintenance_confirmation(self):
+        body = self.compatible_script_request(reserved=False)
+        plan = self.post("local/prepare", body)
+        self.assertTrue(plan["relaunch"])
+        with patch.object(local.clash, "apply_network", side_effect=local.runtime.SetupError("更新扩展引用前请退出")):
+            status = self.run_stage(plan)
+        self.assertTrue(status["quit_required"])
+        self.assertNotIn("reload_required", status)
+        retry = self.post("local/prepare", dict(body, resume=True))
+        self.assertEqual(retry["action"], "listener")
+        self.assertTrue(retry["maintenance"])
+        self.assertNotEqual(retry["ticket"], plan["ticket"])
 
     def test_script_auto_write_requires_reload_and_does_not_rewrite(self):
         from vmsetup import network
@@ -470,6 +501,21 @@ class LocalTests(HostCase):
         self.post("local/run", {**start, "ticket": retry["ticket"]}, expected=409)
         self.assertEqual(self.post("local/status")["state"], "complete")
         self.engine.release.set()
+
+    def test_manual_install_clears_dependency_failure(self):
+        chrome = self.mac.chrome / "Contents/MacOS/Google Chrome"
+        chrome.unlink()
+        for stage in ("prepare", "open"):
+            plan = self.post("local/preview", {"dependencies":True})
+            target = (patch.object(local, "run", side_effect=local.Problem("准备失败")) if stage == "prepare"
+                      else patch.object(local.deps, "open_installer", side_effect=OSError))
+            with target:
+                self.post("local/run", {"ticket":plan["ticket"], "maintenance":False,
+                                        "package":plan["package"]}, expected=202)
+                self.server.thread.join(8)
+            self.assertEqual(self.post("local/status")["state"], "failed")
+            with patch.object(local.deps, "installed", return_value=True):
+                self.assertEqual(self.post("local/status")["state"], "idle")
 
     def test_managed_installer_consent_and_retention(self):
         host = self.mac

@@ -158,7 +158,7 @@ const envCheckMeta = [
   ["chrome-object", "window.chrome 对象"],
   ["notification-permission", "通知权限一致性"]
 ];
-const runtimeIds = ["vm", "vm_agent", "browser"];
+const runtimeIds = ["vm", "vm_agent", "claude_binary", "browser"];
 const networkIds = [
   "host_proxy", "tunnel_agent", "tunnel_listener", "firewall",
   "nftables.service", "systemd-networkd.service", "mihomo.service",
@@ -174,7 +174,38 @@ const isolationIds = [
   "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
   "systemd_hardening", "claude_env_hygiene", "mount_boundary"
 ];
-const gatedRuntimeIds = ["vm", "vm_agent"];
+const gatedRuntimeIds = ["vm", "vm_agent", "claude_binary"];
+export function counts(checks, ids, overall = false) {
+  const tally = { pass: 0, fail: 0, unknown: 0, not_run: 0 };
+  for (const id of ids) {
+    const s = checks[id]?.status;
+    if (s === "warn" || s === "fail") tally.fail++;
+    else if (s === "stopped" || s === "not_run" || s === "info") tally.not_run++;
+    else if (s === "pass") tally.pass++;
+    else tally.unknown++;
+  }
+  const all = tally.pass === ids.length;
+  return [
+    all
+      ? tally.pass + " 项" + (overall ? "必检" : "") + "通过"
+      : tally.pass +
+        " / " +
+        ids.length +
+        " 项" +
+        (overall ? "必检" : "") +
+        "通过",
+    tally.fail && tally.fail + " 项异常",
+    tally.unknown && tally.unknown + " 项未知",
+    tally.not_run && tally.not_run + " 项未检测",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+// Legacy standalone collectors predate the binary check.
+export function reportedChecks(ids, checks) {
+  return checks && Object.hasOwn(checks, "claude_binary") ? ids : ids.filter(id => id !== "claude_binary");
+}
 const gatedGuestIds = [
   "guest_tz", "guest_locale", "dns_isolation", "ipv6_isolation",
   "systemd_hardening", "claude_env_hygiene", "mount_boundary"
@@ -350,9 +381,9 @@ function buildCheckDetails(id, local) {
   let glance = check.status === "not_run" ? "" : evidence;
   let extra = check.pid ? [["进程 PID", String(check.pid), "mono"]] : [];
 
-  if (id === "claude_binary") {
+  if (id === "claude_binary" && check.status !== "not_run") {
     evidence = glance = check.status === "pass" ? "2.1.332 已核验" : check.status === "fail" ? "未找到合规程序" :
-      local?.checks?.claude_binary ? "无法确认版本" : "当前采集器未提供这项结果";
+      check.outdated ? "控制脚本过旧" : local?.checks?.claude_binary ? "无法确认版本" : "当前采集器未提供这项结果";
   }
   if (id === "browser" && check.invocation_id) {
     extra.push(["会话 Invocation", String(check.invocation_id), "mono"]);
@@ -501,7 +532,7 @@ export function exitMatches(sample, local) {
 export function showVMCommand(state) {
   const checks = state.local?.checks;
   const item = state.readiness.item;
-  return checks?.vm?.status === "pass" && !state.opRunning && !state.opSubmitting && !state.isolationWarning &&
+  return state.readiness.canVerify === true && checks?.vm?.status === "pass" && !state.opRunning && !state.opSubmitting && !state.isolationWarning &&
     !state.localError && !state.recordError && checks.claude_binary?.status === "pass" &&
     item?.managed && item.deployed && !item.control_blocked && !item.record_error &&
     !["running","failed","action_required"].includes(item.state) && item.readiness !== "failed" &&
@@ -727,9 +758,14 @@ export function createPanel(env, probeOnOpen = true) {
   const controller = new AbortController();
   const { signal } = controller;
   async function request(path, write = false) {
-    const data = await panelRequest(path, env, signal, write, channel);
-    signal.throwIfAborted();
-    return data;
+    try {
+      const data = await panelRequest(path, env, signal, write, channel);
+      signal.throwIfAborted();
+      return data;
+    } catch (error) {
+      if (error.payload?.error === "write_forbidden" && !signal.aborted) forgetToken();
+      throw error;
+    }
   }
 
   let inspection;
@@ -804,7 +840,7 @@ export function createPanel(env, probeOnOpen = true) {
   let snapshot;
   function render() {
     if (signal.aborted) return;
-    const readiness = {item: instance, checking, error: readinessError, canVerify: canVerifyReadiness(), verify: verifyReadiness};
+    const readiness = {item: instance, loaded: readinessLoaded, checking, error: readinessError, canVerify: canVerifyReadiness(), verify: verifyReadiness};
     const blocker = !recordError && local?.checks?.vm?.status === "pass" && routeContext(local).blocker;
     if (inspection && !inspection.running && (inspection.exit?.stale || inspection.audit?.stale ||
         localError || recordError || isOpRunning() || opSubmitting ||
@@ -879,13 +915,14 @@ export function createPanel(env, probeOnOpen = true) {
     async function watch() {
       try {
         if (!await sameLifecycle(scope)) return;
-        if (instance && !checking) {
+        if (readinessLoaded && instance && !checking) {
           const previous = instance;
           const summary = await api("panel/summary", {env}, scope);
           if (scope.aborted) return;
           if (!checking && previous === instance) {
-            if (["Running","Stopped"].includes(summary.vm) &&
-                (summary.vm === "Running") !== (local.checks?.vm?.status === "pass")) {
+            const vm = local.checks?.vm;
+            const current = vm?.status === "pass" ? "Running" : vm?.status === "stopped" ? "Stopped" : vm?.value;
+            if (["Running","Stopped","Broken"].includes(summary.vm) && summary.vm !== current) {
               if (inspection) inspection.stale = true;
               markPreviousSamples();
               refresh({forceAfterOp:true});
@@ -1118,8 +1155,7 @@ export function createPanel(env, probeOnOpen = true) {
           pendingRefreshAfterOp = true;
         }
       } else {
-        if (payload?.error === "write_forbidden" && !signal.aborted) forgetToken();
-        const code = Object.hasOwn(text, error.message)
+        const code = error.service || Object.hasOwn(text, error.message)
           ? error.message
           : (action === "vm_stop" ? "stop_failed" : "start_failed");
         opError = {code, action};
@@ -1224,7 +1260,7 @@ export function createPanel(env, probeOnOpen = true) {
         recordError = false;
         confirmingStop = false;
       }
-      localError = error.payload?.control_blocked || Object.hasOwn(text, error.message) ? error.message : "collector_unavailable";
+      localError = error.service || error.payload?.control_blocked || Object.hasOwn(text, error.message) ? error.message : "collector_unavailable";
       if (lastSample) lastSample.stale = true;
       if (firefoxAudit) firefoxAudit.stale = true;
     } finally {
@@ -1287,16 +1323,18 @@ export function createPanel(env, probeOnOpen = true) {
         if (lastSample) lastSample.stale = true;
         invalidateReadiness();
         pendingRefreshAfterOp = pendingPreserveProbeError = true;
-      } else if (error.hostDeploying || error.message === "busy") {
+      } else if (error.service || error.message === "busy") {
         probeError = error.message;
       } else {
         if (inspection && !duringCheck) inspection.stale = true;
         lastSample = {
+          expected: lastSample?.expected,
           status: "unknown",
           checked_at: new Date().toISOString(),
           context: routeContext(local),
           reason: Object.hasOwn(text, error.message) ? error.message : "collector_unavailable"
         };
+        return lastSample;
       }
     } finally {
       busy = "";
@@ -1364,7 +1402,7 @@ export function createPanel(env, probeOnOpen = true) {
         if (firefoxAudit) firefoxAudit.stale = true;
         if (lastSample) lastSample.stale = true;
         pendingRefreshAfterOp = pendingPreserveProbeError = true;
-      } else if (error.hostDeploying || error.message === "busy") {
+      } else if (error.service || error.message === "busy") {
         probeError = error.message;
       } else {
         firefoxAudit = {
@@ -1373,6 +1411,7 @@ export function createPanel(env, probeOnOpen = true) {
           checked_at: new Date().toISOString(),
           reason: Object.hasOwn(text, error.message) ? error.message : "audit_failed"
         };
+        return firefoxAudit;
       }
     } finally {
       busy = "";
@@ -1443,7 +1482,8 @@ export function createPanel(env, probeOnOpen = true) {
         return stop("出口检查未通过，已跳过 Firefox。请核对出口明细。", "fail");
       }
       if (!job.exit || !exitMatches(job.exit, local) || job.exit.generation !== generation) {
-        return stop(probeError === hostDeploymentMessage ? probeError : "出口未确认匹配，已跳过 Firefox。请核对出口明细。");
+        if (job.exit?.status === "unknown" && job.exit.reason && job.exit.reason !== "matched") return stop(label(job.exit.reason) + "，已跳过 Firefox。请核对出口明细。");
+        return stop(probeError ? label(probeError) : "出口未确认匹配，已跳过 Firefox。请核对出口明细。");
       }
       if (!ready()) return;
       // Revalidate the route and the server's original readiness stamp around Firefox.
@@ -1484,7 +1524,7 @@ export function createPanel(env, probeOnOpen = true) {
       local.panel.auto_egress = data.auto_egress;
     } catch (error) {
       preferenceReset++;
-      probeError = error.hostDeploying ? error.message : "preference_failed";
+      probeError = error.service ? error.message : "preference_failed";
     } finally {
       busy = "";
       render();

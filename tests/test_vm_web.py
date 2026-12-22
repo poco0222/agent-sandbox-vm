@@ -240,6 +240,86 @@ class WebTests(ConsoleTestCase):
         self.assertEqual(self.post("catalog")["subscriptions"][0]["nodes"], ["首跳测试"])
         self.assertEqual(self.post("status")["state"], "idle")
 
+    def test_maintenance_ignores_passive_reads_except_target_apply(self):
+        self.server.in_use["demo"] = 1
+        body = dict(kind="vm", name="demo", remove=False)
+        with patch.object(web.maintenance, "preview", return_value=(["demo"],None)):
+            ticket = self.post("maintenance/preview", body)["ticket"]
+            self.server.active_controls = 1
+            self.post("maintenance/preview", body, expected=409)
+            self.server.active_controls = 0
+        apply = dict(ticket=ticket, confirmed=True)
+        with patch.object(web.maintenance, "apply") as operation:
+            self.assertIn("读取", self.post("maintenance/apply", apply, expected=409)["error"])
+            operation.assert_not_called()
+            self.server.in_use.clear()
+            self.server.in_use["other"] = 1
+            self.post("maintenance/apply", apply)
+            operation.assert_called_once()
+        self.assertIn("重新", self.post("maintenance/apply", apply, expected=409)["error"])
+
+    def test_accept_context_does_not_block_console_or_revive_ticket(self):
+        for action in ("current", "test"):
+            with self.subTest(action=action), ThreadPoolExecutor(2) as pool:
+                started, release = threading.Event(), threading.Event()
+                def read(*args):
+                    started.set()
+                    release.wait(5)
+                    return ("same",)
+                subject = ("host", "studio", "before")
+                ticket = self.server.issue("accept", subject, ("same",), False, None)
+                body = dict(kind="host", name="studio", phase="before", ticket=ticket)
+                if action == "test":
+                    body["confirmed"] = True
+                with patch.object(web.acceptance, "context", side_effect=read), patch.object(web.acceptance, "host_report") as report:
+                    task = pool.submit(self.post, "accept/" + action, body, expected=409)
+                    try:
+                        self.assertTrue(started.wait(2))
+                        pool.submit(self.post, "version").result(timeout=2)
+                        with self.server.lock:
+                            self.server.invalidate_evidence("host", "studio")
+                    finally:
+                        release.set()
+                    task.result()
+                    report.assert_not_called()
+                self.assertFalse(self.server.checking)
+
+    def test_invalidated_observation_cannot_revoke_new_sampling(self):
+        subject = ("host", "studio", "before")
+        ticket = self.server.issue("accept", subject, ("old",), False, None)
+        body = dict(kind="host", name="studio", phase="before", ticket=ticket)
+        newer = ("host", "studio", ("new",), threading.current_thread())
+        def changed(*args):
+            with self.server.lock:
+                self.server.pending_online = newer
+            raise web.hosts.Problem("unavailable")
+        with patch.object(web.acceptance, "context", side_effect=changed):
+            self.post("accept/current", body, expected=409)
+        self.assertIs(self.server.pending_online, newer)
+        self.assertNotIn(ticket, self.server.tickets)
+        self.assertEqual(self.server.host_epoch["studio"], 0)
+
+    def test_link_does_not_hold_global_lock(self):
+        started, release = threading.Event(), threading.Event()
+        def change(*args):
+            started.set()
+            release.wait(5)
+        ticket = self.server.issue("link", None, False, ())
+        with ThreadPoolExecutor(2) as pool, patch.object(web.hosts, "update_link", side_effect=change):
+            operation = pool.submit(self.post, "local/link", dict(ticket=ticket, confirmed=True))
+            try:
+                self.assertTrue(started.wait(2))
+                pool.submit(self.post, "instances").result(timeout=2)
+                self.post("checkup/scan", expected=409)
+            finally:
+                release.set()
+            self.assertTrue(operation.result()["verified"])
+        self.assertFalse(self.server.busy())
+
+    def test_socket_timeout_reports_invalid_request(self):
+        with patch.object(web, "load_json", side_effect=web.socket.timeout()):
+            self.assertIn("JSON", self.post("catalog", expected=400)["error"])
+
     def test_body_limits_malformed_json_and_duplicate_headers(self):
         self.post("catalog", raw=b"{}" + b" " * web.MAX_BODY, expected=413)
         for invalid in (b'{"bad":NaN}', b'{"x":1,"x":2}', b'\xff', b"[", b"[]"):
@@ -351,6 +431,19 @@ class WebTests(ConsoleTestCase):
                 path.rmdir()
         self.assertFalse(self.engine.entered.is_set())
 
+    def test_new_vm_record_expires_exception_even_after_switch(self):
+        self.server.job = dict(env="demo", running=True, ticket="fixture")
+        with patch.object(self.engine, "run", side_effect=SetupError("请重新预览。")):
+            self.server.run({"env":"demo"}, {})
+        status = lambda: self.server.status("demo", resolve=False)
+        self.assertEqual(status()["state"], "failed")
+        self.engine.records["demo"] = dict(state="complete", steps=[], deployed=True)
+        self.assertEqual(status()["state"], "complete")
+        self.assertEqual(self.server.job["ticket"], "fixture")
+        self.server.job = dict(env="other", running=False)
+        self.engine.records.pop("demo")
+        self.assertEqual(status()["state"], "idle")
+
     def test_early_failure_survives_other_environment(self):
         req = request_body()
         preview = self.post("preview", req)
@@ -407,7 +500,8 @@ class WebTests(ConsoleTestCase):
                 self.post(path, dict(body, mounts=["/tmp/share"]), expected=400)
                 self.assertEqual(self.post(path, body), dict(seen, meta=meta))
                 changed = dict(seen, timezone="Europe/London")
-                self.post(prefix + "prepare", dict(payload, seen_exit=changed), expected=409)
+                drift = self.post(prefix + "prepare", dict(payload, seen_exit=changed), expected=409)
+                self.assertTrue(drift["changed"])
                 self.assertFalse(self.server.checking)
                 self.assertFalse(self.server.tickets)
             self.assertEqual(probe.call_count, 4)

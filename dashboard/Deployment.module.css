@@ -70,6 +70,10 @@
   background:#f3f7fa;
 }
 .progress .phases summary { width:100%; padding-block:1.2rem; gap:.85rem; font-size:1.05rem; border-radius:.5rem; }
+@media (min-width:64rem) and (min-height:50rem) {
+  .progress .live { position:sticky; top:6rem; }
+}
+.progress .phases summary:hover { text-decoration:none; background:#e9f0f680; }
 .phases summary::before { display:none; }
 .phases svg { width:1rem; height:1rem; flex:none; }
 .phases summary > svg { color:var(--muted); }

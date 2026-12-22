@@ -4,7 +4,7 @@
 // Needs @ui-sdk/core and @ui-sdk/react.
 
 import { Switch as SwitchControl } from '@ui-sdk/react/switch'
-import { useId, useRef, type PointerEvent } from 'react'
+import { useId, useLayoutEffect, useRef, type PointerEvent } from 'react'
 
 import { drawTrack, scaleOptics } from './glass/draw'
 import { PRESS, pressedLens, saturate, sliderOptics, stepSpring, type Spring } from './glass/physics'
@@ -70,6 +70,10 @@ export function Switch({
   // One pointer at a time (a second finger changes nothing), and where it has been lately: a flick toggles whatever the knob's place.
   const drag = useRef<{ id: number; startX: number; startPos: number; moved: boolean; trail: { x: number; t: number }[] } | null>(null)
   const pointerToggled = useRef(false)
+  // Disabling on pointerup can suppress the matching click.
+  useLayoutEffect(() => {
+    if (disabled) pointerToggled.current = false
+  }, [disabled])
 
   const { canvasRef } = useGlassCanvas({
     width: (TRACK.w + MARGIN.x * 2) * unit,

@@ -465,6 +465,11 @@ class HostComparison(HostCase):
     def observe(self):
         return self.post('local/checks', {'name':self.subject['name']})
 
+    def test_online_eligibility_uses_local_gate(self):
+        self.assertTrue(self.post("accept/read", self.subject)["can_measure"])
+        with patch.dict(self.live.return_value[1],mode="global"):
+            self.assertFalse(self.post("accept/read", self.subject)["can_measure"])
+
     def test_read_drift_revokes_both_phases(self):
         old=self.active()
         other=dict(self.subject,phase='after')
@@ -489,6 +494,8 @@ class HostComparison(HostCase):
             with patch.dict(self.live.return_value[1],mode='global'):
                 return report(*args,**kwargs)
         def during_verify(*args):
+            self.post('local/verify',dict(name='ny',confirmed=True),expected=409)
+            self.post('checkup/scan',{},expected=409)
             with patch.object(acceptance,'host_report',side_effect=transient):
                 self.assertTrue(self.post('accept/read',self.subject,expected=409)['changed'])
         runtime.check_proxy.side_effect=during_verify

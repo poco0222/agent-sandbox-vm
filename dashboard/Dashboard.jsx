@@ -1,3 +1,4 @@
+import {useNavigationLock} from "./Care";
 import {GlassButton} from "./liquid-glass/glass-button";
 import React, {
   useEffect,
@@ -20,7 +21,7 @@ import {
   FirefoxReport,
 } from "./Diagnostics.jsx";
 import {
-  allCheckIds,
+  allCheckIds as checkIds, reportedChecks, counts,
   createPanel,
   buildCheckDetails,
   checkScopeText,
@@ -36,45 +37,22 @@ import {
 } from "./panel.js";
 import "./panel.css";
 
-const groups = [
-  ["运行与连接", "network", runtimeIds, gatedRuntimeIds],
-  ["网络与隔离", "shield", networkIds, networkIds],
-  ["客机环境与边界", "stack", guestIds, gatedGuestIds],
-];
-const required = groups.flatMap((g) => g[3]);
-function counts(checks, ids, overall = false) {
-  const tally = { pass: 0, fail: 0, unknown: 0, not_run: 0 };
-  for (const id of ids) {
-    const s = checks[id]?.status;
-    if (s === "warn" || s === "fail") tally.fail++;
-    else if (s === "stopped" || s === "not_run") tally.not_run++;
-    else if (s === "pass") tally.pass++;
-    else tally.unknown++;
-  }
-  const all = tally.pass === ids.length;
+function checkGroups(checks) {
   return [
-    all
-      ? tally.pass + " 项" + (overall ? "必检" : "") + "通过"
-      : tally.pass +
-        " / " +
-        ids.length +
-        " 项" +
-        (overall ? "必检" : "") +
-        "通过",
-    tally.fail && tally.fail + " 项异常",
-    tally.unknown && tally.unknown + " 项未知",
-    tally.not_run && tally.not_run + " 项未检测",
-  ]
-    .filter(Boolean)
-    .join(" · ");
+    ["运行与连接", "network", reportedChecks(runtimeIds, checks), reportedChecks(gatedRuntimeIds, checks)],
+    ["网络与隔离", "shield", networkIds, networkIds],
+    ["客机环境与边界", "stack", guestIds, gatedGuestIds],
+  ];
 }
 function Checks({ state, issues, onlyIssues, setOnlyIssues, open, report }) {
   const [expanded, setExpanded] = useState([]);
   const checks = state.local?.checks;
+  const groups = checkGroups(checks);
+  const required = groups.flatMap((g) => g[3]);
   return (
     <section className="checks" aria-labelledby="checks-heading">
       <header>
-        <h2 id="checks-heading">本机与客机检查</h2>
+        <h2 id="checks-heading" tabIndex={-1}>本机与客机检查</h2>
         <div className="check-tools">
           {(expanded.length > 0 || issues.length > 0 || onlyIssues) && (
             <GlassTabs className="segmented" size="sm" aria-label="检查项筛选"
@@ -149,9 +127,11 @@ function Checks({ state, issues, onlyIssues, setOnlyIssues, open, report }) {
 function Report({ kind, state, disabled, issues, onlyIssues, setKind, close }) {
   const ref = useRef(null);
   useEffect(() => {
+    if (ref.current?.contains(document.activeElement)) return;
     ref.current?.focus({ preventScroll: true });
     ref.current?.scrollIntoView({ block: "start" });
   }, [kind]);
+  const allCheckIds = reportedChecks(checkIds, state.local?.checks);
   const check = allCheckIds.includes(kind) ? buildCheckDetails(kind, state.local) : null;
   const title = check
     ? check.name
@@ -250,7 +230,7 @@ function Lifecycle({ state, closeConfirm, blocked }) {
           <Icon name="alert" />
           <div>
             <strong>
-              {opError.action === "vm_stop" ? "停止 VM" : "启动 VM"}操作报错
+              {opError.action === "vm_stop" ? "停止 VM" : "启动 VM"} 操作报错
             </strong>
             <p>{label(opError.code)}</p>
             {localError ? (
@@ -270,7 +250,7 @@ function Lifecycle({ state, closeConfirm, blocked }) {
         </div>
       )}
       <GlassDialog alert open={confirmingStop} onOpenChange={open => { if (!open) closeConfirm(); }}>
-        <GlassDialogContent className="panel-dialog" tint={.92} initialFocus="#cancel-stop">
+        <GlassDialogContent solid className="panel-dialog" initialFocus="#cancel-stop">
           <GlassDialogTitle>确认停止 VM</GlassDialogTitle>
           <GlassDialogDescription>
             停止 {local?.environment || "当前 VM"} 将先切断反向隧道，并中断 Claude Code 与 Firefox 会话。
@@ -285,8 +265,8 @@ function Lifecycle({ state, closeConfirm, blocked }) {
     </>
   );
 }
-/** @param {{env?:string, item?:import("./api").Instance, blocked?:boolean, onBusy?:(busy:boolean)=>void, refreshInstances?:()=>void}} props */
-export default function Dashboard({env = "", item, blocked, onBusy, refreshInstances}) {
+/** @param {{env?:string, item?:import("./api").Instance, blocked?:boolean, onBusy?:(busy:boolean)=>void, createAction?:import("react").ReactNode, refreshInstances?:()=>void}} props */
+export default function Dashboard({env = "", item, blocked, onBusy, refreshInstances, createAction}) {
   const home = Boolean(env);
   const [launching, setLaunching] = useState(false);
   const [panel] = useState(() => createPanel(env, !home));
@@ -307,7 +287,10 @@ export default function Dashboard({env = "", item, blocked, onBusy, refreshInsta
   }
   function close() {
     setReport(null);
-    requestAnimationFrame(() => opener.current?.focus());
+    requestAnimationFrame(() => {
+      opener.current?.focus();
+      if (document.activeElement===document.body) document.getElementById("checks-heading")?.focus();
+    });
   }
   function closeConfirm() {
     cancelStop();
@@ -326,13 +309,15 @@ export default function Dashboard({env = "", item, blocked, onBusy, refreshInsta
   const busy = Boolean(
     launching || state.inspection?.running || state.busy || state.opRunning || state.opSubmitting || confirmingStop,
   );
+  useNavigationLock(Boolean(launching || state.inspection?.running || state.opRunning || state.opSubmitting ||
+    state.busy && state.busy!=="refresh"));
   useLayoutEffect(()=>{
     onBusy?.(busy);
     return ()=>onBusy?.(false);
   }, [busy,onBusy]);
   const disabled = busy || Boolean(localError) || c.vm?.status !== "pass";
   const issues = local
-    ? allCheckIds.filter((id) => isIssueStatus(c[id]?.status || "unknown"))
+    ? reportedChecks(checkIds, c).filter((id) => isIssueStatus(c[id]?.status || "unknown"))
     : [];
   const issue = issues.find((id) => c[id]?.status === "fail") || issues[0];
   const iso = isolationIds.map((id) => c[id]?.status);
@@ -377,7 +362,7 @@ export default function Dashboard({env = "", item, blocked, onBusy, refreshInsta
             <h1>{env}</h1>
             <State tone={!localError && !state.opRunning && c.vm?.status==="pass" ? "good" : ""}>
               {state.opRunning ? "启停中" : stopped ? "已停止" : localError ? "待确认" :
-                c.vm?.status==="pass" ? "运行中" : local ? "状态未知" : "读取中…"}
+                c.vm?.status==="pass" ? "运行中" : c.vm?.value==="Broken" ? "异常" : local ? "状态未知" : "读取中…"}
             </State>
           </div> : <div>
             <h1>检测概览</h1>
@@ -410,6 +395,7 @@ export default function Dashboard({env = "", item, blocked, onBusy, refreshInsta
             </div>
           </div>}
           <div className="page-actions">
+            {home && createAction}
             {!home && <span className="update-time">
               {localError ? "上次刷新" : "本地刷新"}{" "}
               <Clock value={local?.checked_at} />

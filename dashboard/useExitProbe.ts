@@ -9,6 +9,7 @@ export interface Exit {
   meta?: {country?:string; city?:string; loc?:string};
 }
 interface ProbeState {
+  invalid?:string;
   result?: Exit;
   checking?: boolean;
   failure?: string;
@@ -30,6 +31,12 @@ export function useExitProbe(node: string, host = false) {
 
   useLayoutEffect(() => {
     const element = form.current;
+    const invalid=element?.querySelector<HTMLInputElement>("input:invalid");
+    if (node && invalid && !host) {
+      const field=invalid.labels?.[0]?.textContent || "必填项";
+      setState({invalid:invalid.validity.valueMissing ? "请填写"+field+"。" : "请检查"+field+"的格式或范围。"});
+      return;
+    }
     if (!element || !node || element.matches(":invalid") || !shouldMeasure(host,request.explicit)) {
       setState({});
       return;
@@ -62,11 +69,17 @@ export function useExitProbe(node: string, host = false) {
   async function prepare<T>(signal: AbortSignal, resume?: boolean, manualHelp=false) {
     if (!ready || !form.current || !state.result) throw new Error("请等待出口检测通过。");
     const {egress_ip, timezone, proof} = state.result;
+    const fields = await deploymentRequest(new FormData(form.current));
     try {
-      const fields = await deploymentRequest(new FormData(form.current));
       return await api<T>(prefix+"prepare", {...fields, resume, manual_help:manualHelp || undefined, seen_exit:{egress_ip, timezone, proof}}, signal);
     } catch (e) {
-      if (!signal.aborted) setState({failure:(e as Error).message});
+      if (signal.aborted) return;
+      if ((e as {status?:number}).status === 428) {
+        setState({failure:(e as Error).message, missingRule:ruleAddress(fields)});
+      } else if ((e as {payload?:{changed?:boolean}}).payload?.changed) {
+        setState({failure:(e as Error).message});
+      }
+      throw e;
     }
   }
 

@@ -2514,10 +2514,12 @@ function createEngine(): GlassEngine | null {
     const changed = new Set<GlassView>()
     const regrouped = new Set<GlassView>()
     const melted = new Set<GlassView>()
+    // Overlapping buttons in separate top layers must never cut into each other.
+    const surfaces = new Map(pool.map(item => [item, item.host.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]')]))
     for (const a of pool) {
       const found: { b: Melt; gap: number; k: number; join: number }[] = []
       for (const b of pool) {
-        if (b === a || a.host.contains(b.host) || b.host.contains(a.host)) continue
+        if (b === a || surfaces.get(a) !== surfaces.get(b) || a.host.contains(b.host) || b.host.contains(a.host)) continue
         const soft = cohesionSoftness(Math.min(a.rest, b.rest))
         if (soft <= 0) continue
         const gap = Math.max(Math.abs(b.x - a.x) - a.hx - b.hx, Math.abs(b.y - a.y) - a.hy - b.hy)

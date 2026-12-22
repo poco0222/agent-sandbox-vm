@@ -73,7 +73,7 @@ def serve():
             while True:
                 with server.lock:
                     now = time.monotonic()
-                    if server.busy():
+                    if server.busy() or any(server.in_use.values()):
                         server.last_activity = now
                     elif server.stopping or now - server.last_activity >= IDLE:
                         server.stopping = True
@@ -110,6 +110,8 @@ def connect():
                 url = client.recv(256).decode()
                 if re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}/#write=[\w-]{43}', url):
                     return url
+        except (ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout):
+            pass  # The old console may still be closing its socket after an upgrade.
         except (ConnectionRefusedError, FileNotFoundError):
             if child is None:
                 child = subprocess.Popen(

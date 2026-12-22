@@ -49,8 +49,8 @@ async function post<T>(path: string, signal?: AbortSignal, body?: object, write 
   const response = await fetch(path, {
     method: "POST", headers, body: JSON.stringify(body), signal,
     cache: "no-store", credentials: "omit", redirect: "error",
-  }).catch(() => { throw new Error("无法连接本机服务，请运行 asvm 重新打开控制台。"); });
-  const payload = await response.json().catch(() => { throw new Error("本机服务返回了无效响应。"); });
+  }).catch(() => { throw Object.assign(new Error("无法连接本机服务，请运行 asvm 重新打开控制台。"), {service:true}); });
+  const payload = await response.json().catch(() => { throw Object.assign(new Error("本机服务返回了无效响应。"), {service:true}); });
   if (!response.ok) {
     if (body && "name" in body && typeof body.name==="string" && (path === "/api/local/verify" ||
           ((path === "/api/accept/test" || (payload?.changed === true &&
@@ -61,7 +61,9 @@ async function post<T>(path: string, signal?: AbortSignal, body?: object, write 
     }
     const hostDeploying = response.status===409 && payload?.error==="host_deployment_in_progress";
     const message = hostDeploying ? hostDeploymentMessage : payload?.error || "暂时无法完成操作。";
-    throw Object.assign(new Error(message), {status: response.status, payload, hostDeploying});
+    const service = response.status===403 || (response.status===409 && !!payload?.error) ||
+      (response.status===503 && !!payload?.error && !/^[a-z_]+$/.test(payload.error));
+    throw Object.assign(new Error(message), {status: response.status, payload, hostDeploying, service});
   }
   if (body && ((path === "/api/ready" && payload.readiness === "failed") ||
       (path === "/api/accept/read" && payload.changed === true) ||
@@ -158,8 +160,7 @@ export function watchHost(name:string, render:(sample:HostSample|undefined, conf
     void refresh();
   }
   function focus() {
-    if (observe && revision === undefined) void refresh();
-    else reset(true);
+    reset(true);
   }
   const visibility=()=>reset(true);
   const blur=()=>finish();
@@ -210,18 +211,23 @@ export function watchAcceptance(subject: object, expires: number, invalidate: (m
   }
   const deadline = window.setTimeout(() => expire(), Math.max(0, expires - Date.now()));
   const timer = window.setInterval(validate, 15000);
-  window.addEventListener("focus", validate);
-  if (channel) channel.onmessage = () => {
+  function trigger(){
+    if (signal.aborted) return;
     if (checking) recheck = true;
     else void validate();
-  };
+  }
+  function visible(){ if (!document.hidden) trigger(); }
+  window.addEventListener("focus", trigger);
+  document.addEventListener("visibilitychange", visible);
+  if (channel) channel.onmessage = trigger;
   void validate();
   function stop() {
     controller.abort();
     channel?.close();
     window.clearTimeout(deadline);
     window.clearInterval(timer);
-    window.removeEventListener("focus", validate);
+    window.removeEventListener("focus", trigger);
+    document.removeEventListener("visibilitychange", visible);
   }
   return stop;
 }
