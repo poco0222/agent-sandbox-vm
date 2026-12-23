@@ -672,13 +672,19 @@ class EnvironmentTests(HostCase):
     def test_complete_public_policy_and_precedence(self):
         rules = self.post('local/policy')['rules']
         self.assertEqual(rules, runtime.required_rules())
-        self.assertEqual([r.split(',')[0] for r in rules], ['DOMAIN-SUFFIX'] * 7 + ['DOMAIN'] * 6 +
-                         ['IP-CIDR', 'IP-CIDR6'])
+        domains = rules[:13]
+        networks = rules[13:]
+        self.assertEqual([r.split(',')[0] for r in domains], ['DOMAIN-SUFFIX'] * 7 + ['DOMAIN'] * 6)
+        self.assertEqual(networks, [
+            'IP-CIDR,160.79.104.0/21,REJECT,no-resolve',
+            'IP-CIDR,153.61.224.0/22,REJECT,no-resolve',
+            'IP-CIDR6,2607:6bc0::/32,REJECT,no-resolve',
+        ])
         self.assertTrue(runtime.protected_rules([r.replace(',no-resolve', '') for r in rules]))
-        self.assertFalse(runtime.protected_rules(rules[:13]))
+        self.assertFalse(runtime.protected_rules(domains))
         for index in range(len(rules)):
             self.assertFalse(runtime.protected_rules(rules[:index] + rules[index + 1:]))
-        for rule in rules[-2:]:
+        for rule in networks:
             kind, value, _, option = rule.split(',')
             net = ipaddress.ip_network(value)
             self.assertTrue(net.is_global)
@@ -686,7 +692,7 @@ class EnvironmentTests(HostCase):
             for overlap in (net.supernet(), net, next(net.subnets())):
                 for suffix in ('', ',no-resolve'):
                     before = f'{kind},{overlap},DIRECT' + suffix
-                    self.assertFalse(runtime.protected_rules(rules[:-2] + [before] + rules[-2:]))
+                    self.assertFalse(runtime.protected_rules(domains + [before] + networks))
                     self.assertTrue(runtime.protected_rules(rules + [before]))
             for suffix in (',src', ',no-resolve,src', ',no-resolve,no-resolve', ',other'):
                 self.assertFalse(runtime.protected_rules([f'{kind},{value},REJECT{suffix}'] + rules))

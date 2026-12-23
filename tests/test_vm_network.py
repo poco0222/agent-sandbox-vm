@@ -465,7 +465,7 @@ class VMNetworkTest(unittest.TestCase):
         self.start_patch(patch.object(network.clash, 'require_verge_closed'))
         self.start_patch(patch.object(network.clash, 'offline_validate'))
         request = dict(self.request, source_digest=network.node_digest(SUBSCRIPTION['proxies'][0]))
-        protected = network.runtime.required_rules()[-2].split(',')[1].split('/')[0]
+        protected = '160.79.104.0'
         self.fixture(proxies=SUBSCRIPTION['proxies'][:1], rules=[
             f'IP-CIDR,{protected}/32,asvm-vm-one,no-resolve', 'MATCH,DIRECT'])
         with self.assertRaisesRegex(ActionRequired, '已有 VM'):

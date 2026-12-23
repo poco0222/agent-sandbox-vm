@@ -425,7 +425,9 @@ EXACT = ('anthropic.auth0.com', 'anthropic.com.cdn.cloudflare.net', 'servd-anthr
 
 TARGETS = (tuple(('DOMAIN-SUFFIX', name) for name in SUFFIXES) +
            tuple(('DOMAIN', name) for name in EXACT) +
-           (('IP-CIDR', ipaddress.ip_network('160.79.104.0/21')), ('IP-CIDR6', ipaddress.ip_network('2607:6bc0::/32'))))
+           (('IP-CIDR', ipaddress.ip_network('160.79.104.0/21')),
+            ('IP-CIDR', ipaddress.ip_network('153.61.224.0/22')),
+            ('IP-CIDR6', ipaddress.ip_network('2607:6bc0::/32'))))
 
 
 def required_rules():
