@@ -8,7 +8,7 @@ import { api, simulation, stages, type DeploymentState, type Progress } from "./
 import {demoEnv, firstExample, landingExample} from "./simulation.js";
 import { useExitProbe, type Exit, type ExitProbe } from "./useExitProbe";
 import { exitRegion, rememberExit } from "./panel.js";
-import { routePrompt, routeExit, suggestVM, vmNameError, canRebind, nodeFileError, vmAction } from "./request";
+import { routePrompt, routeExit, suggestVM, vmNameError, canRebind, vmRetry, vmStatusRequest, nodeFileError, vmAction } from "./request";
 import Picker from "./Picker";
 import { parseLandingInput } from "./landing";
 import {action} from "./Glass";
@@ -265,8 +265,8 @@ interface VMOptions {
   onBusy?:(busy:boolean)=>void;
 }
 
-function Configuration({env, active, rebind, run, inspect, names=[], blocked, onBusy}: VMOptions & {
-  env: string; active: boolean; rebind: boolean; run: (name:string) => void; inspect: (name:string) => void;
+function Configuration({env, active, rebind, create, run, inspect, names=[], blocked, onBusy}: VMOptions & {
+  env: string; active: boolean; rebind: boolean; create: boolean; run: (name:string, ticket:string) => void; inspect: (name:string) => void;
 }) {
   const [controller] = useState(() => new AbortController());
   const {signal} = controller;
@@ -394,7 +394,7 @@ function Configuration({env, active, rebind, run, inspect, names=[], blocked, on
     if (result.env !== name) throw new Error("部署目标已变化，请刷新后核对。");
     invalidate();
     rememberExit("vm/"+result.env, plan, "部署前实测");
-    run(result.env);
+    run(result.env,plan.ticket);
   }
   async function confirmPlan() {
     if (busy || !preview || !active || blocked || nameError) return;
@@ -419,7 +419,7 @@ function Configuration({env, active, rebind, run, inspect, names=[], blocked, on
     </header>
     <form id="configuration" ref={probe.form} method="post" autoComplete="off" spellCheck={false} onSubmit={e=>e.preventDefault()} onChange={edited}>
       <fieldset hidden={!!preview} disabled={Boolean(busy) || !active || blocked}>
-        {!simulation && <input type="hidden" name="create" value={String(!env)}/>}
+        {!simulation && <input type="hidden" name="create" value={String(create)}/>}
         {env || simulation ? <input type="hidden" name="env" value={name}/> : <section className={css.card}>
           <Field name="env" label="环境名称" value={draft} required maxLength={32}
             aria-invalid={!!nameError} aria-describedby="vm-name-hint" onValueChange={value=>{setDraft(value);edited();}}/>
@@ -601,7 +601,7 @@ function DeploymentProgress({status, stale, children}: {status:VMProgress; stale
         {steps.map(step=><span key={step.id} data-phase={step.state}/>)}
       </div>
       {running && <p>最近读取于 {status.readAt}。{stale ? "正在重新连接。" : "按处理项计数，不估算剩余时间。"}</p>}
-      {stopped && !stale && !status.rebind_error && <p>{count>=2 && "前面的网络改动可能已经生效。"}继续部署会重新预检，验收通过后才能启动 Claude Code。</p>}
+      {stopped && !stale && !status.retry && !status.rebind_error && <p>{count>=2 && "前面的网络改动可能已经生效。"}继续部署会重新预检，验收通过后才能启动 Claude Code。</p>}
       {state==="complete" && <p>这是上次部署的验收结果。启动前仍会重新核验。</p>}
       {children}
     </section>
@@ -638,6 +638,7 @@ function Workflow({env,followOnOpen,...options}: VMOptions & {env: string; follo
   const [editing,setEditing] = useState(!env);
   const [initialized,setInitialized] = useState(!env);
   const [rebind,setRebind] = useState(false);
+  const ticket = simulation ? undefined : state?.ticket;
   const [revision,setRevision] = useState(0);
   const [refreshing,setRefreshing] = useState(false);
   const follow = useRef(followOnOpen || Boolean(env && state?.follow === env));
@@ -656,7 +657,7 @@ function Workflow({env,followOnOpen,...options}: VMOptions & {env: string; follo
     setRefreshing(true);
     async function load() {
       try {
-        const next = await api<Progress>("status",{env},signal);
+        const next = await api<Progress>("status",vmStatusRequest(env,ticket),signal);
         if (signal.aborted) return;
         if (next.env !== env) throw new Error("无法确认当前 VM 的进度，请刷新重试。");
         setStatus({...next,readAt:new Date().toLocaleTimeString("zh-CN",{hour12:false})});
@@ -684,20 +685,19 @@ function Workflow({env,followOnOpen,...options}: VMOptions & {env: string; follo
     }
     load();
     return () => {controller.abort(); clearTimeout(timer);};
-  },[env,revision,navigate,editing]);
+  },[env,ticket,revision,navigate,editing]);
 
-  function openProgress(name: string, started: boolean) {
+  function openProgress(name: string, started: boolean, nextTicket = ticket) {
     setEditing(false);
     setStatus(undefined);
     setError("");
     follow.current = started;
     const draft = !env ? {fromCreate:name, formKey:key}
       : state?.fromCreate === env ? {fromCreate:env, formKey:state.formKey} : {};
-    navigate("/deploy/"+name,{replace:true,state:{...draft,follow:started ? name : ""}});
+    navigate("/deploy/"+name,{replace:true,state:{...draft,ticket:nextTicket,follow:started ? name : ""}});
     window.scrollTo(0,0);
   }
-  const canRetry = !options.blocked && status && !status.record_error && !status.control_blocked &&
-    (["failed","action_required"].includes(status.state) || canRebind(status));
+  const retry = status && vmRetry(status);
   return <main className={"wrap "+css.focusPage}>
     {!editing && <div className="page-head">
       <div><h1>部署进度<small>{env}</small></h1>
@@ -715,14 +715,15 @@ function Workflow({env,followOnOpen,...options}: VMOptions & {env: string; follo
         <p>没有可继续的部署记录。请返回 VM 环境查看已有实例，或另名新建。</p>
         <Link className={css.link} to="/" state={{choose:true}}>返回 VM 环境<ChevronRight/></Link>
       </div> : status ? <DeploymentProgress status={status} stale={!!error}>
-        {status.deployed && status.state!=="running" && !status.control_blocked && <Link className={css.link} to="/" state={{deployed:env}}>查看 VM 状态<ChevronRight /></Link>}
-        {canRetry && <GlassButton material="tinted" id="retry" className={css.primary} disabled={refreshing || !!error} onClick={() => {
-          edit(canRebind(status));
-        }}>{canRebind(status) ? "重新选择首跳" : "继续部署"}<ArrowRight/></GlassButton>}
+        {status.retry!=="home" && status.deployed && status.state!=="running" && !status.control_blocked && <Link className={css.link} to="/" state={{deployed:env}}>查看 VM 状态<ChevronRight /></Link>}
+        {status.retry==="home" && <Link className={css.link} to="/" state={{choose:true}}>返回 VM 环境核对最新记录<ChevronRight/></Link>}
+        {!options.blocked && retry && <GlassButton material="tinted" id="retry" className={css.primary} disabled={refreshing || !!error} onClick={() => {
+          edit(retry==="rebind");
+        }}>{retry==="rebind" ? "重新选择首跳" : retry==="create" ? "重试新建" : "继续部署"}<ArrowRight/></GlassButton>}
       </DeploymentProgress> :
         !error && <p role="status"><LoaderCircle className={css.spinner}/> 正在读取部署进度…</p>}
     </section>}
-    {initialized && <Configuration {...options} key={String(rebind)} env={env} rebind={rebind} active={editing} run={name => openProgress(name,true)} inspect={name => openProgress(name,false)} />}
+    {initialized && <Configuration {...options} key={String(rebind)} env={env} rebind={rebind} active={editing} create={!env || retry==="create"} run={(name,ticket) => openProgress(name,true,ticket)} inspect={name => openProgress(name,false)} />}
   </main>;
 }
 

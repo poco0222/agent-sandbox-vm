@@ -373,6 +373,7 @@ class Server(ThreadingHTTPServer):
         self.invalid = {}
         self.job = self.local_job = None
         self.early_jobs = {}
+        self.latest_tickets = {}
         self.terminal_flags = None
         self.next_terminal = 0
         self.verifying = self.checking = self.maintaining = False
@@ -936,23 +937,35 @@ class Server(ThreadingHTTPServer):
             except RuntimeError:
                 self.job = None
                 raise RequestError("无法启动后台部署。请重新预览后重试。", 503) from None
+            self.latest_tickets[env] = ticket
             return {"env": request["env"]}
 
     def run(self, request, plan):
         try:
-            result = public_record(self.engine.run(request, expected_plan=plan))
-            if result["state"] in ("failed", "action_required"):
+            raw = self.engine.run(request, expected_plan=plan)
+            result = public_record(raw)
+            if raw.get("not_started"):
+                # Another writer can change the ledger at any time. Its progress
+                # cannot acknowledge or supersede this ticket's refusal.
+                outcome = {"refusal": result, "refused_create": bool(request.get("create"))}
+            elif result["state"] in ("failed", "action_required"):
                 current = public_record(self.engine.status(request["env"]))
                 outcome = {}
-                if result != current and (not request.get("create") or current["state"] == "idle"):
-                    outcome = {"early_result": result, "base_record": current}
+                if result != current:
+                    if request.get("create"):
+                        outcome = {"refusal": result, "refused_create": True}
+                    else:
+                        outcome = {"early_result": result, "base_record": current}
             else:
                 outcome = {}
         except SetupError as error:
             outcome = {"error": public_text(str(error), "部署中断。请修正后重新预览。")}
         except Exception:
             outcome = {"error": "部署中断。请检查下方步骤，修正后重新预览。"}
-        if "error" in outcome:
+        if "error" in outcome and request.get("create"):
+            outcome = {"refusal": {"state": "failed", "steps": [], "error": outcome["error"]},
+                       "refused_create": True}
+        elif "error" in outcome:
             try:
                 outcome["base_record"] = public_record(self.engine.status(request["env"]))
             except Exception:
@@ -1040,10 +1053,17 @@ class Server(ThreadingHTTPServer):
             return {"readiness": "unverified" if expired else cached[1],
                     "checked_at": cached[3], "expired": expired}
 
-    def status(self, env, targets=None, *, resolve=True, attempt=False):
+    def status(self, env, targets=None, *, resolve=True, attempt=False, ticket=None):
         with self.lock:
             job = dict(self.job) if self.job else {}
+            # A fresh visit by name reads the instance. Only the originating
+            # progress page (or the legacy current-job query) follows a refusal.
+            follow_ticket = ticket is not None or not env
             env = env or job.get("env")
+            if ticket is not None and self.latest_tickets.get(env) != ticket:
+                return {"env": env, "state": "action_required", "steps": [], "retry": "home",
+                        "error": "本次部署进度已失效，请返回 VM 环境核对最新记录。",
+                        "deployed": False, "readiness": "unverified", "login": "unverified"}
             active_job = self.job
             attempt_record = self.early_jobs.get(env)
             if env != job.get("env"):
@@ -1065,6 +1085,19 @@ class Server(ThreadingHTTPServer):
                     "readiness": "unverified", "login": "unverified"}
         except Exception:
             raise RequestError("当前无法读取部署进度。请稍后重新查询。", 503) from None
+        if attempt and follow_ticket and job.get("refusal"):
+            refusal = job["refusal"]
+            detail = refusal.get("error") or next(
+                (step["message"] for step in refusal["steps"] if step["state"] == refusal["state"]),
+                "本次部署未启动，请稍后重新预览。")
+            deployed = record["state"] == "complete"
+            retry = "create" if job.get("refused_create") and record["state"] == "idle" else "home"
+            if job.get("rebind") and deployed:
+                retry = "rebind"
+            return {"env": env, "state": refusal["state"], "steps": refusal["steps"], "error": detail,
+                    "retry": retry,
+                    "deployed": deployed, "readiness": "unverified", "login": "unverified",
+                    **({"rebind_error": detail} if deployed and job.get("rebind") else {})}
         if "base_record" in job and record != job["base_record"]:
             with self.lock:
                 # Only expire this attempt, never a newer run started during the read.
@@ -1593,8 +1626,9 @@ class Server(ThreadingHTTPServer):
         if path == "/api/run":
             return 202, self.start(body)
         if path == "/api/status":
-            fields(body, ("env",))
-            return 200, self.status(instance(body["env"]) if "env" in body else None, attempt=True)
+            fields(body, ("env", "ticket"), ("env",) if "ticket" in body else ())
+            ticket = value_text(body["ticket"], 128, "部署票据无效。") if "ticket" in body else None
+            return 200, self.status(instance(body["env"]) if "env" in body else None, attempt=True, ticket=ticket)
         if path == "/api/instances":
             fields(body, ())
             return 200, self.list_instances()

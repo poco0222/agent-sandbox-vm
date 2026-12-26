@@ -206,6 +206,7 @@ function Lifecycle({ state, closeConfirm, blocked }) {
     elapsed,
   } = state;
   const checks = local?.checks || {};
+  const cleanup = state.powerAction === "cleanup";
   const action = activeOperation?.action;
   const prolonged =
     (action === "vm_start" && elapsed > 95) ||
@@ -251,9 +252,11 @@ function Lifecycle({ state, closeConfirm, blocked }) {
       )}
       <GlassDialog alert open={confirmingStop} onOpenChange={open => { if (!open) closeConfirm(); }}>
         <GlassDialogContent solid className="panel-dialog" initialFocus="#cancel-stop">
-          <GlassDialogTitle>确认停止 VM</GlassDialogTitle>
+          <GlassDialogTitle>{cleanup ? "确认再次停止" : "确认停止 VM"}</GlassDialogTitle>
           <GlassDialogDescription>
-            停止 {local?.environment || "当前 VM"} 将先切断反向隧道，并中断 Claude Code 与 Firefox 会话。
+            {cleanup
+              ? <>VM 已停止。将先切断 {local?.environment || "当前 VM"} 的反向隧道，再停止本实例的剩余服务，无需启动 VM。</>
+              : <>停止 {local?.environment || "当前 VM"} 将先切断反向隧道，并中断 Claude Code 与 Firefox 会话。</>}
           </GlassDialogDescription>
           <GlassDialogFooter>
             <GlassDialogClose id="cancel-stop">取消</GlassDialogClose>
@@ -306,6 +309,7 @@ export default function Dashboard({env = "", item, blocked, onBusy, refreshInsta
   }, [report, confirmingStop]);
   const c = local?.checks || {};
   const stopped = !localError && c.vm?.status === "stopped";
+  const start = state.powerAction === "start";
   const busy = Boolean(
     launching || state.inspection?.running || state.busy || state.opRunning || state.opSubmitting || confirmingStop,
   );
@@ -412,23 +416,21 @@ export default function Dashboard({env = "", item, blocked, onBusy, refreshInsta
               <Icon name="refresh" />
               {state.busy === "refresh" ? "正在刷新…" : home ? "刷新本地状态" : "刷新状态"}
             </GlassButton>
-            {canControl && !(recordError && stopped) && (local || localError || state.opRunning) && (
+            {canControl && !(recordError && start) && (local || localError || state.opRunning) && (
               <GlassButton material="tinted" pull={false}
                 ref={power}
                 id="vm-action"
-                className={stopped ? "primary" : "power"}
+                className={start ? "primary" : "power"}
                 disabled={blocked || (busy && !confirmingStop)}
-                title={stopped ? "随 VM 一并启动反向隧道" : undefined}
+                title={start ? "随 VM 一并启动反向隧道" : undefined}
                 onClick={() =>
-                  stopped ? state.startVmOperation("vm_start") : askStop()
+                  start ? state.startVmOperation("vm_start") : askStop()
                 }
               >
                 <Icon name="power" />
                 {state.opSubmitting
                   ? "正在提交…"
-                  : stopped
-                    ? "启动 VM"
-                    : "停止 VM"}
+                  : start ? "启动 VM" : state.powerAction === "cleanup" ? "再次停止" : "停止 VM"}
               </GlassButton>
             )}
           </div>

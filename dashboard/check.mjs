@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { readFileSync } from "node:fs";
 import { parseLanding, parseLandingInput } from "./landing.ts";
-import { routePrompt, routeExit, hostNameError, suggestVM, vmNameError, canDeploy, canRebind, deploymentRequest, ruleAddress, vmAction, hostAction, preferExisting, shouldMeasure } from "./request.ts";
+import { routePrompt, routeExit, hostNameError, suggestVM, vmNameError, canDeploy, canRebind, vmStatusRequest, vmRetry, deploymentRequest, ruleAddress, vmAction, hostAction, preferExisting, shouldMeasure } from "./request.ts";
 
 // Keep secrets and diagnostics out of the wallpaper captured by Liquid Glass.
 const html = readFileSync(new URL("../host/status-panel.html", import.meta.url), "utf8");
@@ -192,6 +192,39 @@ await damaged.getSnapshot().startVmOperation("vm_stop");
 assert.deepEqual(calls.filter(([name]) => name === "damaged").map(([,path]) => path),
   ["/api/panel/status", "/api/panel/vm/stop"]);
 damaged.dispose();
+
+for (const [flag, agent, expected] of [
+  [true, null, "cleanup"], [false, "vm_agent", "cleanup"], [null, "tunnel_agent", "cleanup"],
+  [false, null, "start"], [null, null, "start"], [undefined, null, "start"],
+]) {
+  const paths = [];
+  globalThis.fetch = async path => {
+    if (path === "/api/instances") return Response.json({instances:[]});
+    paths.push(path);
+    if (path === "/api/panel/vm/start") return Response.json({operation:{state:"running",action:"vm_start"}});
+    if (path === "/api/panel/vm/stop") return Response.json({operation:{state:"running",action:"vm_stop"}});
+    const checks = {vm:{status:"stopped"}, vm_agent:{status:"info",value:"unloaded"}, tunnel_agent:{status:"unknown"}};
+    if (agent) checks[agent] = {status:"pass",value:"running"};
+    return Response.json({checks, panel:{writable:true, tunnel_enabled:flag}, record_error:agent==="vm_agent"});
+  };
+  const tab = createPanel("residual");
+  await tab.refresh();
+  const view = tab.getSnapshot();
+  assert.equal(view.powerAction, expected);
+  if (expected === "cleanup") {
+    await view.startVmOperation("vm_start");
+    await view.startVmOperation("vm_stop");
+    assert.deepEqual(paths, ["/api/panel/status"]);
+    tab.askStop();
+    assert.equal(tab.getSnapshot().confirmingStop, true);
+    await tab.getSnapshot().startVmOperation("vm_stop");
+    assert.deepEqual(paths, ["/api/panel/status", "/api/panel/vm/stop"]);
+  } else {
+    await view.startVmOperation("vm_start");
+    assert.deepEqual(paths, ["/api/panel/status", "/api/panel/vm/start"]);
+  }
+  tab.dispose();
+}
 
 globalThis.fetch = async () => Response.json({error:"部署目录不可信", control_blocked:true},{status:503});
 const unsafe = createPanel("unsafe");
@@ -919,6 +952,16 @@ for (const [key,value] of Object.entries({
   uuid:"synthetic", mounts:" /one\n\n /two ", agentspeed:"on"
 })) fields.set(key,value);
 const request = await deploymentRequest(fields);
+assert.deepEqual(vmStatusRequest("demo","first"),{env:"demo",ticket:"first"});
+assert.deepEqual(vmStatusRequest("demo"),{env:"demo"});
+for (const state of ["failed","action_required"]) {
+  assert.equal(vmRetry({state,retry:"home"}),undefined);
+  assert.equal(vmRetry({state}),"resume");
+  assert.equal(vmRetry({state,deployed:true,retry:"rebind",rebind_error:"未启动"}),"rebind");
+  fields.set("create",String(vmRetry({state,retry:"create"})==="create"));
+  assert.equal((await deploymentRequest(fields)).create,true);
+}
+assert.equal(vmRetry({state:"complete",deployed:true}),"rebind");
 assert.equal(request.subscription,"current");
 for (const create of [true,false]) {
   fields.set("create",String(create));

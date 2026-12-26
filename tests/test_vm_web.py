@@ -339,6 +339,99 @@ class WebTests(ConsoleTestCase):
         self.assertEqual(conn.getresponse().status, 403)
         self.assertEqual(self.engine.calls, [])
 
+    def refuse_ticket(self, req, competing_state):
+        env = req["env"]
+        ticket = self.server.prepare(req)["ticket"]
+
+        def refuse(*args, **kwargs):
+            self.engine.records[env] = dict(state=competing_state, steps=[], deployed=competing_state == "complete")
+            progress = engine._progress(env)
+            progress["steps"][0]["state"] = "complete"
+            return engine._not_started(progress, progress["steps"][1], "请稍后重新预览。")
+
+        with patch.object(self.engine, "run", side_effect=refuse):
+            self.post("run", dict(ticket=ticket, maintenance=True), expected=202)
+            self.server.thread.join(2)
+            self.assertFalse(self.server.thread.is_alive())
+        return ticket
+
+    def test_refused_attempt_survives_other_progress_without_changing_instance(self):
+        env = "review-test"
+        self.deploy(env)
+        self.engine.release.set()
+        for rebind in (False, True):
+            with self.subTest(rebind=rebind):
+                req = dict(request_body(), create=False, rebind=rebind)
+                self.engine.records[env] = dict(state="complete" if rebind else "failed", steps=[])
+                ticket = self.refuse_ticket(req, "running")
+                for state in ("running", "failed", "complete"):
+                    self.engine.records[env] = dict(state=state, steps=[], deployed=state == "complete")
+                    item = next(v for v in self.post("instances")["instances"] if v["env"] == env)
+                    self.assertEqual(item["state"], state)
+                    self.assertNotIn("rebind_error", item)
+                    self.assertEqual(self.post("status", {"env": env})["state"], state)
+                    status = self.post("status", {"env": env, "ticket": ticket})
+                    self.assertEqual(status["state"], "action_required")
+                    self.assertEqual(status["retry"], "rebind" if rebind and state == "complete" else "home")
+                    self.assertIn("本次部署未启动", status["error"])
+                    self.assertEqual("rebind_error" in status, rebind and state == "complete")
+                retry = self.server.prepare(dict(req, rebind=True))["ticket"]
+                self.post("run", dict(ticket=retry, maintenance=True), expected=202)
+                self.server.thread.join(2)
+                self.assertEqual(self.post("status", dict(env=env, ticket=retry))["state"], "complete")
+                self.assertEqual(self.post("status", dict(env=env, ticket=ticket))["retry"], "home")
+
+    def test_refused_create_retains_new_name_checks_on_continue(self):
+        env = "review-test"
+        req = dict(request_body(), create=True, mounts=[])
+        body = {k: req[k] for k in ("env", "subscription", "node", "landing", "mounts")}
+        def measure(request):
+            return dict(request, egress_ip="198.51.100.3", timezone="Europe/Paris", source_digest="a"*64)
+        with patch.object(web.guest, "profiles", return_value=self.home / "envs"), \
+                patch.object(web.egress, "measure", side_effect=measure):
+            refused = self.refuse_ticket(req, "idle")
+            attempt = self.post("status", dict(env=env, ticket=refused))
+            self.assertEqual(attempt["state"], "action_required")
+            self.assertEqual(attempt["retry"], "create")
+            self.assertEqual(self.post("instances")["instances"], [])
+            self.post("measure", dict(body, create=False), expected=409)
+            body["create"] = True
+            for state in ("failed", "action_required", "complete"):
+                self.engine.records[env] = dict(state=state, steps=[])
+                self.assertEqual(self.post("status", dict(env=env, ticket=refused))["retry"], "home")
+                self.assertEqual(self.post("status", dict(env=env))["state"], state)
+                self.post("measure", body, expected=409)
+                self.post("prepare", body, expected=409)
+            self.engine.records.pop(env)
+            seen = self.post("measure", body)
+            seen.pop("meta", None)
+            ticket = self.post("prepare", dict(body, seen_exit=seen))["ticket"]
+            self.assertTrue(self.engine.calls[-1][1]["create"])
+            self.engine.release.set()
+            self.post("run", dict(ticket=ticket, maintenance=True), expected=202)
+            self.server.thread.join(2)
+            self.assertEqual(self.post("status")["state"], "complete")
+
+    def test_create_failure_before_first_write_keeps_create_intent(self):
+        req = dict(request_body(), create=True, mounts=[])
+        with patch.object(web.guest, "profiles", return_value=self.home / "envs"):
+            for error in (None, SetupError("请重新预览。")):
+                ticket = self.server.prepare(req)["ticket"]
+                self.engine.fingerprint = "b" * 64
+                with patch.object(self.engine, "run", wraps=self.engine.run, side_effect=error):
+                    self.post("run", dict(ticket=ticket, maintenance=True), expected=202)
+                    self.server.thread.join(2)
+                attempt = self.post("status", dict(env=req["env"], ticket=ticket))
+                self.assertEqual(attempt["retry"], "create")
+                self.assertIn(attempt["state"], ("action_required", "failed"))
+                self.assertEqual(self.post("status", dict(env=req["env"]))["state"], "idle")
+
+    def test_refused_create_does_not_inherit_competing_complete_record(self):
+        with patch.object(web.guest, "profiles", return_value=self.home / "envs"):
+            self.refuse_ticket(dict(request_body(), create=True), "complete")
+        self.assertIn("本次部署未启动", self.post("status")["error"])
+        self.assertEqual(self.server.status("review-test", resolve=False)["state"], "complete")
+
     def test_rebind_early_failure_keeps_installed_vm_and_retry_after_switch(self):
         env = "review-test"
         self.deploy(env)

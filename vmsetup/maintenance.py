@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import tempfile
 
@@ -66,26 +67,109 @@ def vm_context(name):
     return ctx, owner
 
 
-def vm_plan(name, remove):
+MISSING_DIRECTORY = '缺少此实例的部署记录目录，请先恢复原目录，再重新预览。'
+UNKNOWN_SERVICE = '无法确认启动服务的归属或空闲状态，请核对服务后重新预览。'
+UNLOAD_FAILED = '未能确认启动服务已全部卸载。控制文件已保留，请重新预览。'
+
+
+def _target(path):
+    return f'gui/{os.getuid()}/{path.stem}'
+
+
+def _print_service(path):
+    return guest.assets.run(['/bin/launchctl', 'print', _target(path)],
+                            '无法检查启动服务，请稍后重新预览。', allowed=(0, 113))
+
+
+def _idle_service(ctx, path, recorded):
+    result = _print_service(path)
+    if result.returncode == 113:
+        return False
+    if result.returncode != 0 or not recorded:
+        raise Problem(UNKNOWN_SERVICE)
+    data = guest._read_file(path)
+    if digest(data) != recorded:
+        raise Problem(DRIFT)
+    try:
+        plist = plistlib.loads(data)
+        lines = result.stdout.decode().splitlines()
+    except (ValueError, plistlib.InvalidFileException):
+        raise Problem(UNKNOWN_SERVICE) from None
+    args = ([str(ctx['state_dir'] / 'proxy-tunnel.sh')] if path.stem.endswith('.proxy-tunnel')
+            else [str(ctx['wrapper']), 'start', '--foreground', '--tty=false', ctx['name']])
+    if (not isinstance(plist, dict) or plist.get('Label') != path.stem
+            or plist.get('ProgramArguments') != args or plist.get('Program', args[0]) != args[0]
+            or not lines or lines[0] != _target(path) + ' = {' or lines[-1] != '}'):
+        raise Problem(UNKNOWN_SERVICE)
+
+    # Only top-level fields describe the job. Nested coalitions have their own state.
+    expected = {'path': str(path), 'program': args[0], 'state': 'not running', 'arguments': '{'}
+    block = None
+    arguments = []
+    for line in lines[1:-1]:
+        if block is not None:
+            if line == '\t}':
+                block = None
+            elif block == 'arguments':
+                arguments.append(line)
+            elif line and not line.startswith('\t\t'):
+                raise Problem(UNKNOWN_SERVICE)
+            continue
+        if not line:
+            continue
+        if not line.startswith('\t') or line.startswith('\t\t'):
+            raise Problem(UNKNOWN_SERVICE)
+        key, sep, value = line[1:].partition(' = ')
+        if not sep or not key or key.strip() != key or '=' in key or key == 'pid':
+            raise Problem(UNKNOWN_SERVICE)
+        if key in ('path', 'program', 'state', 'arguments') and expected.pop(key, None) != value:
+            raise Problem(UNKNOWN_SERVICE)
+        if value == '{':
+            block = key
+    if block is not None or expected or arguments != ['\t\t' + arg for arg in args]:
+        raise Problem(UNKNOWN_SERVICE)
+    return True
+
+
+def _vm_snapshot(name):
     ctx, owner = vm_context(name)
-    state = ctx['state_dir']
+    if engine._directory(name) is None:
+        raise Problem(MISSING_DIRECTORY)
     try:
         actual = guest.check_owned(ctx, owner, probe_launchd=True)
+        if guest._state(ctx) != 'Stopped' or os.path.lexists(ctx['state_dir'] / '.tunnel-enabled'):
+            raise Problem('请先在实例列表停止 VM 和隧道，再预览维护。')
+        files = {path: (actual[path], local.stamp(path)) for path in guest.control_paths(ctx)}
+        agents = sorted((p for p in files if p.suffix == '.plist'), key=lambda p: p.stem.endswith('.vm'))
+        services = tuple(p for p in agents if _idle_service(ctx, p, actual[p]))
+        for path in services:
+            if not any(owner.get(key, {}).get(path.name) == actual[path] for key in ('controls', 'pending_controls')):
+                raise Problem(UNOWNED)
     except guest.GuestError as error:
         raise Problem(str(error)) from None
-    if guest._state(ctx) != 'Stopped' or os.path.lexists(state / '.tunnel-enabled'):
-        raise Problem('请先在实例列表停止 VM 和隧道，再预览维护。')
-    files = {}
-    changes = []
-    for path in guest.control_paths(ctx):
-        if path.suffix == '.plist':
-            label = path.stem
-            probe = guest.assets.run(['/bin/launchctl', 'print', f'gui/{os.getuid()}/{label}'],
-                                     '无法检查服务。', allowed=(0, 113))
-            if probe.returncode != 113:
-                raise Problem('仍有服务已加载，请先完成停机再维护。')
-        old = actual[path]
-        files[path] = (old, local.stamp(path))
+    return ctx, owner, files, services
+
+
+def _unload(ctx, owner, files, services):
+    # The diff may be slow. Check again immediately before each bootout and before file changes.
+    if _vm_snapshot(ctx['name']) != (ctx, owner, files, services):
+        raise Problem(DRIFT)
+    for index, path in enumerate(services):
+        try:
+            result = guest.assets.run(['/bin/launchctl', 'bootout', _target(path)], UNLOAD_FAILED)
+            if result.returncode != 0 or _print_service(path).returncode != 113:
+                raise Problem(UNLOAD_FAILED)
+        except guest.GuestError:
+            raise Problem(UNLOAD_FAILED) from None
+        if _vm_snapshot(ctx['name']) != (ctx, owner, files, services[index + 1:]):
+            raise Problem(DRIFT)
+
+
+def vm_plan(name, remove):
+    snapshot = _vm_snapshot(name)
+    ctx, _, files, services = snapshot
+    changes = ['卸载空闲服务 ' + path.stem for path in services]
+    for path, (old, _) in files.items():
         if remove:
             if old:
                 changes.append('移除 ' + path.name)
@@ -104,7 +188,7 @@ def vm_plan(name, remove):
                 raise Problem('还有控制文件之外的配置差异，请在原环境核对。')
             if not any(change.endswith(' ' + path.name) for change in changes):
                 changes.append('更新 ' + path.name)
-    return changes, (ctx, owner, files)
+    return changes, snapshot
 
 
 def host_files(name):
@@ -262,17 +346,26 @@ def apply(kind, name, remove, plan):
             directory = install.private_dir(root / 'web', home)
             locks.enter_context(install.install_lock(root))
         else:
-            ctx, owner, files = plan[1]
+            ctx, owner, files, services = plan[1]
+            if ctx['name'] != name:
+                raise Problem(DRIFT)
             directory = engine._directory(name)
+            if directory is None:
+                raise Problem(MISSING_DIRECTORY)
         if not directory or not locks.enter_context(engine._instance_lock(directory, create=True)):
             raise Problem('已有部署正在运行，请稍后重试。')
         if kind == 'vm':
             locks.enter_context(guest._lock(ctx))
             fd = engine._open_private(ctx['state_dir'] / '.vm-lifecycle.lock', os.O_RDWR | os.O_CREAT)
             locks.callback(os.close, fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Problem('此实例正在执行其他操作，请稍后重新预览。') from None
         if preview(kind, name, remove) != plan:
             raise Problem(DRIFT)
+        if kind == 'vm':
+            _unload(ctx, owner, files, services)
         if kind == 'reservation':
             retire(directory, paths, separate=True)
             return

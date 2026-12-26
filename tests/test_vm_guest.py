@@ -433,7 +433,7 @@ class GuestTests(unittest.TestCase):
         actual = self.root / "agent-data"
         actual.mkdir()
         rejected = []
-        for name in (".claude", ".codex"):
+        for name in (".claude", ".codex", ".claude-ny", ".CLAUDE-Work", ".claude-asvm-demo"):
             physical = actual / name.removeprefix(".")
             (physical / "sessions").mkdir(parents=True)
             alias = self.home / name
@@ -449,6 +449,152 @@ class GuestTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(GuestError, "敏感目录"):
                 guest.preview(request(mounts=[str(path)]), 7897)
         self.assertEqual(guest._mounts([str(project)], self.home), [str(project)])
+
+    def test_old_mount_cannot_be_reused_after_becoming_an_account_directory(self):
+        self.fake_assets()
+        self.use(patch.object(guest, "_lima"))
+        project = self.home / "Projects/sample"
+        project.mkdir(parents=True)
+        ctx = guest.prepare(request(_first_hop_sha256=BINDING, mounts=[str(project)]), 7897)
+        (self.home / ".claude-ny").symlink_to(project, target_is_directory=True)
+        with self.assertRaisesRegex(GuestError, "敏感目录"):
+            guest.preview(request(source_digest=BINDING), 7897)
+        with self.assertRaisesRegex(GuestError, "敏感目录"):
+            guest.create(ctx)
+        self.assertFalse(ctx["instance"].exists())
+
+    def test_controls_resume_after_two_interrupted_upgrades(self):
+        self.fake_assets()
+        ctx = guest._paths("demo-vm")
+        ctx["profile_dir"].mkdir(mode=0o700)
+        ctx["state_dir"].mkdir(mode=0o700, parents=True)
+        paths = guest.control_paths(ctx)
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"original")
+        digest = guest.assets.digest
+        owner = {"controls": {path.name: digest(b"original") for path in paths}}
+        guest._save_owner(ctx, owner)
+
+        def deploy(ctx, *, diff):
+            if not diff:
+                if version != b"final":
+                    paths[index].write_bytes(version)
+                    raise GuestError("interrupted")
+                for path in paths:
+                    path.write_bytes(version)
+            return 0
+
+        self.use(patch.object(guest, "_deploy", side_effect=deploy))
+        self.use(patch.object(guest, "control_digest", side_effect=lambda *_: digest(version)))
+        for index, version in enumerate((b"first", b"second")):
+            with self.assertRaisesRegex(GuestError, "interrupted"):
+                guest.sync_controls(ctx, json.loads(ctx["marker"].read_bytes()))
+        owner = json.loads(ctx["marker"].read_bytes())
+        self.assertEqual(guest.check_owned(ctx, owner)[paths[0]], digest(b"first"))
+        paths[0].write_bytes(b"unrecorded")
+        with self.assertRaisesRegex(GuestError, "安装记录"):
+            guest.sync_controls(ctx, owner)
+        paths[0].write_bytes(b"first")
+        version = b"final"
+        guest.sync_controls(ctx, owner)
+        saved = json.loads(ctx["marker"].read_bytes())
+        self.assertEqual(saved, {"controls": {path.name: digest(version) for path in paths}})
+
+    def test_controls_stay_managed_after_interrupted_restore(self):
+        from vmsetup import maintenance, web
+
+        self.fake_assets()
+        ctx = guest._paths("demo-vm")
+        ctx["profile_dir"].mkdir(mode=0o700)
+        ctx["state_dir"].mkdir(mode=0o700, parents=True)
+        paths = guest.control_paths(ctx)
+        original = {path.name: guest.assets.digest(b"installed") for path in paths}
+        guest._save_owner(ctx, {"controls": original})  # Uninstall retained only the receipt.
+        server = SimpleNamespace(lock=web.threading.Lock(), early_jobs={}, job=None,
+                                 status=lambda *_: dict(state="complete", readiness="unverified", login="unverified"))
+        self.use(patch.object(web.instances, "discover", return_value=({}, {ctx["name"]})))
+
+        def deploy(ctx, *, diff):
+            if not diff:
+                for path in paths[:count]:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(version)
+                if count < len(paths):
+                    raise GuestError("interrupted")
+            return 0
+
+        self.use(patch.object(guest, "_deploy", side_effect=deploy))
+        self.use(patch.object(guest, "control_digest", side_effect=lambda *_: guest.assets.digest(version)))
+        for count, version in ((0, b"first"), (2, b"second")):
+            with self.assertRaisesRegex(GuestError, "interrupted"):
+                guest.sync_controls(ctx, json.loads(ctx["marker"].read_bytes()))
+            self.assertTrue(maintenance.managed(ctx["name"]))
+            rows = web.Server.list_instances(server)["instances"]
+            self.assertEqual([(row["env"], row["managed"]) for row in rows], [(ctx["name"], True)])
+            owner = json.loads(ctx["marker"].read_bytes())
+            self.assertEqual(owner["controls"], original)
+            guest.check_owned(ctx, owner)
+            # A newer release's files are not authorized by this receipt.
+            version = b"unreceipted"
+            paths[-3].write_bytes(version)
+            with self.assertRaisesRegex(GuestError, "安装记录"):
+                guest.check_owned(ctx, owner)
+            paths[-3].unlink()
+
+        count, version = len(paths), b"final"
+        guest.sync_controls(ctx, owner)
+        self.assertTrue(maintenance.managed(ctx["name"]))
+        self.assertEqual(json.loads(ctx["marker"].read_bytes()),
+                         {"controls": {p.name: guest.assets.digest(version) for p in paths}})
+
+    def test_published_lima_template_bytes(self):
+        # v0.1.0 through v1.0.0 share the same managed template and boot firewall.
+        ctx = dict(ports=dict(SSH_LOCAL_PORT=2222), guest_uid=501, timezone="Etc/UTC",
+                   image=("/fixture/image", "a" * 64), mounts=["/Users/demo/Projects/example"])
+        self.assertEqual(guest.assets.digest(guest._yaml(ctx)),
+                         "e607f433309e21e585553fca0e67ba21419a0395929f7cd2a531e11b2d172e63")
+        ctx["ports"]["ORCA_PORT"] = 23456
+        self.assertEqual(guest.assets.digest(guest._yaml(ctx)),
+                         "99896e2614f59de37b421d4f720db13db7243d7a2297bab8e4695fdd63037ead")
+
+    def test_incomplete_disk_requires_matching_expansion_before_resume(self):
+        self.fake_assets()
+        def lima(ctx, command, *args, **kwargs):
+            if command == "template":
+                self.assertEqual(args[:2], ("copy", "--embed-all"))
+                self.assertEqual(ctx["env"]["LIMA_HOME"], str(ctx["lima_home"]))
+                self.assertEqual(Path(args[-2]), ctx["source"])
+                for directory in (ctx["profile_dir"], ctx["instance"], ctx["state_dir"]):
+                    self.assertNotIn(directory, Path(args[-1]).resolve().parents)
+                Path(args[-1]).write_bytes(b"expanded")
+            return b""
+        self.use(patch.object(guest, "_lima", side_effect=lima))
+        ctx = guest.prepare(request(_first_hop_sha256=BINDING), 7897)
+        ctx["instance"].mkdir(mode=0o700)
+        disk = ctx["instance"] / "disk"
+        disk.write_bytes(b"old disk")
+        marker = ctx["marker"].read_bytes()
+        live = ctx["instance"] / "lima.yaml"
+        live.write_bytes(b"unexpected")
+        with self.assertRaisesRegex(GuestError, "差异"):
+            guest.preview(request(), 7897)
+        live.write_bytes(b"expanded")
+        self.assertEqual(guest.preview(request(), 7897)["instance"], "existing")
+        for key, message in (("source", "源 YAML"), ("wrapper", "启动入口")):
+            path = ctx[key]
+            backup = path.with_suffix(".saved")
+            path.rename(backup)
+            with self.subTest(key=key), self.assertRaisesRegex(GuestError, message):
+                guest.preview(request(), 7897)
+            backup.rename(path)
+        live.unlink()
+        with self.assertRaisesRegex(GuestError, "lima.yaml.*恢复"):
+            guest.preview(request(), 7897)
+        with self.assertRaisesRegex(GuestError, "lima.yaml.*恢复"):
+            guest.create(ctx)
+        self.assertEqual(ctx["marker"].read_bytes(), marker)
+        self.assertEqual(disk.read_bytes(), b"old disk")
 
     def test_prepare_rejects_invalid_internal_binding_before_writes(self):
         cache = self.fake_assets()

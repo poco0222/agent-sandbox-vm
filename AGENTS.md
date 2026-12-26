@@ -1,7 +1,8 @@
 # Repository Guidelines (`agent-sandbox-vm`)
 
 ## Dispatch & Agent Policy
-- **Never dispatch Claude**: Do not use Claude (local `claude`, remote `claude-vm` / sandbox targets, or Claude models) for any dispatch in this repository — including Orca worker dispatches, `/multi-check`, joint design, independent reviews, subagents, or handoffs. This repository rule overrides any global or skill default that would otherwise include Claude; use non-Claude agents only.
+- **Claude Work only.** Claude may participate only through Orca’s verified local Work environment (`~/.claude-asvm-work`). This applies to all dispatches, including Orca workers, `/multi-check`, joint design, independent reviews, subagents, and handoffs. Never use NY, an unisolated CLI, remote or sandbox targets, or any other Claude environment, even if a global or skill default selects one.
+- Before each dispatch, retry, or session reuse, follow the global account, isolation, subscription, and quota checks. If the target is not verified as Work or Work is unavailable, skip Claude and report why. Never switch accounts automatically.
 
 ## Security & Secret Boundaries
 - **Never commit secrets, personal instances, or runtime state**: Personal environment configs (`/envs/*` other than `envs/example/`), personal verification ledgers (`docs/*-verification.md`), SSH private keys (`*_ed25519*`), OAuth credentials, `mihomo*.yaml`, `sing-box*.json`, `mihomo/`, `sing-box/`, Clash Verge profiles, `.tunnel-enabled`, `.browser.lock`, `baseline.json`, legacy schedule state/logs (`.schedule-*`, `schedule.log`), `*.tmp`, `diffdisk`/`basedisk`, or binary archives (`*.tar.gz`, `*.gz`) stay strictly outside Git in local ignored paths, `~/DevTools/state/<env>/`, or inside the VM.

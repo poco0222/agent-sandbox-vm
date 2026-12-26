@@ -1,5 +1,6 @@
 """Isolated tests for the shared VM deployment gates and progress."""
 
+from contextlib import ExitStack
 import json
 from hashlib import sha256
 import os
@@ -350,6 +351,84 @@ class EngineTests(unittest.TestCase):
         self.calls.verify_egress.assert_not_called()
         self.calls.apps.assert_not_called()
 
+    def reader(self):
+        directory = engine._directory('unit-vm', create=True)
+        with engine._instance_lock(directory, create=True) as acquired:
+            self.assertTrue(acquired)
+        lease = self.enter(ExitStack())
+        self.assertTrue(lease.enter_context(engine._instance_lock(directory)))
+        return lease
+
+    def test_short_read_lock_retries_and_rechecks_plan(self):
+        cfg = request(create=True)
+        plan = engine.preview(cfg)
+        for drift in (True, False):
+            reader = self.reader()
+            def release(_delay):
+                reader.close()
+                if drift:
+                    self.calls.preview.return_value['port'] += 1
+            with patch.object(engine.time, 'sleep', side_effect=release) as wait:
+                result = engine.run(cfg, expected_plan=plan)
+            wait.assert_called_once()
+            if drift:
+                self.assertTrue(result['not_started'])
+                self.assertIn('重新预览', result['steps'][1]['message'])
+                self.calls.first_hop.assert_not_called()
+                self.assertFalse((self.directory / 'status.json').exists())
+                self.calls.preview.return_value['port'] -= 1
+            else:
+                self.assertEqual(result['state'], 'complete')
+                self.calls.create.assert_called_once()
+
+    def test_web_refusal_keeps_ledger_and_next_ticket_runs(self):
+        cfg = request(mounts=[])
+        with web.Server(engine) as server:
+            def start():
+                ticket = server.prepare(cfg)['ticket']
+                server.start(dict(ticket=ticket, maintenance=False))
+                server.thread.join(2)
+                self.assertFalse(server.thread.is_alive())
+                return server.status('unit-vm', attempt=True, ticket=ticket, resolve=False)
+
+            with self.reader():
+                denied = start()
+                self.assertEqual(denied['state'], 'action_required')
+                self.assertIn('本次部署未启动', denied['error'])
+                self.assertEqual(server.status('unit-vm', resolve=False)['state'], 'idle')
+                self.calls.first_hop.assert_not_called()
+            self.assertEqual(start()['state'], 'complete')
+            self.calls.create.assert_called_once()
+
+    def test_persistent_reader_and_maintenance_writer_do_not_accept_deployment(self):
+        cfg = request()
+        plan = engine.preview(cfg)
+        with self.reader(), patch.object(engine.time, 'sleep') as wait:
+            result = engine.run(cfg, expected_plan=plan)
+            self.assertEqual(result['state'], 'action_required')
+            self.assertIn('本次部署未启动', result['steps'][1]['message'])
+            self.assertTrue(0 < sum(call.args[0] for call in wait.call_args_list) < 1)
+            self.assertEqual(engine.status('unit-vm')['state'], 'idle')
+        with engine._instance_lock(self.directory, create=True) as held, patch.object(engine.time, 'sleep') as wait:
+            self.assertTrue(held)
+            self.assertTrue(engine.run(cfg)['not_started'])
+            wait.assert_not_called()
+        self.assertFalse((self.directory / 'status.json').exists())
+        self.calls.first_hop.assert_not_called()
+
+    def test_confirmed_request_losing_race_after_preview_is_not_joined(self):
+        cfg = request()
+        plan = engine.preview(cfg)
+        def competitor(_request):
+            directory = engine._directory('unit-vm', create=True)
+            self.assertTrue(self.enter(engine._instance_lock(directory, create=True)))
+            engine._write_progress(directory, engine._progress('unit-vm', 'running'))
+            return self.calls.preview.return_value
+        self.calls.preview.side_effect = competitor
+        self.assertTrue(engine.run(cfg, expected_plan=plan)['not_started'])
+        self.assertEqual(engine.status('unit-vm')['state'], 'running')
+        self.calls.first_hop.assert_not_called()
+
     def test_same_instance_joins_active_run(self):
         entered = threading.Event()
         release = threading.Event()
@@ -371,6 +450,11 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(active['steps'][4]['state'], 'running')
             self.assertIn('反向隧道', active['steps'][4]['message'])
             self.assertEqual(engine.run(request()), active)
+            other = request(egress_ip='203.0.113.5')
+            denied = engine.run(other, expected_plan=engine.preview(other))
+            self.assertTrue(denied['not_started'])
+            self.assertEqual(denied['state'], 'action_required')
+            self.assertEqual(engine.status('unit-vm'), active)
             self.assertEqual(engine.status('another-vm')['state'], 'idle')
             self.calls.prepare.assert_called_once()
             self.calls.create.assert_called_once()

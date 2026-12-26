@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from vmsetup import ActionRequired, egress, guest, hosts, network, network_probe
 from vmsetup.network_catalog import LIMIT, concrete
@@ -45,6 +45,8 @@ class VMNetworkTest(unittest.TestCase):
         self.home = Path(directory.name).resolve()
         self.root = self.home / network.clash.CLASH_DIR
         self.start_patch(patch.dict(os.environ, {'HOME': str(self.home), 'ASVM_APPLICATIONS_DIR': str(self.home / 'none')}))
+        self.start_patch(patch.object(guest, 'profiles', return_value=self.home / 'envs'))
+        self.start_patch(patch.object(hosts, 'legacy_reservations', return_value=[]))
         self.write('profiles.yaml', 'current: fixture\nitems:\n- {uid: fixture, type: remote, file: fixture.yaml}\n')
         self.fixture()
         self.request = {'env': 'review', 'subscription': network.catalog()[0]['id'], 'node': NODE,
@@ -477,6 +479,232 @@ class VMNetworkTest(unittest.TestCase):
         with self.assertRaisesRegex(ActionRequired, '防直连规则冲突'):
             network.preview(dict(request, landing=dict(request['landing'], server=protected)))
         self.assertEqual(before, self.snapshot())
+
+    def test_shared_listener_selector_and_unrelated_group(self):
+        self.write('config.yaml', {'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        first = {'name': 'Work', 'type': 'select', 'proxies': [NODE]}
+        second = {'name': 'NY', 'type': 'select', 'proxies': ['Work']}
+        listener = dict(name='existing', type='mixed', listen='127.0.0.1', port=41002)
+        for target in ('Work', 'NY', 'DIRECT'):
+            with self.subTest(target=target):
+                self.fixture(**{'proxy-groups': [first, second]}, listeners=[dict(listener, proxy=target)])
+                before = self.snapshot()
+                if target == 'DIRECT':
+                    self.assertTrue(network.preview(self.request)['changed'])
+                else:
+                    with self.assertRaisesRegex(ActionRequired, '监听'):
+                        network.preview(self.request)
+                self.assertEqual(before, self.snapshot())
+        self.fixture(**{'proxy-groups': [SUBSCRIPTION['proxy-groups'][0], first, second]},
+                     listeners=[dict(listener, proxy='NY')])
+        self.assertTrue(network.preview(self.request)['changed'])
+
+    def test_shared_host_selector_without_current_listener(self):
+        self.write('config.yaml', {'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        work, ny = Mock(), Mock()
+        for host, group, port in ((work, 'Work', 41001), (ny, 'NY', 41002)):
+            host.name = group.lower()
+            host.config = self.home / host.name
+            host.config.touch(mode=0o600)
+            host.data.return_value = (None, None, None, port, None, group)
+        self.start_patch(patch.object(hosts.envs, 'discover', return_value=[work, ny]))
+        for name in ('Work', 'NY', 'Ordinary'):
+            with self.subTest(name=name):
+                self.fixture(**{'proxy-groups': [dict(name=name, type='select', proxies=[NODE])]})
+                before = self.snapshot()
+                if name == 'Ordinary':
+                    self.assertTrue(network.preview(self.request)['changed'])
+                else:
+                    with self.assertRaisesRegex(ActionRequired, '主机'):
+                        network.preview(self.request)
+                self.assertEqual(before, self.snapshot())
+
+    def test_vm_preserves_both_host_rule_prefixes(self):
+        self.write('config.yaml', {'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        self.write('profiles.yaml', {'current': 'fixture', 'items': [
+            {'uid': 'fixture', 'type': 'remote', 'file': 'fixture.yaml', 'option': {'rules': 'private'}},
+            {'uid': 'private', 'type': 'rules', 'file': 'rules.yaml'}]})
+        current = network.runtime.required_rules()
+        legacy = [r for r in current if '153.61.224.0/22' not in r]
+        self.assertEqual((len(legacy), len(current)), (15, 16))
+        for policy in (legacy, current):
+            with self.subTest(size=len(policy)):
+                self.write('profiles/rules.yaml', {'prepend': policy + ['DOMAIN,keep.test,DIRECT']})
+                before = self.snapshot()
+                plan = network._plan(self.request)[0]
+                rows = network.helper('parse', dict(plan.changes)['profiles/rules.yaml'])['prepend']
+                self.assertEqual(rows[:len(policy)], policy)
+                self.assertIn(LANDING_IP, rows[len(policy)])
+                self.assertEqual(rows[len(policy) + 1:], ['DOMAIN,keep.test,DIRECT'])
+                for ip in ('160.79.104.1', '153.61.224.1'):
+                    with self.assertRaisesRegex(ActionRequired, '防直连规则冲突'):
+                        network.preview(dict(self.request, landing=dict(self.request['landing'], server=ip)))
+                self.assertEqual(before, self.snapshot())
+
+    def test_shared_host_upgrade_preserves_existing_vm_and_rule_tail(self):
+        self.write('config.yaml', {'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        self.start_patch(patch.object(network.clash, 'check_port'))
+        self.write('profiles.yaml', {'current': 'fixture', 'items': [
+            {'uid': 'fixture', 'type': 'remote', 'file': 'fixture.yaml', 'option': {'rules': 'private'}},
+            {'uid': 'private', 'type': 'rules', 'file': 'rules.yaml'}]})
+        policy = network.runtime.required_rules()
+        legacy = [r for r in policy if '153.61.224.0/22' not in r]
+        request = dict(self.request, source_digest=network.node_digest(SUBSCRIPTION['proxies'][0]))
+        for ip in (LANDING_IP, '153.61.224.1'):
+            tail = [f'IP-CIDR,{ip}/32,{NODE},no-resolve', 'DOMAIN,keep.test,DIRECT']
+            self.write('profiles/rules.yaml', {'prepend': legacy + tail})
+            before = self.snapshot()
+            binding = dict(LANDING_IP=ip, FIRST_HOP_SHA256=sha256(NODE.encode()).hexdigest())
+            with patch('vmsetup.instances.control_profiles', return_value=[binding]):
+                if ip == LANDING_IP:
+                    plan = network._plan(request, host_port=41788)[0]
+                    rows = network.helper('parse', dict(plan.changes)['profiles/rules.yaml'])['prepend']
+                    self.assertEqual(rows, policy + tail)
+                else:
+                    with self.assertRaisesRegex(ActionRequired, '已有 VM'):
+                        network._plan(request, host_port=41788)
+            self.assertEqual(before, self.snapshot())
+
+    def test_shared_vm_port_allows_distinct_pins_but_not_selector_pollution(self):
+        self.write('config.yaml', {'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+        self.start_patch(patch.object(hosts, 'host_ports', return_value={41001, 41002}))
+        binding = dict(ENV_NAME='one', LIMA_INSTANCE='one', HOST_PROXY_PORT='7890',
+                       LANDING_IP=LANDING_IP, FIRST_HOP_SHA256=sha256(NODE.encode()).hexdigest())
+        self.start_patch(patch('vmsetup.instances.control_profiles', return_value=[binding]))
+        request = dict(self.request, env='two', maintenance=True,
+                       landing=dict(self.request['landing'], server='203.0.113.18'))
+        group = dict(name='Fixed', type='select', proxies=[NODE])
+        rules = [f'IP-CIDR,{LANDING_IP}/32,Fixed,no-resolve', 'MATCH,DIRECT']
+        self.fixture(rules=rules, **{'proxy-groups': [group]})
+        before = self.snapshot()
+        with self.assertRaisesRegex(ActionRequired, '已有 VM 的固定首跳'):
+            network.ensure_first_hop(request)
+        self.assertEqual(before, self.snapshot())
+        self.fixture(rules=rules, **{'proxy-groups': [SUBSCRIPTION['proxy-groups'][0], group]})
+        with self.assertRaisesRegex(ActionRequired, '重新打开'):
+            network.ensure_first_hop(request)
+        self.assertFalse(network.preview(self.request)['changed'])
+        self.assertFalse(network.preview(request)['changed'])
+
+    def missing_udp_listener(self):
+        first = dict(name=NODE, type='socks5', server='192.0.2.25', port=1080, udp=True)
+        self.fixture(proxies=[first])
+        self.write('config.yaml', {'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        self.start_patch(patch.object(network.clash, 'check_port'))
+        self.start_patch(patch.object(network.clash, 'require_verge_closed'))
+        self.start_patch(patch.object(hosts, 'host_ports', return_value=set()))
+        request = dict(self.request, maintenance=True, source_digest=network.node_digest(first),
+                       landing=dict(type='hysteria2', server=LANDING_IP, port=443, password='fixture'))
+        plan, chain, _, _ = network._plan(request)
+        network.clash.apply_network(plan, self.home / 'backup', maintenance_confirmed=True)
+        next((self.root / 'profiles').glob('m-asvm-*.yaml')).write_text('listeners: []\n')
+        ctx = guest._paths(request['env'])
+        for key in ('profile_dir', 'state_dir'):
+            ctx[key].mkdir(mode=0o700, parents=True)
+        ports = {'SSH_LOCAL_PORT': 22001, 'BROWSER_VNC_PORT': 22002}
+        profile = guest._host_profile(dict(ctx, guest_uid=501, ports=ports, host_port=plan.port,
+                                            egress_ip=request['egress_ip'], timezone='Etc/UTC',
+                                            landing=request['landing'], udp_group=plan.group,
+                                            first_hop_sha256=sha256(chain[-1].encode()).hexdigest()))
+        config = ctx['state_dir'] / 'env.sh'
+        config.write_bytes(profile)
+        config.chmod(0o600)
+        owner = dict(version=1, ports=ports, host_port=plan.port, profiles=[sha256(profile).hexdigest()])
+        ctx['marker'].write_text(json.dumps(owner))
+        ctx['marker'].chmod(0o600)
+        return request, plan.port, ctx['marker'], config
+
+    def test_udp_listener_restore_only_own_reservations(self):
+        request, port, _, _ = self.missing_udp_listener()
+        preview = network.preview(request)
+        self.assertEqual(preview['port'], port)
+        with self.assertRaisesRegex(ActionRequired, '已备份并写入'):
+            network.ensure_first_hop(request, expected_fingerprint=preview['fingerprint'])
+        self.assertFalse(network.preview(request)['changed'])
+
+    def test_udp_listener_restore_without_controller_requires_matching_source(self):
+        request, port, marker, config = self.missing_udp_listener()
+        config.unlink()
+        source = marker.parent / (request['env'] + '.yaml')
+        source.write_bytes(b'fixture')
+        owner = json.loads(marker.read_text())
+        owner['yaml_sha256'] = sha256(source.read_bytes()).hexdigest()
+        marker.write_text(json.dumps(owner))
+        self.assertEqual(network.preview(request)['port'], port)
+        source.write_bytes(b'changed')
+        with self.assertRaises(ActionRequired):
+            network.preview(request)
+
+    def test_udp_listener_restore_rejects_foreign_or_unverified_sources(self):
+        request, port, marker, config = self.missing_udp_listener()
+        before = self.snapshot()
+        with self.assertRaises(ActionRequired):
+            network.preview(dict(request, create=True))
+        with patch.object(hosts, 'host_ports', return_value={port}), self.assertRaises(ActionRequired):
+            network.preview(request)
+        other = config.parent.parent / 'other-vm' / 'env.sh'
+        other.parent.mkdir(mode=0o700)
+        for data in (config.read_bytes(), b'ENV_NAME=other\nLIMA_INSTANCE=other\nHOST_PROXY_PORT=%d\n' % port,
+                     b'ENV_NAME=other\nLIMA_INSTANCE=other\nSSH_LOCAL_PORT=%d\n' % port):
+            other.write_bytes(data)
+            other.chmod(0o600)
+            with self.assertRaises(ActionRequired):
+                network.preview(request)
+        other.unlink()
+        config.write_bytes(config.read_bytes() + b'# unrecorded change\n')
+        with self.assertRaises(ActionRequired):
+            network.preview(request)
+        marker.unlink()
+        with self.assertRaises(ActionRequired):
+            network.preview(request)
+        self.assertEqual(before, self.snapshot())
+
+    def test_udp_listener_restore_rechecks_other_owner_under_lock(self):
+        request, port, marker, _ = self.missing_udp_listener()
+        preview = network.preview(request)
+        before = self.snapshot()
+
+        @contextmanager
+        def locked(_):
+            other = marker.parent.parent / 'other' / marker.name
+            other.parent.mkdir(mode=0o700)
+            other.write_text(json.dumps(dict(version=1, ports={}, host_port=port)))
+            yield
+
+        with patch.object(network.install, 'install_lock', locked), patch.object(network.clash, 'apply_network') as apply:
+            with self.assertRaises(ActionRequired):
+                network.ensure_first_hop(request, expected_fingerprint=preview['fingerprint'])
+            apply.assert_not_called()
+        self.assertEqual(before, self.snapshot())
+
+    def test_vm_write_rechecks_shared_state_under_lock(self):
+        self.write('config.yaml', {'mixed-port': 7890})
+        self.start_patch(patch.object(network.clash, 'offline_validate'))
+        self.start_patch(patch.object(hosts, 'host_ports', return_value=set()))
+        apply = self.start_patch(patch.object(network.clash, 'apply_network'))
+        for drift in ('binding', 'forward', 'config'):
+            with self.subTest(drift=drift):
+                self.write('config.yaml', {'mixed-port': 7890})
+
+                @contextmanager
+                def locked(_):
+                    if drift == 'config':
+                        self.write('config.yaml', {'mixed-port': 7891})
+                    profile = dict(ENV_NAME='other', LIMA_INSTANCE='other', HOST_PROXY_PORT='7890',
+                                   LANDING_IP='203.0.113.55', FIRST_HOP_SHA256='a' * 64)
+                    with patch('vmsetup.instances.control_profiles', return_value=[profile] if drift == 'binding' else []), \
+                            patch.object(guest, 'vm_ports', return_value=({7890} if drift == 'forward' else set(), {7890})):
+                        yield
+                with patch.object(network.install, 'install_lock', locked), self.assertRaises(ActionRequired):
+                    network.ensure_first_hop(dict(self.request, maintenance=True))
+                apply.assert_not_called()
 
     def test_existing_vm_pinned_selector_is_not_changed_by_another_deployment(self):
         self.write('config.yaml', {'mode': 'rule', 'mixed-port': 7890})

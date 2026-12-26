@@ -816,6 +816,12 @@ export function createPanel(env, probeOnOpen = true) {
     }
     return true;
   }
+  function powerAction() {
+    const checks = local?.checks;
+    if (localError || checks?.vm?.status !== "stopped") return "stop";
+    return local.panel?.tunnel_enabled === true ||
+      checks.vm_agent?.status === "pass" || checks.tunnel_agent?.status === "pass" ? "cleanup" : "start";
+  }
   function canControlVm() {
     return !controlBlocked && isServerWritable() && Boolean(simulation || writeToken);
   }
@@ -848,7 +854,7 @@ export function createPanel(env, probeOnOpen = true) {
           (readinessLoaded && (instance?.readiness !== "ready" || instance.checked_at !== inspection.ready)))))) {
       inspection.stale = true;
     }
-    snapshot = {inspection, inspect, cancelInspection, readiness, markPreviousSamples, probe, setAutoEgress, runFirefoxAudit, startVmOperation, dismissOperationError,
+    snapshot = {powerAction: powerAction(), inspection, inspect, cancelInspection, readiness, markPreviousSamples, probe, setAutoEgress, runFirefoxAudit, startVmOperation, dismissOperationError,
       local, recordError, lastSample, firefoxAudit, busy, localError, probeError, preferenceReset, opError,
       isolationWarning: Boolean(blocker), isolationReason: blocker ? labels[blocker][0] : "",
       activeOperation, externalLock, opSubmitting, confirmingStop, elapsed: currentOpElapsed(),
@@ -1110,7 +1116,7 @@ export function createPanel(env, probeOnOpen = true) {
 
   async function startVmOperation(action) {
     if (!canControlVm() || isOpRunning() || busy || opSubmitting) return;
-    if (action === "vm_stop" ? !confirmingStop : recordError) return;
+    if (action === "vm_stop" ? !confirmingStop : recordError || powerAction() === "cleanup") return;
     confirmingStop = false;
     opError = null;
     probeError = "";
@@ -1249,9 +1255,10 @@ export function createPanel(env, probeOnOpen = true) {
             firefoxAudit.stale = true;
           }
         }
+        const previousAction = powerAction();
         local = next;
         localError = "";
-        if (next.checks?.vm?.status === "stopped") confirmingStop = false;
+        if (powerAction() !== previousAction || powerAction() === "start") confirmingStop = false;
       }
     } catch (error) {
       if (error.payload?.record_error) recordError = true;

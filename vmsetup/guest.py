@@ -84,7 +84,7 @@ def _mounts(value, home):
             return None
 
     try:
-        sensitive.extend(p for p in home.iterdir() if p.name.casefold().startswith(runtime.ACCOUNT_PREFIX))
+        sensitive.extend(p for p in home.iterdir() if p.name.casefold().startswith(".claude-"))
         sensitive += [directory.resolve() for directory in sensitive]
         protected = [path_parts(directory) for directory in sensitive]
         # APFS firmlinks can expose the same directory under two absolute paths.
@@ -269,7 +269,7 @@ def profiles():
     return ROOT / "envs"
 
 
-def vm_ports():
+def vm_ports(*, listener_sources=None):
     from . import instances
     forwarded, listeners = set(), set()
     for marker in profiles().glob("*/.asvm-owner.json"):
@@ -279,11 +279,21 @@ def vm_ports():
         forwarded.update(data["ports"].values())
         if "host_port" in data:
             listeners.add(data["host_port"])
-    for values in instances.control_profiles():
+            if listener_sources is not None:
+                listener_sources.append((data["host_port"], marker, data))
+    items = (instances.control_profile_items() if listener_sources is not None else
+             ((None, values) for values in instances.control_profiles()))
+    for config, values in items:
         for key in ("SSH_LOCAL_PORT", "BROWSER_VNC_PORT", "ORCA_PORT", "HOST_PROXY_PORT"):
             if key not in values or (key in ("ORCA_PORT", "SSH_LOCAL_PORT") and values[key] == ""):
                 continue
-            (listeners if key == "HOST_PROXY_PORT" else forwarded).add(int(values[key]))
+            port = int(values[key])
+            if key == "HOST_PROXY_PORT":
+                listeners.add(port)
+                if listener_sources is not None:
+                    listener_sources.append((port, config, values))
+            else:
+                forwarded.add(port)
     if not all(map(_port, forwarded | listeners)):
         raise GuestError("无法确认已有 VM 的端口。")
     return forwarded, listeners
@@ -416,24 +426,28 @@ def _selection(ctx, *, formal=False):
                 {"SSH_LOCAL_PORT", "BROWSER_VNC_PORT"}, {"SSH_LOCAL_PORT", "ORCA_PORT", "BROWSER_VNC_PORT"})
                 or len(set(ctx["ports"].values())) != len(ctx["ports"]) or not all(map(_port, ctx["ports"].values()))):
             raise GuestError("实例归属记录无效。")
-        if ctx.get("reuse_mounts") and os.path.lexists(ctx["source"]):
+        source = _read_file(ctx["source"]) if os.path.lexists(ctx["source"]) else None
+        if exists and source is None:
+            raise GuestError("实例源 YAML 缺失，已保留原磁盘。请从备份恢复原配置后重试。")
+        if ctx.get("reuse_mounts") and source is not None:
             # Never adopt paths from an edited file. Regeneration below also verifies every mount option.
-            source = _read_file(ctx["source"])
             if assets.digest(source) != owner["yaml_sha256"]:
                 raise GuestError("实例源 YAML 与安装记录不一致，请核对后重试。")
             ctx["mounts"] = _mounts([row["location"] for row in document(source)["mounts"]], ctx["home"])
         ctx["yaml"] = _yaml(ctx)
         if assets.digest(ctx["yaml"]) != owner["yaml_sha256"]:
             raise GuestError("现有实例的挂载、镜像、客机 UID 或时区有变更，需先安排实例配置维护。")
-        if os.path.lexists(ctx["source"]):
-            if _read_file(ctx["source"]) != ctx["yaml"]:
-                raise GuestError("实例源 YAML 与安装记录不一致，请核对后重试。")
-        elif exists:
-            raise GuestError("Lima 实例存在，但源 YAML 缺失，需核对归属。")
+        if source is not None and source != ctx["yaml"]:
+            raise GuestError("实例源 YAML 与安装记录不一致，请核对后重试。")
         if exists:
-            live = _read_file(ctx["instance"] / "lima.yaml")
-            live_sha = assets.digest(live)
-            if owner.get("live_yaml_sha256", live_sha) != live_sha:
+            live = _live_yaml(ctx)
+            if "live_yaml_sha256" not in owner:
+                # A crash after creation can leave a disk without a receipt.
+                # Verify against the authenticated source, never against itself.
+                if not os.path.lexists(ctx["wrapper"]):
+                    raise GuestError("已保留原磁盘。请恢复该实例的 Lima 启动入口，再重试部署。")
+                _expanded_matches(ctx)
+            elif owner["live_yaml_sha256"] != assets.digest(live):
                 raise GuestError("实例磁盘中的 Lima 配置与源配置有差异，请先核对实例配置。")
         if not _guest_active(ctx) and not all(map(_port_free, ctx["ports"].values())):
             raise GuestError("实例预留的本机端口已被占用。")
@@ -536,6 +550,7 @@ def _context(request, host_port):
     ctx["reuse_mounts"] = "source_digest" in request and not ctx["mounts"]
     cache = home / "DevTools/state/asvm-install-assets"
     ctx.update(_paths(ctx["name"]), guest_uid=os.getuid(), cache=cache)
+    ctx["env"] = {"HOME": str(home), "LIMA_HOME": str(ctx["lima_home"]), "PATH": assets.SAFE_PATH, "LC_ALL": "C"}
     sha = assets.RELEASES["image"][1]
     ctx["image"] = (cache / f"image-{sha}", sha)
     return ctx
@@ -624,7 +639,6 @@ def prepare(request, host_port, *, expected_preview=None, report=None):
         ctx["lima_binary"] = assets.lima_binary(home, cache, ctx["assets"], update)
         update("Lima · 版本核对通过", done=True)
         update("正在核对实例归属和启动配置")
-        ctx["env"] = {"HOME": str(home), "LIMA_HOME": str(lima_home), "PATH": assets.SAFE_PATH, "LC_ALL": "C"}
         with _lock(ctx), install.install_lock(install.private_dir(home / 'DevTools/state/claude-env-kit', home)):
             plan, owner = _selection(ctx, formal=True)
             _match_preview(plan, expected_preview)
@@ -655,13 +669,22 @@ def _ctl(ctx, action, message, *, timeout=120, allowed=(0,)):
                       timeout=timeout, env=ctx["env"], allowed=allowed)
 
 
+def _live_yaml(ctx):
+    try:
+        return _read_file(ctx["instance"] / "lima.yaml")
+    except FileNotFoundError:
+        raise GuestError("实例目录缺少 lima.yaml，已保留原磁盘。请从备份恢复原配置后重试。") from None
+
+
 def _expanded_matches(ctx):
-    with tempfile.TemporaryDirectory(dir=ctx["profile_dir"]) as work:
+    with tempfile.TemporaryDirectory(prefix="asvm-expand-") as work:
         expanded = Path(work) / "expanded.yaml"
         _lima(ctx, "template", "copy", "--embed-all", str(ctx["source"]), str(expanded),
               message="无法展开 Lima 实例配置以核对归属。")
-        if _read_file(ctx["instance"] / "lima.yaml") != expanded.read_bytes():
+        live = _live_yaml(ctx)
+        if live != expanded.read_bytes():
             raise GuestError("实例磁盘中的 Lima 配置与源配置有差异，请先核对实例配置。")
+        return assets.digest(live)
 
 
 CONTROLS = ("ctl.sh", "proxy-tunnel.sh", "open-claude-browser.sh", "status-panel.py",
@@ -725,13 +748,21 @@ def check_owned(ctx, owner, *, probe_launchd=False):
 
 
 def sync_controls(ctx, owner):
-    check_owned(ctx, owner, probe_launchd=True)
-    owner["pending_controls"] = {p.name: control_digest(ctx, p) for p in control_paths(ctx)}
+    actual = check_owned(ctx, owner, probe_launchd=True)
+    paths = control_paths(ctx)
+    # A prior deployment can have installed only some of its pending files.
+    # Save the verified mixture and the next target in one atomic receipt.
+    pending = {p.name: control_digest(ctx, p) for p in paths}
+    # Missing files are normal after uninstall. Keep their last receipt so
+    # an interrupted restore stays managed and cannot use legacy adoption.
+    owner.setdefault("controls", {}).update(
+        {p.name: actual[p] for p in paths if actual[p] is not None})
+    owner["pending_controls"] = pending
     _save_owner(ctx, owner)
     _deploy(ctx, diff=False)
     if _deploy(ctx, diff=True):
         raise GuestError("宿主控制面部署后仍有差异。")
-    if any(assets.digest(_read_file(p)) != owner["pending_controls"][p.name] for p in control_paths(ctx)):
+    if any(assets.digest(_read_file(p)) != pending[p.name] for p in paths):
         raise GuestError("同步期间控制文件发生变化，请重新核对。")
     owner["controls"] = owner.pop("pending_controls")
     _save_owner(ctx, owner)
@@ -755,16 +786,20 @@ def create(ctx, report=None):
                 raise GuestError("新建期间出现同名磁盘，已保留原文件，请先核对。")
             if ctx.get("rebind") and (not existing or not ctx["maintenance"]):
                 raise GuestError("原 VM 或维护许可已失效，请重新预览。")
+            if existing:
+                _live_yaml(ctx)
             if (not existing or _state(ctx) == "Stopped") and not all(map(_port_free, ctx["ports"].values())):
                 raise GuestError("实例预留的本机端口已被占用。")
             if not existing:
                 update("正在创建 Lima 实例和磁盘")
                 _lima(ctx, "create", "--tty=false", "--name", ctx["name"], str(ctx["source"]),
                       message="Lima 创建实例失败，可重试并保留已准备的材料。", timeout=180)
-            _expanded_matches(ctx)
+            live_sha = _expanded_matches(ctx)
+            if existing and "live_yaml_sha256" in owner and owner["live_yaml_sha256"] != live_sha:
+                raise GuestError("实例磁盘中的 Lima 配置与安装记录有差异，请先核对实例配置。")
             update("已复用原 VM 和磁盘" if existing else "已创建 VM 和磁盘", done=True)
             owner = json.loads(_read_file(ctx["marker"]))
-            owner["live_yaml_sha256"] = assets.digest(_read_file(ctx["instance"] / "lima.yaml"))
+            owner["live_yaml_sha256"] = live_sha
             _save_owner(ctx, owner)
             if _state(ctx) not in {"Running", "Stopped"}:
                 raise GuestError("Lima 实例未处于可继续的启动状态，请核对实例状态。")

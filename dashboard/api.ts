@@ -263,6 +263,7 @@ export function currentVM(items: Instance[], chosen:string) {
 }
 
 export interface Progress extends Instance {
+  retry?: "create" | "home" | "rebind";
   steps: {id: string; label: string; state: DeploymentState | "pending" | "skipped"; message: string}[];
   error: string;
 }

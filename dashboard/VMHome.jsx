@@ -240,6 +240,7 @@ export default function VMHome({env, initial, state, refresh, busy, setLaunching
           <p>在 Claude Code 中用 /status 确认账号。版本检查不验证登录状态。</p>
         </StartClaude> : <p role="status">{state.localError ? "无法读取本机状态，请刷新重试。" :
           state.local?.checks?.vm?.value==="Broken" ? "VM 状态异常，请检查实例后刷新。" :
+          state.powerAction === "cleanup" ? "隧道开关仍开启或本实例还有服务在运行。请在页面顶部选择「再次停止」。" :
           stopped ? "在页面顶部选择「启动 VM」，再检查环境。" :
           tunnelDown ? "请先检查宿主代理，再到下方「网络连接」恢复隧道。" :
           !item.managed ? "旧实例请从原控制目录启动 Claude Code。" :

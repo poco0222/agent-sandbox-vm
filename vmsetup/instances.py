@@ -111,6 +111,12 @@ def deployed(directory, home):
 
 def control_profiles():
     """Include stopped and duplicate controllers, even when discovery cannot offer them for control."""
+    for _, values in control_profile_items():
+        yield values
+
+
+def control_profile_items():
+    """Preserve the actual path for callers checking ownership of a reservation."""
     home = Path.home().resolve()
     root = home / "DevTools/state"
     if not all(trusted(p, directory=True) for p in (home, root.parent, root)):
@@ -127,7 +133,7 @@ def control_profiles():
                     raise
                 continue
             if "ENV_NAME" in values and "LIMA_INSTANCE" in values:
-                yield values
+                yield config, values
 
 
 def discover():

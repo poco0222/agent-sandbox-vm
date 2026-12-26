@@ -343,6 +343,12 @@ def build_plan(root, stage, port, group, vm: nil, options_only: false, host_poli
         if type == 'rules'
           existing = edits['prepend']
           common = rows.each_index.find { |i| rows[i] != existing[i] } || rows.size
+          # A policy upgrade may insert a rule before an unchanged suffix.
+          # Keep that suffix in place so its YAML comments and order survive.
+          if host_policy && rows == host_policy && common < rows.size
+            tail = rows.drop(common + 1)
+            common += tail.size if existing.drop(common).take(tail.size) == tail
+          end
           edits['prepend'] = rows + existing.drop(common)
         else
           edits['append'] += rows

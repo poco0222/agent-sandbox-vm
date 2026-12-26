@@ -217,6 +217,36 @@ def vm_pins(config, bindings)
   end.compact
 end
 
+# Follow only existing listener and dedicated host dependencies. An unrelated
+# subscription selector may legitimately receive Verge's appended proxies.
+def listener_groups(config, host_groups)
+  groups = sequence(config['proxy-groups']).group_by { |row| row['name'] }
+  nodes = sequence(config['proxies']).group_by { |row| row['name'] }
+  pending = sequence(config['listeners']).map { |row| row['proxy'] }.compact
+  pending.concat(host_groups)
+  pending.concat(groups.keys.select { |name| name.to_s.start_with?('asvm-host-') })
+  seen = Set.new
+  protected = []
+  until pending.empty?
+    name = pending.pop
+    next unless seen.add?(name)
+    groups.fetch(name, []).each do |group|
+      protected << group
+      pending.concat(sequence(group['proxies']))
+    end
+    nodes.fetch(name, []).each do |node|
+      pending << node['dialer-proxy'] if node['dialer-proxy']
+    end
+  end
+  protected
+end
+
+def guard_prefix(rules, policy)
+  # The previous release omitted just this IPv4 range, before the IPv6 rule.
+  legacy = policy - ['IP-CIDR,153.61.224.0/22,REJECT,no-resolve']
+  [policy, legacy].find { |prefix| rules.take(prefix.size) == prefix } || []
+end
+
 def vm_plan(candidate, uid, request, prefix)
   require_config("clash-#{Digest::SHA256.hexdigest(uid)[0, 24]}" == request['active'] || !request['active'],
                  '当前订阅已切换，请重新检测并选择首跳节点')
@@ -236,9 +266,10 @@ def vm_plan(candidate, uid, request, prefix)
     # An existing whole-list override can only be reused, never extended.
     unless (prefix || rules).take(policy.size) == policy
       deny = policy.grep(/\AIP-CIDR,/).map { |rule| IPAddr.new(rule.split(',')[1]) }
+      pinned = vm_pins(candidate, request.fetch('bindings', [])).map(&:first)
       rules.each do |rule|
         kind, network, target = rule.to_s.split(',').map(&:strip)
-        next unless kind == 'IP-CIDR' && target.to_s.start_with?('asvm-vm-')
+        next unless kind == 'IP-CIDR' && (target.to_s.start_with?('asvm-vm-') || pinned.include?(network.to_s.split('/').first))
         require_config(deny.none? { |range| range.include?(IPAddr.new(network)) },
                        '主机防直连规则会覆盖已有 VM 的首跳规则，请核对落地地址')
       end
@@ -246,6 +277,12 @@ def vm_plan(candidate, uid, request, prefix)
     end
     add_unique(candidate, changes, 'proxies', alias_node)
     return [changes, {chain: [alias_name]}]
+  end
+  guard = request.fetch('guard', [])
+  keep = guard_prefix(rules, guard)
+  unless keep.empty?
+    require_config(guard.grep(/\AIP-CIDR,/).none? { |rule| IPAddr.new(rule.split(',')[1]).include?(ip) },
+                   'VM 落地地址与主机防直连规则冲突，请核对落地地址')
   end
   exact = exact_targets(rules, ip)
   generated_rule = "IP-CIDR,#{ip}/32,#{alias_name},no-resolve"
@@ -263,10 +300,6 @@ def vm_plan(candidate, uid, request, prefix)
   end
   require_config(!proxies.any? { |row| row['name'] == alias_name } && !groups.any? { |row| row['name'] == alias_name },
                  'VM 首跳代理名称已存在，请先检查旧规则')
-  guard = request.fetch('guard', [])
-  keep = prefix && prefix.take(guard.size) == guard ? guard : []
-  require_config(keep.grep(/\AIP-CIDR,/).none? { |rule| IPAddr.new(rule.split(',')[1]).include?(ip) },
-                 'VM 落地地址与主机防直连规则冲突，请核对落地地址')
   changes = {'rules' => keep + [generated_rule], 'proxies' => [alias_node]}
   [changes, result.merge(chain: [alias_name])]
 end
@@ -321,6 +354,7 @@ run_merge do
   when 'plan'
     request = JSON.parse(STDIN.read)
     pins = nil
+    protected_groups = nil
     bindings = request.fetch('bindings', [])
     policy = request['protect'] if request['route']
     build_plan(root, stage, nil, nil, host_policy: policy, vm: lambda do |config, uid, prefix|
@@ -328,8 +362,11 @@ run_merge do
       if pins
         require_config((pins - vm_pins(config, bindings)).empty?,
                        '本次更新会改变已有 VM 的固定首跳，请先为该 VM 配置独立首跳并重载')
+        require_config((protected_groups - sequence(config['proxy-groups'])).empty?,
+                       '本次更新会改变已有监听或主机的代理组，请先为该监听配置独立代理组并重载')
       elsif !changes.empty?
         pins = vm_pins(config, bindings)
+        protected_groups = listener_groups(config, request.fetch('host_groups', []))
       end
       [changes, result]
     end)

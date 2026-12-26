@@ -1,5 +1,6 @@
 """Offline Clash preflight and live first-hop verification shared by VM entry points."""
 
+from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import IPv4Address
 import json
@@ -7,7 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from native import install, network_setup as clash, runtime
+from native import environments, install, network_setup as clash, runtime
 from native.runtime import node_digest
 
 from . import ActionRequired, SetupError
@@ -170,6 +171,66 @@ def route_input(request, host_port):
     return payload, landing, source_snapshots
 
 
+@dataclass(frozen=True)
+class _NetworkPlan(clash.NetworkPlan):
+    binding_digest: str = ''
+
+    @property
+    def preview_digest(self):
+        digest = super().preview_digest
+        if not self.binding_digest:
+            return digest
+        return sha256((digest + self.binding_digest).encode()).hexdigest()
+
+
+def _owns_listener(request, port, sources):
+    from . import guest
+
+    if request.get('create'):
+        return False
+    ctx = guest._paths(request['env'])
+    marker = ctx['marker']
+    config = ctx['state_dir'] / 'env.sh'
+    claims = {path: data for value, path, data in sources if value == port}
+    if marker not in claims or claims.keys() - {marker, config}:
+        return False
+    guest.assets.private_dir(ctx['profile_dir'], create=False)
+    owner = claims[marker]
+    if type(owner.get('version')) is not int or owner['version'] != 1 or owner.get('host_port') != port:
+        return False
+    if config not in claims:
+        # An interrupted install can have a recorded source but no controller yet.
+        return (not config.is_symlink() and not config.exists()
+                and owner.get('yaml_sha256') == sha256(guest._read_file(ctx['source'])).hexdigest())
+    guest.assets.private_dir(ctx['state_dir'], create=False)
+    values = claims[config]
+    return (isinstance(owner.get('profiles'), list)
+            and values.get('ENV_NAME') == values.get('LIMA_INSTANCE') == ctx['name']
+            and values.get('STATE_DIR') == str(ctx['state_dir'])
+            and values.get('LIMA_HOME') == str(ctx['lima_home'])
+            and values.get('LIMA_BIN') == str(ctx['wrapper'])
+            and sha256(guest._read_file(config)).hexdigest() in owner['profiles'])
+
+
+def _check_vm_port(request, port, *, new_listener):
+    from . import guest
+    from .hosts import host_ports
+
+    if port in host_ports(Path.home().resolve()):
+        raise ActionRequired('首跳端口已绑定主机环境，请重新预览。')
+    try:
+        sources = []
+        forwarded, listeners = guest.vm_ports(listener_sources=sources) if new_listener else guest.vm_ports()
+        if port in forwarded:
+            raise ActionRequired('首跳端口与已有 VM 转发冲突，请重新预览。')
+        if new_listener and port in listeners and not _owns_listener(request, port, sources):
+            raise ActionRequired('专用监听端口已被占用或无法确认归属，请重新预览。')
+    except ActionRequired:
+        raise
+    except (OSError, KeyError, TypeError, ValueError):
+        raise ActionRequired('无法核对已有 VM 的端口，请检查实例配置后重试。') from None
+
+
 def _plan(request, *, host_port=None):
     from . import instances
 
@@ -178,16 +239,28 @@ def _plan(request, *, host_port=None):
     home = Path.home().resolve()
     try:
         root = clash.clash_root(home / clash.CLASH_DIR)
-        bindings = []
-        for target in instances.discover()[0].values():
-            values = instances.profile(target.directory / 'env.sh', home)
-            if not values.get('ASVM_CLIENT') and values.get('LANDING_IP') and values.get('FIRST_HOP_SHA256'):
-                bindings.append([values['LANDING_IP'], values['FIRST_HOP_SHA256']])
-        payload['bindings'] = bindings
+        # Include stopped and duplicate controllers, even if unavailable in the UI.
+        bindings = tuple(sorted((v['LANDING_IP'], v['FIRST_HOP_SHA256'],
+                                 v.get('ENV_NAME', ''), v.get('HOST_PROXY_PORT', ''))
+                                for v in instances.control_profiles()
+                                if not v.get('ASVM_CLIENT') and v.get('LANDING_IP') and v.get('FIRST_HOP_SHA256')))
+        payload['bindings'] = [row[:2] for row in bindings]
     except ValueError:
         raise ActionRequired('无法核对同机 VM 的首跳绑定，请检查实例配置后重试。') from None
     except (OSError, clash.SetupError):
         raise ActionRequired('请在 Clash Verge 选中本地配置或订阅，启用普通 mixed 或 HTTP 监听。') from None
+    try:
+        # A host can still depend on its group while its listener is missing.
+        hosts = []
+        for host in environments.discover(home):
+            if runtime.file_stat(host.config):
+                _, _, _, port, _, group = host.data()
+                hosts.append((host.name, port, group))
+        hosts.sort()
+        payload['host_groups'] = [group for _, _, group in hosts]
+    except (OSError, KeyError, ValueError, runtime.SetupError):
+        raise ActionRequired('无法核对主机环境的代理组，请检查主机配置后重试。') from None
+    binding_digest = sha256(json.dumps([bindings, hosts]).encode()).hexdigest() if bindings or hosts else ''
     try:
         with tempfile.TemporaryDirectory(prefix='asvm-clash-vm-') as directory:
             stage = Path(directory).resolve()
@@ -211,6 +284,8 @@ def _plan(request, *, host_port=None):
 
     chain = metadata['chain']
     port = metadata['port']
+    if host_port is None and metadata.get('new_listener'):
+        _check_vm_port(request, port, new_listener=True)
     if not changes:
         summary = 'Clash 磁盘配置已包含固定首跳规则，部署时将实测当前生效的连接。'
     else:
@@ -225,9 +300,10 @@ def _plan(request, *, host_port=None):
     group = payload['route']['proxy-groups']['name'] if 'route' in payload else chain[0]
     if changes and 'route' in payload:
         summary = '将在当前配置的扩展中保存双跳节点和专用本机监听。' + summary
-    plan = clash.NetworkPlan(root, port, group, tuple(sorted(snapshots.items())), changes, summary,
-                             reuse_port=not metadata.get('new_listener'), private_paths=private_paths,
-                             new_listener_list=metadata['new_listener_list'], cloned=metadata['cloned'])
+    plan = _NetworkPlan(root, port, group, tuple(sorted(snapshots.items())), changes, summary,
+                        reuse_port=not metadata.get('new_listener'), private_paths=private_paths,
+                        new_listener_list=metadata['new_listener_list'], cloned=metadata['cloned'],
+                        binding_digest=binding_digest)
     return plan, chain, dict(proxy, name=chain[-1]), landing
 
 
@@ -275,7 +351,6 @@ def preview(request) -> dict:
 
 
 def ensure_first_hop(request, *, expected_fingerprint=None, expected_first_hop_sha256=None) -> int:
-    from .hosts import host_ports
     if 'client' in request:
         route = client_route(request)
         if (expected_first_hop_sha256 != route.binding
@@ -298,13 +373,14 @@ def ensure_first_hop(request, *, expected_fingerprint=None, expected_first_hop_s
             home = Path.home().resolve()
             state = install.private_dir(home / 'DevTools/state/claude-env-kit', home)
             with install.install_lock(state):
-                if plan.port in host_ports(home):
-                    raise ActionRequired('首跳端口已绑定主机环境，请重新预览。')
+                from . import guest
+                # A different environment may have been published while we waited.
+                if _plan(request) != (plan, chain, proxy, landing):
+                    raise ActionRequired('首跳绑定或 Clash 配置已变化，请重新预览。')
+                if plan.reuse_port:
+                    _check_vm_port(request, plan.port, new_listener=False)
                 if request.get('create'):
-                    from . import guest
                     guest.check_new(request['env'])
-                    if plan.port in guest.vm_ports()[0]:
-                        raise ActionRequired('首跳端口与已有 VM 转发冲突，请重新预览。')
                 clash.apply_network(plan, state / 'clash-backups', maintenance_confirmed=True)
         except (OSError, clash.SetupError) as error:
             if plan.requires_relaunch and str(error).startswith('更新扩展引用前'):

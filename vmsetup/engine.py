@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
 
 from . import ActionRequired, DEFAULT_TIMEZONE, SetupError
 from . import guest, guest_assets, network
@@ -153,10 +154,14 @@ def _guest_plan(request, host_port):
     return {**result, 'ports': ports.copy()}
 
 
+class _LedgerConflict(ActionRequired):
+    pass
+
+
 def check_new_ledger(env):
     directory = _directory(env)
     if directory and any(entry.name != "run.lock" for entry in directory.iterdir()):
-        raise ActionRequired("已有同名 VM 部署记录，请从原环境继续或换名新建。")
+        raise _LedgerConflict("已有同名 VM 部署记录，请从原环境继续或换名新建。")
 
 
 def _plan(request):
@@ -332,6 +337,16 @@ def _read_progress(directory, env):
     return progress
 
 
+def _inactive_progress(progress):
+    if progress['state'] == 'running':
+        step = next((step for step in progress['steps'] if step['state'] == 'running'), None)
+        if step is None:
+            step = next((step for step in progress['steps'] if step['state'] == 'pending'),
+                        progress['steps'][-1])
+        _failed(progress, step, KeyboardInterrupt())
+    return progress
+
+
 def status(env):
     env = _env(env)
     try:
@@ -343,15 +358,7 @@ def status(env):
             return progress
         with _instance_lock(directory) as inactive:
             progress = _read_progress(directory, env)
-            if not inactive:
-                progress['state'] = 'running'
-            elif progress['state'] == 'running':
-                step = next((step for step in progress['steps'] if step['state'] == 'running'), None)
-                if step is None:
-                    step = next((step for step in progress['steps'] if step['state'] == 'pending'),
-                                progress['steps'][-1])
-                _failed(progress, step, KeyboardInterrupt())
-            return progress
+            return _inactive_progress(progress) if inactive else progress
     except (OSError, ValueError, TypeError, RuntimeError):
         raise SetupError(STATE_ERROR) from None
 
@@ -407,8 +414,30 @@ def _record_verification(progress, result):
     return f"安装及必检项已完成。{login[progress['login']]}。"
 
 
+@contextmanager
+def _run_lock(directory):
+    # Briefly tolerate panel reads. Never queue a deployment behind another writer.
+    retries = 5
+    for attempt in range(retries + 1):
+        with _instance_lock(directory, create=True) as acquired:
+            if acquired:
+                yield True, bool(attempt)
+                return
+        with _instance_lock(directory) as readable:
+            if not readable or attempt == retries:
+                yield False, False
+                return
+        time.sleep(0.04)
+
+
+def _not_started(progress, step, reason):
+    # Only this caller sees the refusal. It must never be persisted as instance progress.
+    progress['not_started'] = True
+    return _failed(progress, step, ActionRequired(f'本次部署未启动。{reason}'))
+
+
 def run(request, *, expected_plan=None):
-    """Run one confirmed deployment; a competing run joins the active instance status."""
+    """Run one confirmed deployment; only legacy callers may join an active deployment."""
     try:
         _select(request)
     except SetupError as error:
@@ -419,39 +448,54 @@ def run(request, *, expected_plan=None):
 
     env = _env(request.get('env'))
     current = status(env)
-    if current['state'] == 'running':
-        return current
     progress = _progress(env, 'running')
     steps = iter(progress['steps'])
     next(steps).update(state='complete', message='已核对首跳节点。')
     step = next(steps)
+
+    def busy(active):
+        if expected_plan is None and active['state'] == 'running':
+            return active
+        return _not_started(progress, step, '该实例正在执行其他操作，请稍后重新预览并确认。')
+
+    if current['state'] == 'running':
+        return busy(current)
+    original = request
     try:
-        request = _validated(request)
+        request = _validated(original)
         plan = _plan(request)
         if expected_plan is not None and expected_plan != plan:
             raise ActionRequired(DRIFT)
         if plan['requires_maintenance'] and not request['maintenance']:
             raise ActionRequired('本次部署需要维护许可，请确认预览中的影响后再继续。')
+    except _LedgerConflict as error:
+        return _not_started(progress, step, error)
     except Exception as error:
         return _failed(progress, step, error)
 
     try:
         directory = _directory(env, create=True)
-        with _instance_lock(directory, create=True) as acquired:
+        with _run_lock(directory) as (acquired, waited):
             if not acquired:
-                active = _read_progress(directory, env)
-                active['state'] = 'running'
-                return active
+                return busy(status(env))
             if request.get('create'):
                 try:
                     check_new_ledger(env)
                 except ActionRequired as error:
-                    return _failed(progress, step, error)
+                    return _not_started(progress, step, error)
             previous = _read_progress(directory, env)
+            if _inactive_progress(previous) != current:
+                return _not_started(progress, step, DRIFT)
+            if waited:
+                try:
+                    if preview(original) != plan:
+                        return _not_started(progress, step, DRIFT)
+                except SetupError as error:
+                    return _not_started(progress, step, error)
             if request.get('create') is False and previous['state'] == 'complete' and not request.get('rebind'):
-                return _failed(progress, step, ActionRequired(DRIFT))
+                return _not_started(progress, step, DRIFT)
             try:
-                if _guest_plan(request, plan['host_port']) != plan['guest']:
+                if not waited and _guest_plan(request, plan['host_port']) != plan['guest']:
                     raise ActionRequired(DRIFT)
                 guest_assets.local_assets(request.get('assets', {}))
             except Exception as error:

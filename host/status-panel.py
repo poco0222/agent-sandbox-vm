@@ -1790,6 +1790,14 @@ def create_panel(state_dir, *, writable, host_files=HOST_FILES, observe=None, en
                         return 504, {"error": "timeout"}
                     except (OSError, ValueError, subprocess.SubprocessError):
                         return 503, {"error": "collector_unavailable"}
+                    # Deployed ctl.sh versions need not report the KeepAlive switch.
+                    try:
+                        (state_dir / ".tunnel-enabled").lstat()
+                        tunnel_enabled = True
+                    except FileNotFoundError:
+                        tunnel_enabled = False
+                    except OSError:
+                        tunnel_enabled = None
                     end_epoch, end_op, end_ext = snapshot_control_state()
                     if (attempt or end_epoch == start_epoch or end_ext
                             or (end_op is not None and end_op["state"] == "running")):
@@ -1803,6 +1811,7 @@ def create_panel(state_dir, *, writable, host_files=HOST_FILES, observe=None, en
                     "generation": start_epoch,
                     "current_generation": end_epoch,
                     "auto_egress": not manual_egress.exists(),
+                    "tunnel_enabled": tunnel_enabled,
                 }
                 try:
                     with os.fdopen(os.open(egress_history, os.O_RDONLY | os.O_NOFOLLOW), "rb") as history:

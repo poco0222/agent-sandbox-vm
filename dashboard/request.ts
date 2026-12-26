@@ -30,6 +30,17 @@ export function canRebind(vm:{state:string;deployed?:boolean;record_error?:boole
   return (vm.state==="complete" || retry) && vm.deployed===true && !vm.record_error && !vm.control_blocked;
 }
 
+export function vmStatusRequest(env:string, ticket?:string) {
+  return ticket ? {env,ticket} : {env};
+}
+
+export function vmRetry(vm:Parameters<typeof canRebind>[0] & {retry?:"create"|"home"|"rebind"}) {
+  if (vm.record_error || vm.control_blocked || vm.retry==="home") return;
+  if (canRebind(vm)) return "rebind";
+  if (vm.retry==="rebind") return;
+  if (vm.state==="failed" || vm.state==="action_required") return vm.retry==="create" ? "create" : "resume";
+}
+
 export async function deploymentRequest(fields: FormData) {
   const body: Record<string, unknown> = {env:String(fields.get("env") ?? "").trim(), mounts:[]};
   if (fields.has("create")) body.create = fields.get("create") === "true";
