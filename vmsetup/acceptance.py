@@ -23,7 +23,7 @@ def flag(value):
 
 
 # Pin only after reviewing the complete cc-to-execve path, including final environment overrides.
-NY_ENTRY_SHA256 = '6589b0e1f02bcebce37e81f1f5cd0e4a666e6da9f7cb67c745f9de9ad3966013'
+NY_ENTRY_SHA256 = 'dc6e16ec950ae45506fcac3be06beaa911d62b2bdbc7de5c1c8f9e62bf4df1f7'
 
 
 def ny_contract(host):
